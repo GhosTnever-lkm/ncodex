@@ -6,7 +6,8 @@
 param(
   [string]$Version = "2.0.0",
   [string]$PythonEmbedVersion = "3.12.9",
-  [switch]$SkipRustBuild
+  [switch]$SkipRustBuild,
+  [switch]$Offline
 )
 
 $ErrorActionPreference = "Stop"
@@ -39,14 +40,16 @@ $DesktopExe = Join-Path $Root "desktop\target\release\ncodex-app.exe"
 $OverlayExe = Join-Path $Root "overlay\target\release\ncodex-overlay.exe"
 if (-not $SkipRustBuild -or -not (Test-Path $DesktopExe) -or -not (Test-Path $OverlayExe)) {
   Write-Host "==> Building Rust release binaries (MSVC)..."
+  $CargoFlags = @("build", "--release", "--locked")
+  if ($Offline) { $CargoFlags += "--offline" }
   $tc = (rustup toolchain list) | Select-String "x86_64-pc-windows-msvc" | Select-Object -First 1
   if ($tc) {
     $tcName = ($tc.ToString().Trim() -split "\s+")[0]
-    Push-Location (Join-Path $Root "desktop"); cargo "+$tcName" build --release --offline; if ($LASTEXITCODE -ne 0) { Pop-Location; throw "desktop build failed" }; Pop-Location
-    Push-Location (Join-Path $Root "overlay"); cargo "+$tcName" build --release --offline; if ($LASTEXITCODE -ne 0) { Pop-Location; throw "overlay build failed" }; Pop-Location
+    Push-Location (Join-Path $Root "desktop"); & cargo "+$tcName" @CargoFlags; if ($LASTEXITCODE -ne 0) { Pop-Location; throw "desktop build failed" }; Pop-Location
+    Push-Location (Join-Path $Root "overlay"); & cargo "+$tcName" @CargoFlags; if ($LASTEXITCODE -ne 0) { Pop-Location; throw "overlay build failed" }; Pop-Location
   } else {
-    Push-Location (Join-Path $Root "desktop"); cargo build --release; if ($LASTEXITCODE -ne 0) { Pop-Location; throw "desktop build failed" }; Pop-Location
-    Push-Location (Join-Path $Root "overlay"); cargo build --release; if ($LASTEXITCODE -ne 0) { Pop-Location; throw "overlay build failed" }; Pop-Location
+    Push-Location (Join-Path $Root "desktop"); & cargo @CargoFlags; if ($LASTEXITCODE -ne 0) { Pop-Location; throw "desktop build failed" }; Pop-Location
+    Push-Location (Join-Path $Root "overlay"); & cargo @CargoFlags; if ($LASTEXITCODE -ne 0) { Pop-Location; throw "overlay build failed" }; Pop-Location
   }
 }
 
