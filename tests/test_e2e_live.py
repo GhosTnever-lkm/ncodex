@@ -28,6 +28,9 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_json(url: str, method: str = "GET", body: dict | None = None, headers: dict | None = None, timeout: float = 10):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     hdrs = {"Accept": "application/json, text/event-stream"}
@@ -36,7 +39,7 @@ def http_json(url: str, method: str = "GET", body: dict | None = None, headers: 
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _LOCAL_OPENER.open(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
         return resp.status, json.loads(raw) if raw.strip().startswith("{") else raw
 
@@ -84,8 +87,8 @@ def main() -> int:
             errors="replace",
         )
         try:
-            # Wait for /health
-            deadline = time.time() + 20
+            # Wait for /health (use 40s budget on macOS/cold VMs and dump output on failure)
+            deadline = time.time() + 40
             ready = False
             while time.time() < deadline:
                 if proc.poll() is not None:
@@ -98,7 +101,13 @@ def main() -> int:
                         break
                 except Exception:
                     time.sleep(0.25)
-            assert ready, "ncodex /health did not become ready in time"
+            if not ready:
+                proc.terminate()
+                try:
+                    out, _ = proc.communicate(timeout=5)
+                except Exception:
+                    out = "(no output captured)"
+                raise AssertionError(f"ncodex /health did not become ready in time:\n{out}")
             print("1/6 /health OK")
 
             # Auth gate check (must fail without token)
