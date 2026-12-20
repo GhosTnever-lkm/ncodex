@@ -1,0 +1,49 @@
+; Simplified Chinese language file for Ncodex Inno Setup 6 installer (UTF-8)
+[LangOptions]
+LanguageName=<7B80><4F53><4E2D><6587>
+LanguageID=$0804
+LanguageCodePage=0
+DialogFontName=Microsoft YaHei UI
+DialogFontSize=9
+WelcomeFontName=Microsoft YaHei UI
+WelcomeFontSize=14
+TitleFontName=Microsoft YaHei UI
+TitleFontSize=29
+CopyrightFontName=Microsoft YaHei UI
+CopyrightFontSize=9
+
+[Messages]
+SetupAppTitle=安装程序
+SetupWindowTitle=安装 - %1
+UninstallAppTitle=卸载
+UninstallAppFullTitle=卸载 %1
+ButtonNext=下一步(&N) >
+ButtonBack=< 上一步(&B)
+ButtonCancel=取消
+ButtonFinish=完成(&F)
+ButtonInstall=安装(&I)
+ButtonBrowse=浏览(&R)...
+ButtonYes=是(&Y)
+ButtonNo=否(&N)
+ButtonOK=确定
+WelcomeLabel1=欢迎使用 [name] 安装向导
+WelcomeLabel2=这将在您的计算机上安装 [name/ver]。%n%n建议您在继续之前关闭所有其他应用程序。
+WizardSelectDir=选择目标位置
+SelectDirDesc=您想将 [name] 安装在什么位置？
+SelectDirLabel3=安装程序将把 [name] 安装到下列文件夹中。
+WizardSelectTasks=选择附加任务
+SelectTasksDesc=您希望执行哪些附加任务？
+SelectTasksLabel2=选择安装 [name] 时要执行的附加任务，然后单击“下一步”。
+WizardReady=准备安装
+ReadyLabel1=安装程序已准备好开始在您的计算机上安装 [name]。
+ReadyLabel2a=单击“安装”继续此安装过程，或单击“上一步”查看或更改任何设置。
+WizardInstalling=正在安装
+InstallingLabel=正在安装 [name] 到您的计算机，请稍候。
+FinishedHeadingLabel=[name] 安装向导已完成
+FinishedLabelNoIcons=安装程序已在您的计算机上完成了 [name] 的安装。
+FinishedLabel=安装程序已在您的计算机上完成了 [name] 的安装。可以通过选择安装的快捷方式来启动应用程序。
+ClickFinish=单击“完成”退出安装程序。
+ExitSetupTitle=退出安装程序
+ExitSetupMessage=安装尚未完成。如果现在退出，程序将不会被安装。%n%n您以后可以再次运行安装程序以完成安装。%n%n退出安装程序吗？
+ConfirmUninstall=您确定要完全删除 %1 及其所有组件吗？
+UninstalledAll=%1 已成功从您的计算机中移除。

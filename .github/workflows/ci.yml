@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Python unit tests (i18n, cross-platform, core)
+        run: python -m unittest tests/test_i18n.py tests/test_cross_platform.py -v
+
+      - name: Check JS syntax
+        run: node --check app/ui/i18n.js app/ui/core.js app/ui/settings.js app/ui/swarm.js app/ui/web3d.js
+
+      - name: Check shell installer syntax
+        if: runner.os != 'Windows'
+        run: bash -n install.sh uninstall.sh
+
+      - name: Dry-run Unix installer
+        if: runner.os != 'Windows'
+        run: bash install.sh --dry-run --no-setup --yes
+
+      - name: Build Unix tarball smoke test
+        if: runner.os != 'Windows'
+        run: python scripts/build_unix_tarball.py linux macos
+
+  rust-check:
+    name: Rust check (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check desktop shell
+        working-directory: desktop
+        run: cargo check --locked
+      - name: Check Skydive Overlay
+        working-directory: overlay
+        run: cargo check --locked

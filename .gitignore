@@ -1,0 +1,33 @@
+# Runtime data, secrets, logs, SQLite & state
+data/
+plugins/
+
+# Legacy manual backups & archives
+*_backup_*/
+_legacy_*.zip
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+*.egg-info/
+
+# Temp / OS files
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+
+# Rust desktop & overlay build artifacts
+desktop/target/
+overlay/target/
+app/bin/
+
+# Release & installer staging artifacts
+dist/
+build/
+installer/vendor/
+*.tar.gz
+SHA256SUMS.txt

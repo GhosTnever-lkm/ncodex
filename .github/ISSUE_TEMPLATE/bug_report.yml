@@ -1,0 +1,43 @@
+name: Bug report
+description: Report a bug or crash in Ncodex
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Ncodex version
+      placeholder: v2.0.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux
+        - macOS
+    validations:
+      required: true
+  - type: dropdown
+    id: tunnel
+    attributes:
+      label: Tunnel mode
+      options:
+        - cloudflared (quick tunnel)
+        - cloudflared-token (named tunnel)
+        - ngrok
+        - custom relay
+        - none (local only)
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Please redact any tokens, secrets, or personal URLs.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log output
+      render: text
