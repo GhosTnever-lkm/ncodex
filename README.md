@@ -76,6 +76,38 @@ flowchart LR
     PANEL <--> MCP
 ```
 
+### Project Structure
+
+```text
+ncodex/
+├── app/                          # Python 3.10+ stdlib backend & Web UI
+│   ├── ncodex.py                 # Entrypoint loading core modules
+│   ├── core/                     # Paths, config, Job Objects, i18n, journal/undo
+│   ├── transport/                # /mcp Streamable HTTP server & 5 tunnel modes
+│   ├── tools/                    # ACL-enforced file ops, shell, bwrap, batch_run
+│   ├── ui_server/panel.py        # Localhost-only control panel (127.0.0.1 + SSE)
+│   ├── cli/commands.py           # CLI, systemd (Linux), launchd (macOS), tray hook
+│   ├── ncodex_swarm.py           # Swarm 2.0 (DAG board, locks, sub-agent pool)
+│   ├── ncodex_mcp_hub.py         # External stdio MCP plugin multiplexer
+│   ├── ncodex_win.py             # Windows UIA / PostMessage / SendInput & OCR
+│   ├── ncodex_overlay.py         # Thin IPC bridge to native Rust overlay
+│   ├── ncodex_tray.py            # Pure-ctypes Windows System Tray (12 languages)
+│   ├── ncodex_sculta.py          # Optional 3D/CAD helper (cad profile)
+│   ├── screen/x11_screen.py      # Hidden Linux X11 desktop (Xvfb + Tesseract)
+│   ├── relay/                    # Stateless WSS relay (Render / Docker / VPS)
+│   └── ui/                       # Vanilla JS/CSS UI + locales/*.json (12 langs)
+├── desktop/                      # Rust + WebView2 desktop shell (ncodex-app.exe)
+├── overlay/                      # Rust 60–144 fps overlay (ncodex-overlay.exe)
+├── installer/                    # Inno Setup 6 script + Simplified Chinese .isl
+├── packaging/winget/             # Validated winget manifests (v2.0.0)
+├── scripts/                      # Windows .exe & Unix .tar.gz build scripts
+├── firefox_userscripts/          # Optional Swarm Autopilot & browser helpers
+├── docs/                         # Guides (tunnels, AI clients, settings, swarm)
+├── tests/                        # Unit, i18n, cross-platform, overlay & E2E tests
+├── install.sh / uninstall.sh     # Linux & macOS installers
+└── .github/workflows/            # CI (3-OS tests + Clean-VM E2E) & Release
+```
+
 ---
 
 ## When Ncodex Makes Sense vs Standard stdio MCP

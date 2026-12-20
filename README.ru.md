@@ -76,6 +76,38 @@ flowchart LR
     PANEL <--> MCP
 ```
 
+### Структура проекта
+
+```text
+ncodex/
+├── app/                          # Ядро на Python 3.10+ stdlib и веб-панель
+│   ├── ncodex.py                 # Точка входа (загрузка модулей)
+│   ├── core/                     # Пути, конфиг, Job Objects, i18n, журнал/откат
+│   ├── transport/                # /mcp Streamable HTTP и 5 режимов туннеля
+│   ├── tools/                    # ACL-файлы, терминал, bwrap, batch_run
+│   ├── ui_server/panel.py        # Локальная панель управления (127.0.0.1 + SSE)
+│   ├── cli/commands.py           # CLI, systemd (Linux), launchd (macOS), трей
+│   ├── ncodex_swarm.py           # Рой 2.0 (DAG-доска, замки, пул суб-агентов)
+│   ├── ncodex_mcp_hub.py         # Мультиплексор внешних stdio MCP-плагинов
+│   ├── ncodex_win.py             # Windows UIA / PostMessage / SendInput и OCR
+│   ├── ncodex_overlay.py         # IPC-мост к нативному Rust-оверлею
+│   ├── ncodex_tray.py            # Системный трей Windows на ctypes (12 языков)
+│   ├── ncodex_sculta.py          # Опциональный 3D/CAD-модуль (профиль cad)
+│   ├── screen/x11_screen.py      # Скрытый рабочий стол Linux (Xvfb + Tesseract)
+│   ├── relay/                    # Stateless WSS relay (Render / Docker / VPS)
+│   └── ui/                       # Ванильный JS/CSS UI + locales/*.json (12 языков)
+├── desktop/                      # Оболочка Rust + WebView2 (ncodex-app.exe)
+├── overlay/                      # Оверлей Rust 60–144 fps (ncodex-overlay.exe)
+├── installer/                    # Скрипт Inno Setup 6 и ChineseSimplified.isl
+├── packaging/winget/             # Проверенные манифесты winget (v2.0.0)
+├── scripts/                      # Сборка Windows .exe и Unix .tar.gz
+├── firefox_userscripts/          # Опциональный Swarm Autopilot и хелперы
+├── docs/                         # Гайды (туннели, ИИ-клиенты, пресеты, Рой)
+├── tests/                        # Unit, i18n, кроссплатформ, overlay и E2E-тесты
+├── install.sh / uninstall.sh     # Установщики Linux и macOS
+└── .github/workflows/            # CI (тесты + Clean-VM E2E на 3 ОС) и Release
+```
+
 ---
 
 ## Когда нужен Ncodex, а когда хватит обычного stdio MCP
