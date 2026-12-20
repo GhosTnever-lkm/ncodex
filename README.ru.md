@@ -2,12 +2,12 @@
 
 # Ncodex v2.0.0
 
-**Подключай любой ИИ-клиент (ChatGPT, Claude, Gemini, Notion AI, Cursor) напрямую к своему компьютеру по MCP — с панелью управления на 12 языках, командным центром Роя агентов, профилями экономии токенов и нативным приложением для Windows.**
+**Подключай ChatGPT, Claude, Gemini, Notion AI или Cursor напрямую к своему ПК по MCP — с экономией до 70% токенов, командным центром Роя 2.0, встроенными туннелями и единым Windows-установщиком на 13.32 МБ (без ручной установки Python и Node).**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-2.0.0-34d399.svg)](CHANGELOG.md)
+[![CI](https://img.shields.io/github/actions/workflow/status/GhosTnever-lkm/ncodex/ci.yml?label=CI)](https://github.com/GhosTnever-lkm/ncodex/actions/workflows/ci.yml)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-6366f1.svg)](docs/CROSS_PLATFORM.md)
-[![Languages](https://img.shields.io/badge/i18n-12%20языков-f59e0b.svg)](#12-языков)
 [![Python](https://img.shields.io/badge/python-3.10%2B%20stdlib-38bdf8.svg)](docs/ARCHITECTURE.md)
 
 [English](README.md) · [Русский](README.ru.md) · [Туннели](docs/TUNNELS.md) · [ИИ-клиенты](docs/AI_CLIENTS.md) · [Настройки](docs/SETTINGS.md) · [Рой](docs/SWARM.md) · [Архитектура](docs/ARCHITECTURE.md)
@@ -20,13 +20,73 @@
 
 ## Почему Ncodex?
 
-- **Ноль лишних Python-зависимостей**: всё ядро MCP-моста, локальная веб-панель, координатор Роя и иконка в трее написаны на **чистой стандартной библиотеке Python 3.10+**.
-- **Единый установщик Windows (`13.31 МБ`)**: `Ncodex-Setup-2.0.0-x64.exe` уже включает portable Python 3.12.9, нативную оболочку Rust/WebView2 (`ncodex-app.exe`) и нативный Rust-оверлей 60–144 fps (`ncodex-overlay.exe`) — без прав администратора и без ручной установки Python.
-- **Поддержка Linux и macOS**: `install.sh` / `uninstall.sh` с автоопределением пакетного менеджера (`pacman`, `apt`, `dnf`, `zypper`, `brew`), службой `systemd --user` на Linux и `launchd` на macOS.
-- **Рой 2.0 (Command Center)**: координация нескольких моделей ИИ одновременно (Командир + Исполнители + пул read-only суб-агентов), DAG-задачи с `depends_on` и `check_cmd`, файловые замки, доска решений, нижняя горизонтальная полоса активных суб-агентов и обход узлов пунктирными связями.
-- **До 70% экономии токенов**: переключаемые профили инструментов MCP (`all`, `code`, `swarm`, `desktop`, `cad`).
-- **12 языков интерфейса**: мгновенное переключение в Настройках и системном трее Windows без перезагрузки окна.
-- **Локально и без телеметрии**: панель слушает строго `127.0.0.1` (`ui_key`, cookie `SameSite=Strict`, CSP, проверка Origin) и никогда не открывается через туннель.
+- **Подключение любых облачных и локальных ИИ**: единый Streamable HTTP эндпоинт `/mcp` с 5 режимами туннеля (`cloudflared`, `ngrok`, свой WSS `relay`, именованный Cloudflare Tunnel или локально).
+- **До −70% меньше токенов на шаг**: переключаемые профили инструментов MCP (`code`, `swarm`, `desktop`, `cad`, `all`) + умное сжатие длинных логов сборок и тестов.
+- **Рой 2.0 между разными моделями**: координация ChatGPT, Gemini и Claude на одной DAG-доске задач с файловыми замками, ревью и пулом read-only суб-агентов.
+- **Ноль `pip`-зависимостей и компактный установщик**: ядро на чистой **стандартной библиотеке Python 3.10+**. На Windows один `.exe` (`13.32 МБ`) включает portable Python 3.12.9, оболочку **Rust/WebView2** (`594 КБ`) и опциональный оверлей (`291 КБ`).
+
+---
+
+## Что конкретно умеет ИИ с Ncodex?
+
+Каждый профиль открывает только нужные инструменты — всё лишнее не попадает в контекст (`0` лишних токенов):
+
+| Профиль | Инструментов | Оценка токенов/ход | Что входит |
+|---|---:|---:|---|
+| **`code`** | 21 | 2 177 (**−63%**) | Файлы (`read_file`, `edit_file`, `apply_patch`, `file_outline`, `search_text`, `find_files`), история и откат (`undo_change`, `undo_all`), терминал (`run_command`, `job_output`, `job_kill`), параллельный `batch_run`. |
+| **`swarm`** | 24 | 3 141 (**−47%**) | Всё из `code` + Рой 2.0 (`swarm`, `swarm_read`) и хаб внешних MCP-плагинов (`mcp_hub`). |
+| **`desktop`** | 18 | 2 805 (**−53%**) | Окна и ввод (`win_look`, `win_act`), скрытый экран агента (`screen_open`, `screen_look`, `screen_act`), опциональный оверлей и `mcp_hub`. |
+| **`cad`** | 13 | 1 815 (**−70%**) | Файлы, терминал, `mcp_hub` и опциональный 3D/CAD-модуль **Sculta** (параметрическая геометрия, превью-рендеры, CAD-линт, экспорт GLB/STEP/STL/SVG). |
+| **`all`** | 40 | 5 961 (0%) | Полный набор (включая системные менеджеры Windows и опциональную почту для ИИ). |
+
+- **Что такое Skydive Overlay 2.0?** Опциональный click-through слой на Rust (`291 КБ`, только Windows): рисует отдельный неоновый курсор ИИ, подсветку кнопок, стрелки и перехват `2×Esc` / `Pause/Break` на 60–144 fps. Если выключить его в Настройках — процесс не запускается, а его инструкции полностью убираются из контекста ИИ (`0` токенов).
+- **Зачем здесь Sculta (`cad`)?** Это опциональный 3D/CAD-модуль для генерации, превью и экспорта параметрических моделей. Если ты пишешь код или запускаешь Рой, просто выбери профиль `code` или `swarm` — Sculta не займёт ни одного токена.
+
+### Как Рой 2.0 работает с веб-чатами?
+
+Обычные браузерные вкладки ChatGPT, Gemini и Claude сами по себе не работают как фоновые демоны. Рой 2.0 координирует их через общее состояние на сервере MCP:
+1. Одно окно запускается как **Командир** (`leader`), остальные — как **Исполнители** или **Суб-агенты** (ждут в правом столбике, по умолчанию строго read-only).
+2. Все участники видят общую **DAG-доску задач**, **блокировки файлов**, **доску решений** и **inbox**. После задачи агент вызывает read-only `swarm_read(action="wait")` (keep-alive возвращает компактный ответ `unchanged:true` ~25 токенов в простое).
+3. Для полностью автоматических вкладок в репозитории есть **опциональный** userscript (`firefox_userscripts/ncodex-swarm-autopilot.user.js`, **выключен по умолчанию**), который подчиняется глобальным кнопкам «Автопилот», «Пауза» и «Завершить рой».
+
+---
+
+## Модель безопасности (`/mcp` и локальная панель)
+
+Поскольку Ncodex даёт ИИ доступ к реальному ПК (а `.exe` пока не подписан платным сертификатом), по умолчанию всё работает по принципу *fail-closed*:
+
+- **Авторизация на `/mcp`**: любой внешний запрос без секретного пути `/mcp/<token>` или заголовка `Authorization: Bearer <token>` сразу получает `401`. Токен сбрасывается в 1 клик в Настройках.
+- **Жёсткие границы папок (ACL)**: каждый файловый инструмент проверяет канонический путь по спискам `roots` (чтение/запись), `readonly_paths` и `blocked_paths`. Всё, чего нет в списке, закрыто.
+- **Политика команд терминала**: на **Windows** команды по умолчанию **выключены (`off`)**, пока ты сам их не включишь (выполняются внутри kill-on-close Job Objects). На **Linux** в режиме песочницы они работают внутри **`bubblewrap` (`bwrap`)**. Опция `confirm_delete` требует подтверждения перед удалением файлов.
+- **Обратимость и стоп-кран**: перед каждой правкой сохраняется бэкап, удаления уходят в корзину Ncodex, `undo_change` / `undo_all` откатывают работу агента, а кнопка **⏸ Стоп / Пауза** мгновенно останавливает фоновые задачи и блокирует новые вызовы ИИ.
+- **Изолированная панель и ноль телеметрии**: веб-панель слушает строго `127.0.0.1` (`ui_key`, cookie `HttpOnly; SameSite=Strict`, `Origin`, `X-Ncodex-UI`, строгий CSP) и **никогда** не пробрасывается через туннель. Никакой аналитики и скрытых запросов.
+
+---
+
+## Архитектура
+
+```mermaid
+flowchart LR
+    AI["ИИ-клиент<br/>(ChatGPT / Claude / Gemini / Cursor)"] -- "HTTPS Streamable HTTP<br/>/mcp/&lt;token&gt; или Bearer" --> TUN["Исходящий туннель<br/>(ngrok / cloudflared / WSS relay)"]
+    TUN -- "127.0.0.1:8765<br/>(проверка токена)" --> MCP["MCP-сервер Ncodex<br/>(Python 3.10+ stdlib)"]
+    MCP --> ACL["ACL папок<br/>roots / readonly / blocked"]
+    ACL --> TOOLS["Инструменты и Рой 2.0<br/>(bwrap / Job Objects / Undo)"]
+    MCP -. "опц., только Win" .-> OV["Skydive Overlay 2.0<br/>(Rust, 291 КБ)"]
+    UI["Браузер /<br/>ncodex-app.exe (WebView2)"] -- "127.0.0.1:8766<br/>(ui_key + CSP, без туннеля)" --> PANEL["Локальная панель<br/>(12 языков + SSE)"]
+    PANEL <--> MCP
+```
+
+---
+
+## Когда нужен Ncodex, а когда хватит обычного stdio MCP
+
+| Критерий | Обычный stdio MCP-сервер | Ncodex v2.0.0 |
+|---|---|---|
+| Облачные веб-чаты (**ChatGPT / Gemini / Notion AI**) | Нужны отдельный туннель и авторизация | Из коробки (5 режимов туннеля + auth gate) |
+| Установка **без Python / Node** на Windows | Обычно требует `npx` / `uv` / `pip` | Единый `.exe` (`13.32 МБ`) с встроенным Python 3.12 |
+| **Экономия токенов** при 30–40 инструментах | Полные схемы на каждом ходу | Профили (**−47…−70%**) + сжатие логов |
+| **Рой между разными ИИ** (DAG, замки, ревью) | Нет | Встроенный Рой 2.0 + пул суб-агентов |
+| Один простой локальный инструмент (напр. только SQLite) | **Проще взять его напрямую** | Избыточен, если не нужны туннели/UI/откат |
 
 ---
 
@@ -34,8 +94,8 @@
 
 ### Windows 10 / 11 (рекомендуется)
 1. Скачай **`Ncodex-Setup-2.0.0-x64.exe`** со страницы [Releases](../../releases/latest).
-2. Пройди мастер установки (12 языков, установка для текущего пользователя, опционально: ярлык на рабочем столе, автозапуск и `cloudflared`).
-3. Нажми **Ссылка MCP** в сайдбаре и вставь адрес в ChatGPT / Claude / Gemini / Notion AI / Cursor.
+2. Пройди мастер (установка для текущего пользователя, без прав администратора, опционально: ярлык, автозапуск и `cloudflared`).
+3. Нажми **Ссылка MCP** в сайдбаре и вставь адрес в свой ИИ-клиент.
 
 ### Linux и macOS
 Скачай `ncodex-2.0.0-linux.tar.gz` или `ncodex-2.0.0-macos.tar.gz` из [Releases](../../releases/latest):
@@ -47,7 +107,7 @@ chmod +x install.sh uninstall.sh
 ./install.sh --enable
 ```
 
-Флаги: `--yes`, `--lang ru|en|...`, `--with-screen` (Linux Xvfb + Tesseract), `--no-setup`, `--dry-run`.
+Поддерживаются `pacman`, `apt`, `dnf`, `zypper` и `brew`; автозапуск через `systemd --user` (Linux) и `launchd` (macOS). Флаги: `--yes`, `--lang ru|en|...`, `--with-screen` (Linux Xvfb + Tesseract), `--no-setup`, `--dry-run`.
 
 ### Пакетные менеджеры (Scoop / Homebrew / winget)
 
@@ -63,9 +123,9 @@ brew tap GhosTnever-lkm/tap
 brew install ncodex
 ```
 
-**Windows (манифесты winget):** готовые манифесты лежат в [packaging/winget/](packaging/winget/) и проверены командой `winget validate`.
+**Windows (манифесты winget):** готовые манифесты лежат в [packaging/winget/](packaging/winget/) и прошли `winget validate`.
 
-> **Подпись `.exe` и SmartScreen:** `Ncodex-Setup-2.0.0-x64.exe` пока без платного EV/OV сертификата Authenticode (доступна бесплатная программа SignPath для open-source). Проверяй целостность через `SHA256SUMS.txt`. В скрипте [build_windows_installer.ps1](scripts/build_windows_installer.ps1) уже встроен опциональный флаг `-SignCertThumbprint`.
+> **Подпись `.exe` и SmartScreen:** `Ncodex-Setup-2.0.0-x64.exe` пока без платного OV/EV сертификата Authenticode (доступна бесплатная программа SignPath для open-source). Проверяй целостность через `SHA256SUMS.txt`. В скрипте [build_windows_installer.ps1](scripts/build_windows_installer.ps1) уже встроен опциональный флаг `-SignCertThumbprint`.
 
 ### Из исходников
 ```bash
@@ -94,7 +154,7 @@ python app/ncodex.py gui
 
 ## Режимы туннеля
 
-Через туннель наружу идёт **только** `/mcp` (веб-панель всегда остаётся на `127.0.0.1`). Подробные пошаговые инструкции — в [docs/TUNNELS.md](docs/TUNNELS.md).
+Наружу через туннель идёт **только** `/mcp` (веб-панель всегда остаётся на `127.0.0.1`). Подробные пошаговые гайды — в [docs/TUNNELS.md](docs/TUNNELS.md).
 
 | Режим | Аккаунт | Постоянный адрес | Работает через прокси/VPN |
 |---|---|---|---|
@@ -110,18 +170,6 @@ python app/ncodex.py gui
 
 Замеры выполнены на Windows 11 (Python 3.12, Rust 1.100 MSVC release):
 
-### Профили инструментов MCP
-
-| Профиль | Инструментов | Оценка токенов/ход | Экономия к `all` |
-|---|---:|---:|---:|
-| `all` | 40 | 5 961 | 0% |
-| `swarm` | 24 | 3 141 | **47%** |
-| `desktop` | 18 | 2 805 | **53%** |
-| `code` | 21 | 2 177 | **63%** |
-| `cad` | 13 | 1 815 | **70%** |
-
-### Скорость и размер
-
 | Метрика | Значение |
 |---|---|
 | `detect_proxies()` холодный параллельный скан | **164.5 мс** |
@@ -129,13 +177,13 @@ python app/ncodex.py gui
 | `run_sync("echo bench-ok")` полный прогон | **563.0 мс** *(было ~11.4 с до кэша)* |
 | Нативная оболочка (`ncodex-app.exe`) | **594 КБ** (608 256 Б) |
 | Нативный Skydive Overlay (`ncodex-overlay.exe`) | **291 КБ** (297 984 Б) |
-| Единый установщик (`Ncodex-Setup-2.0.0-x64.exe`) | **13.31 МБ** *(внутри Python 3.12.9 + оба Rust-бинарника + 12 языков)* |
+| Единый установщик (`Ncodex-Setup-2.0.0-x64.exe`) | **13.32 МБ** *(внутри Python 3.12.9 + оба Rust-бинарника + 12 языков)* |
 
 ---
 
-## 12 языков
+## Локализация (12 языков)
 
-Все словари лежат в `app/ui/locales/*.json` (по 488 ключей, автоматический тест `tests/test_i18n.py` проверяет 100% совпадение ключей и `{placeholder}`, отсутствие пустых строк и UTF-8 без BOM):
+Все 12 словарей лежат в `app/ui/locales/*.json` (по 488 ключей, автотест `tests/test_i18n.py` проверяет 100% совпадение ключей и `{placeholder}`, отсутствие пустых строк и UTF-8 без BOM) и переключаются на лету в панели, трее Windows и установщике:
 
 `English` · `Русский` · `Українська` · `Deutsch` · `Français` · `Español` · `Português (BR)` · `Polski` · `Türkçe` · `简体中文` · `日本語` · `한국어` (+ `Авто`).
 
@@ -150,22 +198,15 @@ python app/ncodex.py gui
 - [Кроссплатформенность](docs/CROSS_PLATFORM.md) — матрица возможностей Windows / Linux / macOS.
 - [Архитектура и безопасность](docs/ARCHITECTURE.md) — модули, границы доступа, защита панели и IPC.
 
-## Тесты и сборка
+## Проверки и CI
+
+На каждый push запускаются **7 проверок** в [GitHub Actions](https://github.com/GhosTnever-lkm/ncodex/actions/workflows/ci.yml), включая **Clean-VM E2E** (установка → живой MCP/Swarm HTTP-прогон → удаление) на `windows-latest`, `ubuntu-latest` и `macos-latest`.
 
 ```bash
 python -m unittest tests/test_i18n.py tests/test_cross_platform.py tests/test_ncodex_upgrades.py -v
+python tests/test_e2e_live.py
 node --check app/ui/i18n.js app/ui/core.js app/ui/settings.js app/ui/swarm.js app/ui/web3d.js
 bash -n install.sh uninstall.sh
-```
-
-Сборка Windows `.exe`-установщика:
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_windows_installer.ps1
-```
-
-Сборка Unix-архивов (`.tar.gz`):
-```bash
-python scripts/build_unix_tarball.py linux macos
 ```
 
 ---
