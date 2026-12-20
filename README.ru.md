@@ -157,7 +157,7 @@ brew install ncodex
 
 **Windows (манифесты winget):** готовые манифесты лежат в [packaging/winget/](packaging/winget/) и прошли `winget validate`.
 
-> **Подпись `.exe` и SmartScreen:** `Ncodex-Setup-2.0.0-x64.exe` пока без платного OV/EV сертификата Authenticode (доступна бесплатная программа SignPath для open-source). Проверяй целостность через `SHA256SUMS.txt`. В скрипте [build_windows_installer.ps1](scripts/build_windows_installer.ps1) уже встроен опциональный флаг `-SignCertThumbprint`.
+> **Подпись `.exe` и SmartScreen:** `Ncodex-Setup-2.0.0-x64.exe` пока без сертификата Authenticode (подготовка к бесплатному open-source подписанию через SignPath Foundation описана в [Code Signing Policy](docs/CODE_SIGNING_POLICY.md)). Проверяй целостность через `SHA256SUMS.txt`. В скрипте [build_windows_installer.ps1](scripts/build_windows_installer.ps1) также встроен флаг `-SignCertThumbprint`.
 
 ### Из исходников
 ```bash

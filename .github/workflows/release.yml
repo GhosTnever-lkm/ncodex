@@ -11,6 +11,8 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    outputs:
+      artifact-id: ${{ steps.upload-win.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -21,10 +23,36 @@ jobs:
         run: |
           $ver = "${{ github.ref_name }}".TrimStart('v')
           ./scripts/build_windows_installer.ps1 -Version $ver
-      - uses: actions/upload-artifact@v4
+      - name: Upload unsigned Windows installer artifact
+        id: upload-win
+        uses: actions/upload-artifact@v4
         with:
           name: windows-installer
           path: dist/Ncodex-Setup-*-x64.exe
+
+  # Optional automated SignPath Foundation signing.
+  # Activates only after approval when repo variable SIGNPATH_ENABLED=true
+  # and secrets SIGNPATH_API_TOKEN / SIGNPATH_ORG_ID are configured.
+  sign-windows:
+    if: vars.SIGNPATH_ENABLED == 'true'
+    needs: [build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Submit Windows installer to SignPath Foundation
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+          project-slug: ncodex
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ needs.build-windows.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-windows
+      - name: Upload signed Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer-signed
+          path: signed-windows/Ncodex-Setup-*-x64.exe
 
   build-unix:
     runs-on: ubuntu-latest
@@ -42,13 +70,24 @@ jobs:
           path: dist/ncodex-*.tar.gz
 
   publish:
-    needs: [build-windows, build-unix]
+    needs: [build-windows, build-unix, sign-windows]
+    if: always() && needs.build-windows.result == 'success' && needs.build-unix.result == 'success' && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
+        if: needs.sign-windows.result == 'success'
         with:
+          name: windows-installer-signed
           path: dist
-          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        if: needs.sign-windows.result != 'success'
+        with:
+          name: windows-installer
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: unix-tarballs
+          path: dist
       - name: Generate SHA256SUMS.txt
         working-directory: dist
         run: sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt

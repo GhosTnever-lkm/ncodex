@@ -157,7 +157,7 @@ brew install ncodex
 
 **Windows (winget manifests):** ready-to-submit manifests live in [packaging/winget/](packaging/winget/) and pass `winget validate`.
 
-> **SmartScreen / Code Signing note:** `Ncodex-Setup-2.0.0-x64.exe` is currently unsigned (Authenticode certificates require paid OV/EV verification or free OSS approval via SignPath). Verify integrity via `SHA256SUMS.txt`. Maintainers can sign builds automatically with `scripts/build_windows_installer.ps1 -SignCertThumbprint <THUMBPRINT>`.
+> **SmartScreen / Code Signing note:** `Ncodex-Setup-2.0.0-x64.exe` is currently unsigned (Authenticode certificates require paid OV/EV verification or free OSS approval via SignPath Foundation — see [Code Signing Policy](docs/CODE_SIGNING_POLICY.md)). Verify integrity via `SHA256SUMS.txt`. Maintainers can also sign locally with `scripts/build_windows_installer.ps1 -SignCertThumbprint <THUMBPRINT>`.
 
 ### From Source
 ```bash
