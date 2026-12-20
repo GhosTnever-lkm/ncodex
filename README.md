@@ -12,7 +12,7 @@
 
 [English](README.md) · [Русский](README.ru.md) · [Tunnels](docs/TUNNELS.md) · [AI Clients](docs/AI_CLIENTS.md) · [Settings](docs/SETTINGS.md) · [Swarm](docs/SWARM.md) · [Architecture](docs/ARCHITECTURE.md)
 
-![Ncodex Swarm 2.0 Command Center](docs/images/swarm-en.png)
+![Ncodex Swarm 2.0 & 3D Web live demo](docs/images/ncodex-demo.gif)
 
 </div>
 
@@ -48,6 +48,24 @@ chmod +x install.sh uninstall.sh
 ```
 
 Optional flags: `--yes`, `--lang en|ru|...`, `--with-screen` (Linux Xvfb + Tesseract), `--no-setup`, `--dry-run`.
+
+### Package Managers (Scoop / Homebrew / winget)
+
+**Windows (Scoop):**
+```powershell
+scoop bucket add ghostnever https://github.com/GhosTnever-lkm/scoop-bucket
+scoop install ncodex
+```
+
+**macOS & Linux (Homebrew):**
+```bash
+brew tap GhosTnever-lkm/tap
+brew install ncodex
+```
+
+**Windows (winget manifests):** ready-to-submit manifests live in [packaging/winget/](packaging/winget/) and are validated with `winget validate`.
+
+> **SmartScreen / Code Signing note:** `Ncodex-Setup-2.0.0-x64.exe` is currently unsigned (Authenticode certificates require paid OV/EV verification or free OSS approval via SignPath). You can verify its exact checksum against `SHA256SUMS.txt`. Maintainers can sign builds automatically with `scripts/build_windows_installer.ps1 -SignCertThumbprint <THUMBPRINT>`.
 
 ### From Source
 ```bash

@@ -7,7 +7,9 @@ param(
   [string]$Version = "2.0.0",
   [string]$PythonEmbedVersion = "3.12.9",
   [switch]$SkipRustBuild,
-  [switch]$Offline
+  [switch]$Offline,
+  [string]$SignCertThumbprint = "",
+  [string]$SignTimestampUrl = "http://timestamp.digicert.com"
 )
 
 $ErrorActionPreference = "Stop"
@@ -128,6 +130,19 @@ $IssPath = Join-Path $Root "installer\ncodex.iss"
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
 $OutExe = Join-Path $DistDir "Ncodex-Setup-$Version-x64.exe"
+if ($SignCertThumbprint) {
+  $SignTool = Get-Command signtool -ErrorAction SilentlyContinue
+  if (-not $SignTool) {
+    $SignToolPath = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "\\x64\\" } | Sort-Object FullName -Descending | Select-Object -First 1
+    if ($SignToolPath) { $SignTool = $SignToolPath.FullName }
+  } else {
+    $SignTool = $SignTool.Source
+  }
+  if (-not $SignTool) { throw "signtool.exe not found (install Windows SDK to sign executables)." }
+  Write-Host "==> Signing $OutExe with certificate $SignCertThumbprint ..."
+  & $SignTool sign /sha1 $SignCertThumbprint /fd SHA256 /tr $SignTimestampUrl /td SHA256 /v $OutExe
+  if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
+}
 $ExeInfo = Get-Item $OutExe
 $Sha = (Get-FileHash -Algorithm SHA256 $OutExe).Hash.ToLower()
 Write-Host "==> BUILT: $($ExeInfo.FullName) ($([math]::Round($ExeInfo.Length / 1MB, 2)) MB)"

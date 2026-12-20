@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: GhosTnever-lkm.Ncodex
+PackageVersion: 2.0.0
+PackageLocale: en-US
+Publisher: GhosTnever-lkm
+PublisherUrl: https://github.com/GhosTnever-lkm
+PublisherSupportUrl: https://github.com/GhosTnever-lkm/ncodex/issues
+Author: GhosTnever-lkm
+PackageName: Ncodex
+PackageUrl: https://github.com/GhosTnever-lkm/ncodex
+License: MIT
+LicenseUrl: https://github.com/GhosTnever-lkm/ncodex/blob/main/LICENSE
+ShortDescription: Universal MCP bridge connecting any AI client to your PC with Swarm 2.0 and 12-language UI.
+Description: >-
+  Connect ChatGPT, Claude, Gemini, Notion AI, or Cursor directly to your computer over MCP.
+  Includes a 12-language Web UI, Swarm 2.0 Command Center, token-saving tool profiles,
+  bundled portable Python 3.12, native Rust/WebView2 desktop shell, and Skydive Overlay 2.0.
+Tags:
+  - mcp
+  - ai
+  - agent
+  - swarm
+  - automation
+ReleaseNotesUrl: https://github.com/GhosTnever-lkm/ncodex/releases/tag/v2.0.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

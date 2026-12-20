@@ -12,7 +12,7 @@
 
 [English](README.md) · [Русский](README.ru.md) · [Туннели](docs/TUNNELS.md) · [ИИ-клиенты](docs/AI_CLIENTS.md) · [Настройки](docs/SETTINGS.md) · [Рой](docs/SWARM.md) · [Архитектура](docs/ARCHITECTURE.md)
 
-![Ncodex Swarm 2.0 Command Center](docs/images/swarm-ru.png)
+![Живая демка Ncodex Рой 2.0 и 3D-паутина](docs/images/ncodex-demo.gif)
 
 </div>
 
@@ -48,6 +48,24 @@ chmod +x install.sh uninstall.sh
 ```
 
 Флаги: `--yes`, `--lang ru|en|...`, `--with-screen` (Linux Xvfb + Tesseract), `--no-setup`, `--dry-run`.
+
+### Пакетные менеджеры (Scoop / Homebrew / winget)
+
+**Windows (Scoop):**
+```powershell
+scoop bucket add ghostnever https://github.com/GhosTnever-lkm/scoop-bucket
+scoop install ncodex
+```
+
+**macOS и Linux (Homebrew):**
+```bash
+brew tap GhosTnever-lkm/tap
+brew install ncodex
+```
+
+**Windows (манифесты winget):** готовые манифесты лежат в [packaging/winget/](packaging/winget/) и проверены командой `winget validate`.
+
+> **Подпись `.exe` и SmartScreen:** `Ncodex-Setup-2.0.0-x64.exe` пока без платного EV/OV сертификата Authenticode (доступна бесплатная программа SignPath для open-source). Проверяй целостность через `SHA256SUMS.txt`. В скрипте [build_windows_installer.ps1](scripts/build_windows_installer.ps1) уже встроен опциональный флаг `-SignCertThumbprint`.
 
 ### Из исходников
 ```bash
