@@ -13,6 +13,6 @@ Commands:
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/GhosTnever-lkm/ncodex/releases/download/v2.2.0/Ncodex-Setup-2.2.0-x64.exe
-    InstallerSha256: A4F17C6A1BEAB0B5EB8B6EF56886C25FC52E129229DB23514FB19DB53B39C045
+    InstallerSha256: 2F48EAE591F31A8C048AF6712ED8667874E1C206D28EE8172CE4DFB375E2804C
 ManifestType: installer
 ManifestVersion: 1.6.0
