@@ -1159,20 +1159,34 @@ const SWARM_UI = (() => {
         ctx.fill();
       }
 
-      // Числовой счётчик взаимодействий на линии
+      // Числовой счётчик взаимодействий на линии (сдвиг при столкновении с пилюлей)
       if (!e.isAll && e.count >= 2 && (!hoveredId || related)) {
-        const tPos = isLeaderEdge ? 0.56 : 0.48;
-        const pt = quadPt(a, cx, cy, b, tPos);
+        const tCands = isLeaderEdge ? [0.56, 0.40, 0.70, 0.30] : [0.48, 0.34, 0.64, 0.24];
         ctx.font = '600 10px Inter,system-ui,sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         const txt = String(e.count);
         const tw = ctx.measureText(txt).width + 7;
-        ctx.fillStyle = th.bg;
-        ctx.globalAlpha = 0.92;
-        ctx.fillRect(pt.x - tw / 2, pt.y - 6.5, tw, 13);
-        ctx.fillStyle = isLeaderEdge ? th.text : th.muted;
-        ctx.fillText(txt, pt.x, pt.y + 0.5);
+        const thH = 13;
+        let placedPt = null;
+        for (const tPos of tCands) {
+          const cand = quadPt(a, cx, cy, b, tPos);
+          let hitsPill = false;
+          for (const p of proj.values()) {
+            if (Math.abs(cand.x - p.x) < p.pw / 2 + tw / 2 + 5 && Math.abs(cand.y - p.y) < p.ph / 2 + thH / 2 + 4) {
+              hitsPill = true;
+              break;
+            }
+          }
+          if (!hitsPill) { placedPt = cand; break; }
+        }
+        if (placedPt) {
+          ctx.fillStyle = th.bg;
+          ctx.globalAlpha = 0.92;
+          ctx.fillRect(placedPt.x - tw / 2, placedPt.y - 6.5, tw, thH);
+          ctx.fillStyle = isLeaderEdge ? th.text : th.muted;
+          ctx.fillText(txt, placedPt.x, placedPt.y + 0.5);
+        }
       }
       ctx.restore();
     }

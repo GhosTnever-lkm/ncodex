@@ -170,7 +170,11 @@ python app/ncodex.py gui
 
 ## Скриншоты
 
-| Настройки и выбор из 12 языков | Skydive Overlay 2.0 (Windows) |
+| Палитра команд (`Ctrl+K`) | Офлайн Sculta 3D Studio (`.stl` / `.obj` / `.glb`) |
+|---|---|
+| ![Палитра команд](docs/images/cmdk-palette.png) | ![Sculta 3D Studio](docs/images/sculta-3d.png) |
+
+| Пресеты дизайна (`Antigravity` / `Codex` / `Claude`) и 12 языков | Skydive Overlay 2.0 (Windows) |
 |---|---|
 | ![Настройки](docs/images/settings-connect.png) | ![Skydive Overlay](docs/images/settings-overlay.png) |
 

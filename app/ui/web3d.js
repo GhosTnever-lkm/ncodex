@@ -640,7 +640,12 @@ const WEB3D = (() => {
       if (prio >= 30 || (hovSet && hovSet.has(n.id))) labelCandidates.push({n, p, rad, energy, dim, prio});
     }
 
-    // 10. Non-overlapping labels
+    // 10. Non-overlapping labels (avoid neighboring spheres + clamp inside canvas)
+    const nodeBoxes = ordered.map(({n, p}) => {
+      const r = Math.max(3.2, n.r * p.sc) + (n.kind === 'core' ? 7 : 3);
+      return {id: n.id, x: p.sx - r, y: p.sy - r, w: r * 2, h: r * 2};
+    });
+    const rectHits = (ax, ay, aw, ah, b) => !(ax + aw < b.x || ax > b.x + b.w || ay + ah < b.y || ay > b.y + b.h);
     labelCandidates.sort((a, b) => b.prio - a.prio || a.p.z - b.p.z);
     const placed = [];
     for (const item of labelCandidates) {
@@ -649,13 +654,27 @@ const WEB3D = (() => {
       const font = (n.kind === 'core' ? '600 12.5px ' : isBig ? '600 11px ' : '10px ') + 'Inter,system-ui,sans-serif';
       ctx.font = font;
       const tw = ctx.measureText(n.label).width;
-      const bx = p.sx - tw * 0.5 - 5, by = p.sy + rad + 4, bw = tw + 10, bh = isBig ? 17 : 15;
-      const hits = placed.some(r => !(bx + bw < r.x || bx > r.x + r.w || by + bh < r.y || by > r.y + r.h));
-      if (hits && prio < 85) continue;
+      const bw = tw + 10, bh = isBig ? 17 : 15;
+      const bx = Math.max(6, Math.min(cw - bw - 6, p.sx - tw * 0.5 - 5));
+      const yCandidates = [
+        Math.max(6, Math.min(ch - bh - 6, p.sy + rad + 5)),
+        Math.max(6, Math.min(ch - bh - 6, p.sy - rad - bh - 5)),
+      ];
+      let chosenY = null;
+      for (const cy of yCandidates) {
+        const hitLabel = placed.some(r => rectHits(bx, cy, bw, bh, r));
+        const hitNode = nodeBoxes.some(nb => nb.id !== n.id && rectHits(bx, cy, bw, bh, nb));
+        if (!hitLabel && !hitNode) { chosenY = cy; break; }
+      }
+      if (chosenY === null) {
+        if (prio < 85) continue;
+        chosenY = yCandidates[0];
+      }
+      const by = chosenY;
       placed.push({x: bx, y: by, w: bw, h: bh});
       ctx.save();
       ctx.globalAlpha = (energy > 0.15 || isBig ? 0.94 : 0.78) * dim;
-      if (isBig || energy > 0.25 || (hovSet && hovSet.has(n.id))) {
+      if (isBig || energy > 0.2 || prio >= 50 || (hovSet && hovSet.has(n.id))) {
         ctx.fillStyle = th.labelBg;
         ctx.beginPath();
         if (ctx.roundRect) ctx.roundRect(bx, by, bw, bh, 4); else ctx.rect(bx, by, bw, bh);
@@ -664,7 +683,7 @@ const WEB3D = (() => {
       ctx.font = font;
       ctx.textAlign = 'center';
       ctx.fillStyle = (energy > 0.2 || isBig || (hovSet && hovSet.has(n.id))) ? th.text : th.muted;
-      ctx.fillText(n.label, p.sx, by + bh - 4);
+      ctx.fillText(n.label, bx + bw * 0.5, by + bh - 4);
       ctx.restore();
     }
 

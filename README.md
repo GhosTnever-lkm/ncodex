@@ -170,7 +170,11 @@ python app/ncodex.py gui
 
 ## Screenshots
 
-| Settings & 12-Language Selector | Skydive Overlay 2.0 (Windows) |
+| Command Palette (`Ctrl+K`) | Offline Sculta 3D Studio (`.stl` / `.obj` / `.glb`) |
+|---|---|
+| ![Command Palette](docs/images/cmdk-palette.png) | ![Sculta 3D Studio](docs/images/sculta-3d.png) |
+
+| Design Presets (`Antigravity` / `Codex` / `Claude`) & 12 Languages | Skydive Overlay 2.0 (Windows) |
 |---|---|
 | ![Settings](docs/images/settings-connect.png) | ![Skydive Overlay Settings](docs/images/settings-overlay.png) |
 

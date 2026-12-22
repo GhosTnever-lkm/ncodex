@@ -299,11 +299,11 @@
         const pc = proj(t.c[0], t.c[1], t.c[2], cw, ch);
 
         const cross = (pb.x - pa.x) * (pc.y - pa.y) - (pb.y - pa.y) * (pc.x - pa.x);
-        if (!st.wireframe && cross > 0) continue; // backface cull
+        if (!st.wireframe && cross < 0) continue; // backface cull (Y-down screen coords, camera at -Z)
         const depth = (pa.z + pb.z + pc.z) / 3;
-        const ndl = Math.abs(nx1 * lx + ny2 * ly + nz2 * lz);
+        const ndl = Math.max(0, nx1 * lx + ny2 * ly + nz2 * lz);
         const hemi = 0.5 + 0.5 * ny2;
-        const shade = Math.min(1.0, 0.24 + ndl * 0.62 + hemi * 0.14);
+        const shade = Math.min(1.0, 0.26 + ndl * 0.60 + hemi * 0.14);
         drawList.push({pa, pb, pc, depth, shade});
       }
       drawList.sort((a, b) => b.depth - a.depth);
