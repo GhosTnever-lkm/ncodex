@@ -151,7 +151,7 @@ def win_open(target: str) -> bool:
         return False
 
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 APP = "ncodex"
 HOME = Path.home()
 if IS_WIN:
@@ -185,7 +185,7 @@ else:
 APP_FILES = ("ncodex.py", "ncodex_gui.py", "ncodex_ui.html", "ncodex_inline.js", "ncodex.svg", "ncodex.ico",
              "ncodex_managers.py", "ncodex_mcp_hub.py", "ncodex_overlay.py", "ncodex_sculta.py", "ncodex_swarm.py",
              "ncodex_tray.py", "ncodex_win.py", "ncodex_winscreen.py",
-             "ui/styles.css", "ui/i18n.js", "ui/core.js", "ui/settings.js", "ui/web3d.js", "ui/swarm.js",
+             "ui/styles.css", "ui/i18n.js", "ui/icons.js", "ui/core.js", "ui/settings.js", "ui/web3d.js", "ui/swarm.js", "ui/cmdk.js", "ui/sculta3d.js",
              "ui/locales/en.json", "ui/locales/ru.json", "ui/locales/uk.json", "ui/locales/de.json",
              "ui/locales/fr.json", "ui/locales/es.json", "ui/locales/pt-BR.json", "ui/locales/pl.json",
              "ui/locales/tr.json", "ui/locales/zh-CN.json", "ui/locales/ja.json", "ui/locales/ko.json",

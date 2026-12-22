@@ -281,14 +281,14 @@ fn argb(a: i32, r: u8, g: u8, b: u8) -> Argb {
 
 fn hex_rgb(name: &str) -> (u8, u8, u8) {
     match name {
-        "cyan" => (56, 189, 248),
-        "indigo" => (129, 140, 248),
+        "cyan" => (110, 158, 248),
+        "indigo" => (139, 148, 242),
         "violet" => (167, 139, 250),
-        "emerald" => (52, 211, 153),
-        "amber" => (251, 191, 36),
-        "red" => (248, 113, 113),
-        "white" => (248, 250, 252),
-        _ => (56, 189, 248),
+        "emerald" => (52, 184, 133),
+        "amber" => (224, 165, 70),
+        "red" => (229, 103, 103),
+        "white" => (236, 238, 242),
+        _ => (110, 158, 248),
     }
 }
 
@@ -2191,7 +2191,7 @@ impl Engine {
             let px = (HUD_W as f32 - pw) * 0.5;
             let py = 6.0;
 
-            fill_round_rect(g.0, px, py, pw, ph, 22.0, argb((232.0 * fade) as i32, 10, 15, 28));
+            fill_round_rect(g.0, px, py, pw, ph, 22.0, argb((232.0 * fade) as i32, 15, 16, 19));
             draw_round_rect(g.0, px, py, pw, ph, 22.0, argb((210.0 * fade) as i32, r, gr, b), 1.6);
 
             let dot_r = 4.0 + (pulse_bucket as f32 / 8.0) * 1.6;
@@ -2208,7 +2208,7 @@ impl Engine {
                 20.0,
                 self.fonts.hud,
                 self.fonts.sf_left,
-                argb((252.0 * fade) as i32, 248, 250, 252),
+                argb((252.0 * fade) as i32, 236, 238, 242),
             );
             self.fonts.draw(
                 g.0,
@@ -2219,7 +2219,7 @@ impl Engine {
                 16.0,
                 self.fonts.sub,
                 self.fonts.sf_left,
-                argb((190.0 * fade) as i32, 148, 163, 184),
+                argb((190.0 * fade) as i32, 158, 164, 176),
             );
         }
         self.hud_win.show();
@@ -2277,7 +2277,7 @@ impl Engine {
             let ph = 22.0;
             let px = if flip_x { tip_x - pw - 10.0 } else { tip_x + 20.0 };
             let py = if flip_y { tip_y - ph - 8.0 } else { tip_y + 16.0 };
-            fill_round_rect(g.0, px, py, pw, ph, 11.0, argb((230.0 * fade) as i32, 12, 18, 34));
+            fill_round_rect(g.0, px, py, pw, ph, 11.0, argb((230.0 * fade) as i32, 21, 22, 25));
             draw_round_rect(g.0, px, py, pw, ph, 11.0, argb((220.0 * fade) as i32, r, gr, b), 1.4);
             self.fonts.draw(
                 g.0,
@@ -2288,7 +2288,7 @@ impl Engine {
                 ph,
                 self.fonts.tag,
                 self.fonts.sf_center,
-                argb((252.0 * fade) as i32, 248, 250, 252),
+                argb((252.0 * fade) as i32, 236, 238, 242),
             );
         }
         self.cursor_win.show();
@@ -2391,7 +2391,7 @@ impl Engine {
                     let ph = 24.0;
                     let px = hx.clamp(8.0, (mw as f32 - pw - 8.0).max(8.0));
                     let py = if hy - ph - 8.0 > 58.0 { hy - ph - 8.0 } else { hy + hl.h + 8.0 };
-                    fill_round_rect(g.0, px, py, pw, ph, 7.0, argb((228.0 * fade) as i32, 12, 18, 34));
+                    fill_round_rect(g.0, px, py, pw, ph, 7.0, argb((228.0 * fade) as i32, 21, 22, 25));
                     draw_round_rect(g.0, px, py, pw, ph, 7.0, argb((205.0 * fade) as i32, r, gr, b), 1.4);
                     self.fonts.draw(g.0, &hl.label, px + 8.0, py, pw - 16.0, ph, self.fonts.tag, self.fonts.sf_center, argb((252.0 * fade) as i32, 248, 250, 252));
                 }
@@ -2444,7 +2444,7 @@ impl Engine {
                     let ph = 26.0;
                     let px = (x1 - pw * 0.5).clamp(8.0, (mw as f32 - pw - 8.0).max(8.0));
                     let py = (y1 - ph * 0.5).clamp(60.0, (mh as f32 - ph - 8.0).max(60.0));
-                    fill_round_rect(g.0, px, py, pw, ph, 8.0, argb((232.0 * fade) as i32, 12, 18, 34));
+                    fill_round_rect(g.0, px, py, pw, ph, 8.0, argb((232.0 * fade) as i32, 21, 22, 25));
                     draw_round_rect(g.0, px, py, pw, ph, 8.0, argb((220.0 * fade) as i32, r, gr, b), 1.6);
                     self.fonts.draw(g.0, &ar.label, px + 8.0, py, pw - 16.0, ph, self.fonts.tag, self.fonts.sf_center, argb((255.0 * fade) as i32, 248, 250, 252));
                 }
@@ -2489,7 +2489,7 @@ impl Engine {
                 let ph = 26.0;
                 let px = (bx - pw * 0.5).clamp(8.0, (mw as f32 - pw - 8.0).max(8.0));
                 let py = (by - ph).clamp(60.0, (mh as f32 - ph - 8.0).max(60.0));
-                fill_round_rect(g.0, px, py, pw, ph, 8.0, argb((230.0 * fade) as i32, 12, 18, 34));
+                fill_round_rect(g.0, px, py, pw, ph, 8.0, argb((230.0 * fade) as i32, 21, 22, 25));
                 draw_round_rect(g.0, px, py, pw, ph, 8.0, argb((215.0 * fade) as i32, r, gr, b), 1.5);
                 self.fonts.draw(g.0, &bd.text, px + 8.0, py, pw - 16.0, ph, self.fonts.tag, self.fonts.sf_center, argb((252.0 * fade) as i32, 248, 250, 252));
             }

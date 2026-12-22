@@ -18,6 +18,47 @@ RESTART_KEYS = {"port", "ui_port"}
 MSG_TTL = 20 * 60          # недоставленное сообщение агенту «протухает» через 20 минут
 _SVC = {"t": 0.0, "v": None}
 _UI_CACHE = {"mtime": None, "data": b""}
+_ASSET_CACHE: dict[str, tuple[tuple[int, int], bytes, bytes, str]] = {}
+_ASSET_CACHE_LOCK = threading.Lock()
+
+
+def _load_cached_asset(path: Path) -> tuple[bytes, bytes, str] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    sig = (st.st_mtime_ns, st.st_size)
+    key = str(path)
+    with _ASSET_CACHE_LOCK:
+        hit = _ASSET_CACHE.get(key)
+        if hit and hit[0] == sig:
+            return hit[1], hit[2], hit[3]
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    gz = gzip.compress(raw, compresslevel=5) if len(raw) > 512 else b""
+    etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+    with _ASSET_CACHE_LOCK:
+        if len(_ASSET_CACHE) > 96:
+            _ASSET_CACHE.clear()
+        _ASSET_CACHE[key] = (sig, raw, gz, etag)
+    return raw, gz, etag
+
+
+def _etag_matches(header_val: str | None, etag: str) -> bool:
+    if not header_val or not etag:
+        return False
+    norm = etag[2:] if etag.startswith("W/") else etag
+    for part in header_val.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if tok == "*":
+            return True
+        if tok == etag or (tok[2:] if tok.startswith("W/") else tok) == norm:
+            return True
+    return False
 
 UI_LOCKED_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width"><title>ncodex</title>
@@ -1156,20 +1197,34 @@ class UIHandler(BaseHTTPRequestHandler):
         return any(hmac.compare_digest(c.encode("utf-8", "replace"), good) for c in cands)
 
     def _send(self, code: int, body=b"", ctype: str = "application/json; charset=utf-8",
-              headers: dict | None = None) -> None:
+              headers: dict | None = None, gz_body: bytes | None = None) -> None:
         if isinstance(body, (dict, list)):
             body = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8")
         elif isinstance(body, str):
             body = body.encode("utf-8")
+        hdrs = dict(headers or {})
+        compressible = (
+            code == 200
+            and len(body) > 512
+            and "Content-Encoding" not in hdrs
+            and ctype.startswith(("text/", "application/javascript", "application/json", "image/svg"))
+        )
+        if compressible:
+            hdrs.setdefault("Vary", "Accept-Encoding")
+            if "gzip" in (self.headers.get("Accept-Encoding") or "").lower():
+                compressed = gz_body if gz_body else gzip.compress(body, compresslevel=5)
+                if compressed and len(compressed) < len(body):
+                    body = compressed
+                    hdrs["Content-Encoding"] = "gzip"
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        if "Cache-Control" not in (headers or {}):
+        if "Cache-Control" not in hdrs:
             self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        for k, v in (headers or {}).items():
+        for k, v in hdrs.items():
             self.send_header(k, v)
         if self.close_connection:
             self.send_header("Connection", "close")
@@ -1221,6 +1276,15 @@ class UIHandler(BaseHTTPRequestHandler):
                 return self._send(403, UI_LOCKED_HTML, "text/html; charset=utf-8")
             if not self._authed():
                 return self._send(403, UI_LOCKED_HTML, "text/html; charset=utf-8")
+            cached = _load_cached_asset(UI_HTML)
+            if cached is not None:
+                raw, gz, etag = cached
+                if _etag_matches(self.headers.get("If-None-Match"), etag):
+                    return self._send(304, b"", "text/html; charset=utf-8",
+                                      headers={"ETag": etag, "Cache-Control": "no-cache"})
+                return self._send(200, raw, "text/html; charset=utf-8",
+                                  headers={"Content-Security-Policy": UI_CSP, "ETag": etag, "Cache-Control": "no-cache"},
+                                  gz_body=gz)
             return self._send(200, self._html(), "text/html; charset=utf-8",
                               headers={"Content-Security-Policy": UI_CSP})
         if path in ("/favicon.svg", "/favicon.ico"):
@@ -1238,7 +1302,13 @@ class UIHandler(BaseHTTPRequestHandler):
                 ".json": "application/json; charset=utf-8",
                 ".svg": "image/svg+xml",
             }.get(ext, "application/octet-stream")
-            return self._send(200, target.read_bytes(), ctype, headers={"Cache-Control": "no-cache"})
+            cached = _load_cached_asset(target)
+            if cached is None:
+                return self._send(404, {"error": "asset not found"})
+            raw, gz, etag = cached
+            if _etag_matches(self.headers.get("If-None-Match"), etag):
+                return self._send(304, b"", ctype, headers={"ETag": etag, "Cache-Control": "no-cache"})
+            return self._send(200, raw, ctype, headers={"ETag": etag, "Cache-Control": "no-cache"}, gz_body=gz)
         if path == "/api/swarm/autopilot":
             q_key = (q.get("key") or [""])[0].strip()
             key_ok = bool(q_key) and hmac.compare_digest(q_key.encode("utf-8", "replace"), ui_key().encode())
@@ -1294,8 +1364,24 @@ class UIHandler(BaseHTTPRequestHandler):
                 if not target.is_relative_to(base) or not target.is_file():
                     raise UIError("файл не найден", 404)
                 ext = target.suffix.lower()
-                ctype = "image/png" if ext == ".png" else ("image/svg+xml" if ext == ".svg" else "application/octet-stream")
-                return self._send(200, target.read_bytes(), ctype, headers={"Cache-Control": "private, max-age=300"})
+                ctype = {
+                    ".png": "image/png",
+                    ".svg": "image/svg+xml",
+                    ".stl": "model/stl",
+                    ".obj": "text/plain; charset=utf-8",
+                    ".glb": "model/gltf-binary",
+                    ".3mf": "model/3mf",
+                    ".step": "application/step",
+                    ".stp": "application/step",
+                }.get(ext, "application/octet-stream")
+                try:
+                    st = target.stat()
+                    etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+                except OSError:
+                    raise UIError("файл не найден", 404)
+                if _etag_matches(self.headers.get("If-None-Match"), etag):
+                    return self._send(304, b"", ctype, headers={"ETag": etag, "Cache-Control": "private, max-age=300"})
+                return self._send(200, target.read_bytes(), ctype, headers={"ETag": etag, "Cache-Control": "private, max-age=300"})
             if path == "/api/chat/file":
                 return self._serve_chat_file(q)
         except UIError as e:

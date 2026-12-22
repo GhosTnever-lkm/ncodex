@@ -1,10 +1,21 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" data-preset="antigravity">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
 <title>ncodex</title>
+<script>
+(function(){
+  try {
+    var t = localStorage.getItem('ncodex-theme') || 'dark';
+    var p = localStorage.getItem('ncodex-preset') || 'antigravity';
+    if (t === 'auto') document.documentElement.removeAttribute('data-theme');
+    else document.documentElement.setAttribute('data-theme', t);
+    document.documentElement.setAttribute('data-preset', (p === 'codex' || p === 'claude') ? p : 'antigravity');
+  } catch (e) {}
+})();
+</script>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/ui/styles.css">
 </head>
@@ -14,12 +25,12 @@
     <div class="sb-head">
       <div class="sb-brand">
         <span class="sb-logo" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l6 4-6 4"/><path d="M13 16h6"/></svg>
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l6 4-6 4"/><path d="M13 16h6"/></svg>
         </span>
         <span class="sb-title">ncodex</span>
       </div>
       <button class="icon-btn" id="sb-collapse" type="button" title="Collapse/expand sidebar" aria-label="Collapse sidebar" data-i18n-title="nav.collapse" data-i18n-aria="nav.collapse_aria">
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+        <span class="btn-ic" data-icon="chevron-left" data-icon-size="14"></span>
       </button>
     </div>
 
@@ -30,25 +41,31 @@
           <span class="conn-lbl" data-i18n="nav.mcp_link">MCP Link</span>
           <span id="st-text" class="conn-sub" data-i18n="common.loading">loading…</span>
         </span>
-        <svg class="conn-ic" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        <span class="conn-ic" data-icon="copy" data-icon-size="13"></span>
       </button>
     </div>
 
+    <button class="cmdk-trigger" id="cmdk-open" type="button" title="Command palette (Ctrl+K)" data-i18n-title="cmdk.trigger_title">
+      <span class="nav-ic" data-icon="search" data-icon-size="13"></span>
+      <span class="cmdk-trig-lbl" data-i18n="cmdk.trigger">Commands…</span>
+      <kbd class="kbd-chip">Ctrl K</kbd>
+    </button>
+
     <nav id="tabs" aria-label="Main navigation" data-i18n-aria="nav.label">
       <button data-tab="swarm" class="nav-item active" title="Agent Swarm (Command Center)" data-i18n-title="nav.swarm_title">
-        <span class="nav-ic">🐝</span><span class="nav-lbl" data-i18n="nav.swarm">Swarm</span><span class="badge" id="b-swarm"></span>
+        <span class="nav-ic" data-icon="swarm" data-icon-size="15"></span><span class="nav-lbl" data-i18n="nav.swarm">Swarm</span><span class="badge" id="b-swarm"></span>
       </button>
       <button data-tab="chat" class="nav-item" title="Live activity feed and chat with AI" data-i18n-title="nav.activity_title">
-        <span class="nav-ic">💬</span><span class="nav-lbl" data-i18n="nav.activity">Activity</span><span class="badge" id="b-chat"></span>
+        <span class="nav-ic" data-icon="activity" data-icon-size="15"></span><span class="nav-lbl" data-i18n="nav.activity">Activity</span><span class="badge" id="b-chat"></span>
       </button>
       <button data-tab="web3d" class="nav-item" title="3D web of tool calls and plugins" data-i18n-title="nav.web3d_title">
-        <span class="nav-ic">🕸️</span><span class="nav-lbl" data-i18n="nav.web3d">3D Web</span><span class="badge" id="b-web3d"></span>
+        <span class="nav-ic" data-icon="web3d" data-icon-size="15"></span><span class="nav-lbl" data-i18n="nav.web3d">3D Web</span><span class="badge" id="b-web3d"></span>
       </button>
       <button data-tab="screen" class="nav-item" title="Hidden agent screen" data-i18n-title="nav.screen_title">
-        <span class="nav-ic">🖥️</span><span class="nav-lbl" data-i18n="nav.screen">Screen</span>
+        <span class="nav-ic" data-icon="screen" data-icon-size="15"></span><span class="nav-lbl" data-i18n="nav.screen">Screen</span>
       </button>
       <button data-tab="settings" class="nav-item" title="Connection, profiles, plugins, and system settings" data-i18n-title="nav.settings_title">
-        <span class="nav-ic">⚙️</span><span class="nav-lbl" data-i18n="nav.settings">Settings</span><span class="badge" id="b-settings"></span>
+        <span class="nav-ic" data-icon="settings" data-icon-size="15"></span><span class="nav-lbl" data-i18n="nav.settings">Settings</span><span class="badge" id="b-settings"></span>
       </button>
     </nav>
 
@@ -57,13 +74,13 @@
     <div class="sb-drawer-btns" aria-label="Inspector tools" data-i18n-aria="nav.inspector_tools">
       <div class="sb-sec-title" data-i18n="nav.inspector">Inspector</div>
       <button class="nav-item sub-nav" data-drawer="changes" id="dr-btn-changes" type="button" title="File changes and undo history" data-i18n-title="nav.changes_title">
-        <span class="nav-ic">🧾</span><span class="nav-lbl" data-i18n="nav.changes">Changes</span><span class="badge" id="b-changes"></span>
+        <span class="nav-ic" data-icon="changes" data-icon-size="14"></span><span class="nav-lbl" data-i18n="nav.changes">Changes</span><span class="badge" id="b-changes"></span>
       </button>
       <button class="nav-item sub-nav" data-drawer="jobs" id="dr-btn-jobs" type="button" title="Background processes (background=true)" data-i18n-title="nav.jobs_title">
-        <span class="nav-ic">⚡</span><span class="nav-lbl" data-i18n="nav.jobs">Jobs</span><span class="badge" id="b-jobs"></span>
+        <span class="nav-ic" data-icon="jobs" data-icon-size="14"></span><span class="nav-lbl" data-i18n="nav.jobs">Jobs</span><span class="badge" id="b-jobs"></span>
       </button>
       <button class="nav-item sub-nav" data-drawer="log" id="dr-btn-log" type="button" title="System log" data-i18n-title="nav.log_title">
-        <span class="nav-ic">📜</span><span class="nav-lbl" data-i18n="nav.log">Log</span>
+        <span class="nav-ic" data-icon="log" data-icon-size="14"></span><span class="nav-lbl" data-i18n="nav.log">Log</span>
       </button>
     </div>
 
@@ -72,10 +89,13 @@
         <span class="sb-sec-title" data-i18n="nav.profile">MCP Profile</span>
         <select id="profile-select" title="MCP tool profile (saves context tokens)" data-i18n-title="nav.profile_title"></select>
       </div>
-      <button class="btn pause-btn" id="btn-pause" type="button" title="Stop active commands and pause AI calls" data-i18n="nav.pause" data-i18n-title="nav.pause_title">⏸ Stop / Pause</button>
+      <button class="btn pause-btn" id="btn-pause" type="button" title="Stop active commands and pause AI calls" data-i18n-title="nav.pause_title">
+        <span class="btn-ic" id="btn-pause-ic" data-icon="pause" data-icon-size="13"></span>
+        <span class="pause-lbl" id="btn-pause-lbl" data-i18n="nav.pause">Stop / Pause</span>
+      </button>
     </div>
   </aside>
-  <div class="split-handle split-v sb-resizer" id="sb-resizer" role="separator" aria-orientation="vertical" title="Потяни, чтобы изменить ширину меню (двойной клик - сбросить)"></div>
+  <div class="split-handle split-v sb-resizer" id="sb-resizer" role="separator" aria-orientation="vertical" title="Drag to resize sidebar (double-click to reset)" data-i18n-title="ui.resize_sidebar"></div>
 
   <div id="workspace">
     <div id="conn-banner" class="hidden"></div>
@@ -84,13 +104,21 @@
         <!-- 1. SWARM (Command Center) -->
         <section class="tab active" id="tab-swarm">
           <div class="swarm-top">
-            <span class="glass-pill"><span class="pdot" id="s3d-dot"></span><span id="s3d-status" data-i18n="swarm.status_off">Swarm is off</span></span>
+            <span class="status-pill"><span class="pdot" id="s3d-dot"></span><span id="s3d-status" data-i18n="swarm.status_off">Swarm is off</span></span>
             <span class="spacer"></span>
             <button class="btn sm" id="sw-toggle" type="button" data-i18n="swarm.enable">Enable Swarm</button>
-            <button class="btn sm" id="sw-autopilot" type="button" title="Global Swarm Autopilot toggle for Userscript" data-i18n="swarm.autopilot_off" data-i18n-title="swarm.autopilot_title">⚡ Autopilot: OFF</button>
-            <button class="btn sm danger" id="sw-shutdown" type="button" title="Send stop signal to all agents and Commander" data-i18n="swarm.shutdown" data-i18n-title="swarm.shutdown_title">🛑 End Swarm</button>
+            <button class="btn sm" id="sw-autopilot" type="button" title="Global Swarm Autopilot toggle for Userscript" data-i18n-title="swarm.autopilot_title">
+              <span class="btn-ic" data-icon="bolt" data-icon-size="13"></span>
+              <span id="sw-autopilot-lbl" data-i18n="swarm.autopilot_off">Autopilot: OFF</span>
+            </button>
+            <button class="btn sm danger" id="sw-shutdown" type="button" title="Send stop signal to all agents and Commander" data-i18n-title="swarm.shutdown_title">
+              <span class="btn-ic" data-icon="stop" data-icon-size="12"></span>
+              <span data-i18n="swarm.shutdown">End Swarm</span>
+            </button>
             <div class="menu-wrap">
-              <button class="btn sm icon-only" id="sw-more-btn" type="button" title="More graph and swarm options" aria-label="More" data-i18n-title="swarm.more_title" data-i18n-aria="common.more">⋯</button>
+              <button class="btn sm icon-only" id="sw-more-btn" type="button" title="More graph and swarm options" aria-label="More" data-i18n-title="swarm.more_title" data-i18n-aria="common.more">
+                <span class="btn-ic" data-icon="more" data-icon-size="15"></span>
+              </button>
               <div class="popover hidden" id="sw-more-menu">
                 <button class="pop-item on" id="s3d-layout" type="button" data-i18n="swarm.layout_ring">Layout: Ring</button>
                 <button class="pop-item" id="s3d-orbit" type="button" data-i18n="swarm.orbit">3D orbit</button>
@@ -99,8 +127,8 @@
                 <button class="pop-item" id="s3d-reset" type="button" data-i18n="swarm.reset_view">Reset view</button>
                 <button class="pop-item" id="s3d-demo" type="button" data-i18n="swarm.demo">Demo Swarm</button>
                 <div class="pop-sep"></div>
-                <button class="pop-item on" id="sw-sound-toggle" type="button" title="Мягкий звуковой сигнал при need_human или завершении Роя">🔔 Звук уведомлений</button>
-                <button class="pop-item" id="sw-export-md" type="button" title="Скачать итог сессии Роя в Markdown">📄 Экспорт отчёта (.md)</button>
+                <button class="pop-item on" id="sw-sound-toggle" type="button" title="Soft sound notification on need_human or Swarm completion" data-i18n="swarm.sound_toggle" data-i18n-title="swarm.sound_toggle_title">Notification sound</button>
+                <button class="pop-item" id="sw-export-md" type="button" title="Download Swarm session summary as Markdown" data-i18n="swarm.export_md" data-i18n-title="swarm.export_md_title">Export report (.md)</button>
                 <div class="pop-sep"></div>
                 <button class="pop-item danger" id="sw-reset" type="button" data-i18n="swarm.clear_all">Clear Swarm</button>
               </div>
@@ -110,55 +138,68 @@
           <div class="swarm-workspace">
             <div class="sw-main">
               <div class="sw-goal-bar">
-                <textarea id="sw-goal" rows="1" placeholder="🎯 Swarm goal…" title="Shared Swarm goal (Shift+Enter — новая строка, ⤢ — полный текст)" data-i18n-placeholder="swarm.goal_ph" data-i18n-title="swarm.goal_title"></textarea>
-                <button class="btn sm icon-only ghost-b" id="sw-goal-expand" type="button" title="Открыть / редактировать полную цель роя" aria-label="Full goal">⤢</button>
+                <textarea id="sw-goal" rows="1" placeholder="Swarm goal…" title="Shared Swarm goal" data-i18n-placeholder="swarm.goal_ph" data-i18n-title="swarm.goal_title"></textarea>
+                <button class="btn sm icon-only ghost-b" id="sw-goal-expand" type="button" title="Open / edit full Swarm goal" aria-label="Full goal" data-i18n-title="swarm.goal_expand_title" data-i18n-aria="swarm.goal_expand_title">
+                  <span class="btn-ic" data-icon="expand" data-icon-size="13"></span>
+                </button>
                 <button class="btn sm" id="sw-goal-save" type="button" data-i18n="common.save">Save</button>
                 <span class="sw-bar-sep"></span>
-                <button class="btn sm primary" id="sw-copy-leader" type="button" title="Copy Commander prompt" data-i18n="swarm.copy_leader" data-i18n-title="swarm.copy_leader_title">👑 Commander</button>
-                <button class="btn sm" id="sw-copy-worker" type="button" title="Copy Worker prompt" data-i18n="swarm.copy_worker" data-i18n-title="swarm.copy_worker_title">🤖 Worker</button>
-                <button class="btn sm sw-sub-btn" id="sw-copy-subagent" type="button" title="Copy Sub-agent prompt (read-only helper in the right rail)" data-i18n="swarm.copy_subagent" data-i18n-title="swarm.copy_subagent_title">🧩 Sub-agent</button>
-                <button class="btn sm icon-only ghost-b" id="sw-copy-ap-key" type="button" title="Copy X-Ncodex-Key for Swarm Autopilot Userscript" aria-label="Autopilot Key" data-i18n-title="swarm.copy_ap_key_title" data-i18n-aria="swarm.copy_ap_key_aria">🔑</button>
+                <button class="btn sm primary" id="sw-copy-leader" type="button" title="Copy Commander prompt" data-i18n-title="swarm.copy_leader_title">
+                  <span class="btn-ic" data-icon="crown" data-icon-size="13"></span>
+                  <span data-i18n="swarm.copy_leader">Commander</span>
+                </button>
+                <button class="btn sm" id="sw-copy-worker" type="button" title="Copy Worker prompt" data-i18n-title="swarm.copy_worker_title">
+                  <span class="btn-ic" data-icon="bot" data-icon-size="13"></span>
+                  <span data-i18n="swarm.copy_worker">Worker</span>
+                </button>
+                <button class="btn sm sw-sub-btn" id="sw-copy-subagent" type="button" title="Copy Sub-agent prompt (read-only helper in the right rail)" data-i18n-title="swarm.copy_subagent_title">
+                  <span class="btn-ic" data-icon="puzzle" data-icon-size="13"></span>
+                  <span data-i18n="swarm.copy_subagent">Sub-agent</span>
+                </button>
+                <button class="btn sm icon-only ghost-b" id="sw-copy-ap-key" type="button" title="Copy X-Ncodex-Key for Swarm Autopilot Userscript" aria-label="Autopilot Key" data-i18n-title="swarm.copy_ap_key_title" data-i18n-aria="swarm.copy_ap_key_aria">
+                  <span class="btn-ic" data-icon="key" data-icon-size="13"></span>
+                </button>
               </div>
               <div id="swarm3d-wrap">
                 <canvas id="swarm3d-canvas"></canvas>
-                <div class="web3d-legend">
-                  <span><b style="color:#f8fafc">→</b> <em style="font-style:normal" data-i18n="swarm.legend_link">link</em></span>
-                  <span><i style="background:#f97316"></i><em style="font-style:normal" data-i18n="swarm.legend_leader">Commander</em></span>
-                  <span><i style="background:#2dd4bf"></i><em style="font-style:normal" data-i18n="swarm.legend_subagent">sub-agent</em></span>
-                  <span><i style="background:transparent;border:1.5px dashed #38bdf8"></i><em style="font-style:normal" data-i18n="swarm.legend_waiting">waiting</em></span>
-                  <span><i style="background:#ef4444"></i><em style="font-style:normal" data-i18n="swarm.legend_locks">locks</em></span>
+                <div class="web3d-legend swarm-legend">
+                  <span><b class="lg-arrow">→</b><em data-i18n="swarm.legend_link">link</em></span>
+                  <span><i class="lg-dot" style="background:#d97757"></i><em data-i18n="swarm.legend_leader">Commander</em></span>
+                  <span><i class="lg-dot" style="background:#2dd4bf"></i><em data-i18n="swarm.legend_subagent">sub-agent</em></span>
+                  <span><i class="lg-dot lg-ring"></i><em data-i18n="swarm.legend_waiting">waiting</em></span>
+                  <span><i class="lg-dot" style="background:#e5534b"></i><em data-i18n="swarm.legend_locks">locks</em></span>
                 </div>
                 <div id="swarm3d-tip" class="hidden"></div>
               </div>
             </div>
 
-            <div class="split-handle split-v sw-resizer" id="sw-resizer" role="separator" aria-orientation="vertical" title="Потяни, чтобы изменить ширину панели (двойной клик - сбросить)"></div>
+            <div class="split-handle split-v sw-resizer" id="sw-resizer" role="separator" aria-orientation="vertical" title="Drag to resize panel (double-click to reset)" data-i18n-title="ui.resize_panel"></div>
 
             <div class="sw-side">
               <div class="sw-side-tabs" role="tablist">
-                <button class="sw-stab active" type="button" data-swtab="chat"><span data-i18n="swarm.tab_chat">💬 Chat</span> <span class="sw-tcnt" id="sw-msgs-cnt">0</span></button>
-                <button class="sw-stab" type="button" data-swtab="tasks"><span data-i18n="swarm.tab_tasks">📋 Tasks</span> <span class="sw-tcnt" id="sw-tasks-cnt">0</span></button>
-                <button class="sw-stab" type="button" data-swtab="members"><span data-i18n="swarm.tab_members">👥 Team</span> <span class="sw-tcnt" id="sw-agents-cnt">0</span></button>
-                <button class="sw-stab" type="button" data-swtab="decisions"><span data-i18n="swarm.tab_decisions">📌 Decisions</span> <span class="sw-tcnt" id="sw-dec-ver">v0</span></button>
+                <button class="sw-stab active" type="button" data-swtab="chat"><span class="btn-ic" data-icon="message" data-icon-size="13"></span><span data-i18n="swarm.tab_chat">Chat</span> <span class="sw-tcnt" id="sw-msgs-cnt">0</span></button>
+                <button class="sw-stab" type="button" data-swtab="tasks"><span class="btn-ic" data-icon="list-checks" data-icon-size="13"></span><span data-i18n="swarm.tab_tasks">Tasks</span> <span class="sw-tcnt" id="sw-tasks-cnt">0</span></button>
+                <button class="sw-stab" type="button" data-swtab="members"><span class="btn-ic" data-icon="users" data-icon-size="13"></span><span data-i18n="swarm.tab_members">Team</span> <span class="sw-tcnt" id="sw-agents-cnt">0</span></button>
+                <button class="sw-stab" type="button" data-swtab="decisions"><span class="btn-ic" data-icon="bookmark" data-icon-size="13"></span><span data-i18n="swarm.tab_decisions">Decisions</span> <span class="sw-tcnt" id="sw-dec-ver">v0</span></button>
               </div>
 
               <div class="sw-side-pane" data-swpane="chat">
                 <div class="sw-chat-bar">
                   <div class="sw-cf-pills" id="sw-chat-filters">
-                    <button class="sw-cf-pill active" type="button" data-cfilter="all">Все</button>
-                    <button class="sw-cf-pill" type="button" data-cfilter="me">Мне</button>
-                    <button class="sw-cf-pill" type="button" data-cfilter="reports">Доклады</button>
+                    <button class="sw-cf-pill active" type="button" data-cfilter="all" data-i18n="swarm.cf_all">All</button>
+                    <button class="sw-cf-pill" type="button" data-cfilter="me" data-i18n="swarm.cf_me">To me</button>
+                    <button class="sw-cf-pill" type="button" data-cfilter="reports" data-i18n="swarm.cf_reports">Reports</button>
                   </div>
-                  <input id="sw-chat-search" type="search" placeholder="Поиск…" autocomplete="off" title="Фильтр сообщений чата Роя">
+                  <input id="sw-chat-search" type="search" placeholder="Search…" autocomplete="off" title="Filter Swarm chat messages" data-i18n-placeholder="swarm.chat_search_ph" data-i18n-title="swarm.chat_search_title">
                 </div>
                 <div class="swarm-chat" id="sw-chat"></div>
                 <div class="sw-chat-foot">
                   <div class="swarm-row sw-chat-sel">
                     <select id="sw-say-as" title="Send message as" data-i18n-title="swarm.say_from_title"><option value="user" data-i18n="swarm.say_from_user">From: You</option></select>
                     <div class="sw-to-wrap" id="sw-to-wrap">
-                      <button class="sw-to-btn" id="sw-to-btn" type="button" title="Получатели в Рое (можно выбрать нескольких галочками)" aria-haspopup="listbox" aria-expanded="false">
+                      <button class="sw-to-btn" id="sw-to-btn" type="button" title="Recipients in Swarm" aria-haspopup="listbox" aria-expanded="false" data-i18n-title="swarm.say_to_title">
                         <span class="sw-to-label" id="sw-to-label" data-i18n="swarm.say_to_all">Everyone</span>
-                        <span class="sw-to-caret">▾</span>
+                        <span class="sw-to-caret" data-icon="chevron-down" data-icon-size="12"></span>
                       </button>
                       <div class="sw-to-menu hidden" id="sw-to-menu" role="listbox" aria-multiselectable="true"></div>
                     </div>
@@ -183,11 +224,11 @@
                     <option value="low" data-i18n="swarm.pri_low">Low</option>
                   </select>
                   <textarea id="sw-task-in" class="sw-inline-ta" rows="1" placeholder="New task (e.g. [QA] Verify…)" style="flex:1;min-width:90px" data-i18n-placeholder="swarm.task_in_ph"></textarea>
-                  <button class="btn sm primary" id="sw-task-add" type="button">+</button>
+                  <button class="btn sm primary icon-only" id="sw-task-add" type="button" aria-label="Add task"><span class="btn-ic" data-icon="plus" data-icon-size="14"></span></button>
                 </div>
                 <details class="sw-extra-opts">
                   <summary data-i18n="swarm.task_extra">Dependencies &amp; check_cmd</summary>
-                  <textarea id="sw-task-details" rows="3" placeholder="Подробное ТЗ / описание (до 12 000 символов; длинный текст из поля выше переносится сюда автоматически)" style="width:100%;margin-top:6px"></textarea>
+                  <textarea id="sw-task-details" rows="3" placeholder="Detailed specification (up to 12,000 chars)" style="width:100%;margin-top:6px" data-i18n-placeholder="swarm.task_details_ph"></textarea>
                   <div class="swarm-row" style="margin-top:6px">
                     <input id="sw-task-deps" type="text" placeholder="depends_on (T1, T2)" style="width:135px" data-i18n-placeholder="swarm.task_deps_ph">
                     <input id="sw-task-chk" type="text" placeholder="check_cmd (optional)" style="flex:1;min-width:110px" data-i18n-placeholder="swarm.task_chk_ph">
@@ -197,10 +238,10 @@
               </div>
 
               <div class="sw-side-pane hidden" data-swpane="members">
-                <div class="sw-section-h"><span data-i18n="swarm.members_heading">Members &amp; sub-agents</span><span class="small muted" id="sw-sub-summary"></span></div>
+                <div class="sw-section-h"><span data-i18n="swarm.members_heading">Members &amp; sub-agents</span><span class="small muted num" id="sw-sub-summary"></span></div>
                 <div class="swarm-list" id="sw-agents"></div>
                 <div class="sw-section-sep"></div>
-                <div class="sw-section-h"><span data-i18n="swarm.locks_heading">🔒 Locks &amp; build</span><button class="btn xs ghost" id="sw-unlock-all" type="button" data-i18n="swarm.unlock_all">Unlock all</button></div>
+                <div class="sw-section-h"><span class="sw-sec-lbl"><span class="btn-ic" data-icon="lock" data-icon-size="12"></span><span data-i18n="swarm.locks_heading">Locks &amp; build</span></span><button class="btn xs ghost" id="sw-unlock-all" type="button" data-i18n="swarm.unlock_all">Unlock all</button></div>
                 <div id="sw-build-lock" class="small muted hidden"></div>
                 <div class="swarm-list sw-locks-list" id="sw-locks"></div>
               </div>
@@ -208,7 +249,7 @@
               <div class="sw-side-pane hidden" data-swpane="decisions">
                 <div class="swarm-row">
                   <textarea id="sw-dec-in" class="sw-inline-ta" rows="1" placeholder="Shared rule for all agents…" style="flex:1" data-i18n-placeholder="swarm.dec_ph"></textarea>
-                  <button class="btn sm primary" id="sw-dec-add" type="button">+</button>
+                  <button class="btn sm primary icon-only" id="sw-dec-add" type="button" aria-label="Add decision"><span class="btn-ic" data-icon="plus" data-icon-size="14"></span></button>
                 </div>
                 <div class="swarm-list stretch-list" id="sw-decisions"></div>
               </div>
@@ -244,9 +285,9 @@
             <div id="attach-bar" class="hidden"></div>
             <div class="cbox">
               <input id="msg-file" type="file" multiple class="hidden">
-              <button class="btn ghost sm" id="attach-btn" type="button" title="Attach photo, video, or file (Ctrl+V / drag-and-drop)" aria-label="Attach file" data-i18n-title="act.attach_title" data-i18n-aria="act.attach_aria"><svg class="ic" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
+              <button class="btn ghost sm" id="attach-btn" type="button" title="Attach photo, video, or file (Ctrl+V / drag-and-drop)" aria-label="Attach file" data-i18n-title="act.attach_title" data-i18n-aria="act.attach_aria"><span class="btn-ic" data-icon="paperclip" data-icon-size="16"></span></button>
               <textarea id="msg-text" rows="1" placeholder="Message the AI agent while it works…" data-i18n-placeholder="act.msg_ph"></textarea>
-              <button class="btn primary" id="send" title="Send (Enter)" aria-label="Send" data-i18n-title="act.send_title" data-i18n-aria="act.send_aria"><svg class="ic" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5.5 11.5L12 5l6.5 6.5"/></svg></button>
+              <button class="btn primary" id="send" title="Send (Enter)" aria-label="Send" data-i18n-title="act.send_title" data-i18n-aria="act.send_aria"><span class="btn-ic" data-icon="send" data-icon-size="16"></span></button>
             </div>
             <div class="chint"><span id="msg-hint"></span>
               <select id="msg-target" title="Send to which chat" class="hidden" data-i18n-title="act.target_title"></select></div>
@@ -258,13 +299,21 @@
           <div id="web3d-wrap">
             <canvas id="web3d-canvas"></canvas>
             <div class="web3d-bar">
-              <span class="glass-pill"><span class="pdot" id="w3d-dot"></span><span id="w3d-status" data-i18n="web3d.ready">Web ready</span></span>
+              <span class="status-pill"><span class="pdot" id="w3d-dot"></span><span id="w3d-status" data-i18n="web3d.ready">Web ready</span></span>
               <span class="web3d-spacer"></span>
-              <button class="web3d-btn" id="w3d-pause" type="button" title="Stop active commands and pause AI" data-i18n="web3d.pause" data-i18n-title="web3d.pause_title">⏸ Pause</button>
-              <button class="web3d-btn" id="w3d-gallery" type="button" title="Open 3D renders and Sculta models gallery" data-i18n="web3d.gallery" data-i18n-title="web3d.gallery_title">🧊 3D Gallery</button>
+              <button class="web3d-btn" id="w3d-pause" type="button" title="Stop active commands and pause AI" data-i18n-title="web3d.pause_title">
+                <span class="btn-ic" id="w3d-pause-ic" data-icon="pause" data-icon-size="12"></span>
+                <span id="w3d-pause-lbl" data-i18n="web3d.pause">Pause</span>
+              </button>
+              <button class="web3d-btn" id="w3d-gallery" type="button" title="Open 3D renders and Sculta models gallery" data-i18n-title="web3d.gallery_title">
+                <span class="btn-ic" data-icon="cube" data-icon-size="13"></span>
+                <span data-i18n="web3d.gallery">3D Gallery</span>
+              </button>
               <button class="web3d-btn on" id="w3d-orbit" type="button" data-i18n="web3d.orbit">Auto-orbit</button>
               <div class="menu-wrap">
-                <button class="web3d-btn icon-only" id="w3d-more-btn" type="button" title="More actions" aria-label="More" data-i18n-title="common.more_actions" data-i18n-aria="common.more">⋯</button>
+                <button class="web3d-btn icon-only" id="w3d-more-btn" type="button" title="More actions" aria-label="More" data-i18n-title="common.more_actions" data-i18n-aria="common.more">
+                  <span class="btn-ic" data-icon="more" data-icon-size="15"></span>
+                </button>
                 <div class="popover hidden" id="w3d-more-menu">
                   <button class="pop-item" id="w3d-speed" type="button">Speed: 1x</button>
                   <button class="pop-item" id="w3d-reset" type="button" data-i18n="web3d.reset">Reset view</button>
@@ -273,15 +322,15 @@
               </div>
             </div>
             <div class="web3d-legend">
-              <span><i style="background:#a78bfa"></i><em style="font-style:normal" data-i18n="web3d.leg_clients">AI clients</em></span>
-              <span><i style="background:#38bdf8"></i><em style="font-style:normal" data-i18n="web3d.leg_core">ncodex (core)</em></span>
-              <span><i style="background:#34d399"></i><em style="font-style:normal" data-i18n="web3d.leg_files">Files</em></span>
-              <span><i style="background:#fbbf24"></i><em style="font-style:normal" data-i18n="web3d.leg_shell">Shell / Parallel</em></span>
-              <span><i style="background:#f472b6"></i><em style="font-style:normal" data-i18n="web3d.leg_mcp">MCP Plugins</em></span>
-              <span><i style="background:#22d3ee"></i><em style="font-style:normal" data-i18n="web3d.leg_sculta">3D / Sculta</em></span>
-              <span><i style="background:#818cf8"></i><em style="font-style:normal" data-i18n="web3d.leg_win">Windows</em></span>
-              <span><i style="background:#fb923c"></i><em style="font-style:normal" data-i18n="web3d.leg_screen">Screen / Email</em></span>
-              <span><i style="background:#f97316"></i><em style="font-style:normal" data-i18n="web3d.leg_swarm">Swarm</em></span>
+              <span><i class="lg-dot" style="background:#9d8cf2"></i><em data-i18n="web3d.leg_clients">AI clients</em></span>
+              <span><i class="lg-dot" style="background:#6e9ef8"></i><em data-i18n="web3d.leg_core">ncodex (core)</em></span>
+              <span><i class="lg-dot" style="background:#34b885"></i><em data-i18n="web3d.leg_files">Files</em></span>
+              <span><i class="lg-dot" style="background:#d99b3d"></i><em data-i18n="web3d.leg_shell">Shell / Parallel</em></span>
+              <span><i class="lg-dot" style="background:#d471a5"></i><em data-i18n="web3d.leg_mcp">MCP Plugins</em></span>
+              <span><i class="lg-dot" style="background:#38b2c4"></i><em data-i18n="web3d.leg_sculta">3D / Sculta</em></span>
+              <span><i class="lg-dot" style="background:#7e8ce0"></i><em data-i18n="web3d.leg_win">Windows</em></span>
+              <span><i class="lg-dot" style="background:#d98456"></i><em data-i18n="web3d.leg_screen">Screen / Email</em></span>
+              <span><i class="lg-dot" style="background:#d97757"></i><em data-i18n="web3d.leg_swarm">Swarm</em></span>
             </div>
             <div id="web3d-tip" class="hidden"></div>
             <div id="web3d-ticker"></div>
@@ -308,17 +357,22 @@
       </main>
 
       <!-- COLLAPSIBLE DRAWER (Changes / Jobs / Log) -->
-      <div class="split-handle drawer-resizer hidden" id="drawer-resizer" role="separator" title="Потяни, чтобы изменить размер панели (двойной клик - сбросить)"></div>
+      <div class="split-handle drawer-resizer hidden" id="drawer-resizer" role="separator" title="Drag to resize panel (double-click to reset)" data-i18n-title="ui.resize_panel"></div>
       <aside id="drawer" class="hidden dock-bottom" aria-label="Inspector" data-i18n-aria="drawer.aria">
         <div class="drawer-head">
           <div class="drawer-tabs">
-            <button class="dr-tab active" data-drtab="changes" type="button" data-i18n="drawer.changes">🧾 Changes</button>
-            <button class="dr-tab" data-drtab="jobs" type="button" data-i18n="drawer.jobs">⚡ Jobs</button>
-            <button class="dr-tab" data-drtab="log" type="button" data-i18n="drawer.log">📜 Log</button>
+            <button class="dr-tab active" data-drtab="changes" type="button"><span class="btn-ic" data-icon="changes" data-icon-size="13"></span><span data-i18n="drawer.changes">Changes</span></button>
+            <button class="dr-tab" data-drtab="jobs" type="button"><span class="btn-ic" data-icon="jobs" data-icon-size="13"></span><span data-i18n="drawer.jobs">Jobs</span></button>
+            <button class="dr-tab" data-drtab="log" type="button"><span class="btn-ic" data-icon="log" data-icon-size="13"></span><span data-i18n="drawer.log">Log</span></button>
           </div>
           <div class="btns">
-            <button class="btn xs ghost" id="drawer-dock" type="button" title="Toggle layout: bottom / right" data-i18n="drawer.dock_right" data-i18n-title="drawer.dock_title">⬒ Right</button>
-            <button class="btn xs ghost" id="drawer-close" type="button" title="Close panel" data-i18n-title="drawer.close_title">✕</button>
+            <button class="btn xs ghost" id="drawer-dock" type="button" title="Toggle layout: bottom / right" data-i18n-title="drawer.dock_title">
+              <span class="btn-ic" id="drawer-dock-ic" data-icon="dock-right" data-icon-size="13"></span>
+              <span id="drawer-dock-lbl" data-i18n="drawer.dock_right">Right</span>
+            </button>
+            <button class="btn xs ghost icon-only" id="drawer-close" type="button" title="Close panel" aria-label="Close" data-i18n-title="drawer.close_title" data-i18n-aria="common.close">
+              <span class="btn-ic" data-icon="x" data-icon-size="13"></span>
+            </button>
           </div>
         </div>
         <div class="drawer-body">
@@ -346,9 +400,12 @@
 </div>
 
 <div id="modal" class="hidden"><div class="box"><div class="mh"><span class="grow" id="m-title"></span>
-  <button class="btn sm ghost" id="m-x" title="Close" aria-label="Close" data-i18n-title="common.close" data-i18n-aria="common.close"><svg class="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div><div class="mb" id="m-body"></div><div class="mf" id="m-foot"></div></div></div>
+  <button class="btn sm ghost icon-only" id="m-x" title="Close" aria-label="Close" data-i18n-title="common.close" data-i18n-aria="common.close"><span class="btn-ic" data-icon="x" data-icon-size="15"></span></button></div><div class="mb" id="m-body"></div><div class="mf" id="m-foot"></div></div></div>
 <div id="toasts"></div>
+<script defer src="/ui/icons.js"></script>
 <script defer src="/ui/i18n.js"></script>
+<script defer src="/ui/sculta3d.js"></script>
+<script defer src="/ui/cmdk.js"></script>
 <script defer src="/ui/core.js"></script>
 <script defer src="/ui/settings.js"></script>
 <script defer src="/ui/web3d.js"></script>

@@ -17,7 +17,36 @@ const SWARM_UI = (() => {
     drag: false, lx: 0, ly: 0, mx: -999, my: -999, hover: null, lastTs: 0,
     cw: 640, ch: 420, tipKey: '',
     allBroadcastCount: 0,
+    routeCache: new Map(),
+    theme: null,
   };
+  function readCanvasTheme() {
+    const cs = getComputedStyle(document.documentElement);
+    const g = (k, fb) => cs.getPropertyValue(k).trim() || fb;
+    const isLight = document.documentElement.dataset.theme === 'light' ||
+      (!document.documentElement.hasAttribute('data-theme') && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+    return {
+      isLight,
+      bg: g('--cv-bg', isLight ? '#f8f9fb' : '#101114'),
+      grid: g('--cv-grid', isLight ? 'rgba(15,23,42,0.06)' : 'rgba(255,255,255,0.045)'),
+      node: g('--cv-node', isLight ? '#ffffff' : '#181a1f'),
+      nodeBorder: g('--cv-node-border', isLight ? 'rgba(15,23,42,0.22)' : 'rgba(255,255,255,0.26)'),
+      edge: g('--cv-edge', isLight ? 'rgba(30,41,59,0.22)' : 'rgba(226,232,240,0.24)'),
+      edgeStrong: g('--cv-edge-strong', isLight ? 'rgba(15,23,42,0.65)' : 'rgba(236,238,242,0.72)'),
+      text: g('--cv-text', isLight ? '#14161b' : '#eceef2'),
+      muted: g('--cv-muted', isLight ? '#647084' : '#8c93a2'),
+      railBg: g('--cv-rail-bg', isLight ? 'rgba(244,246,249,0.86)' : 'rgba(21,23,28,0.78)'),
+      railBorder: g('--cv-rail-border', isLight ? 'rgba(15,23,42,0.16)' : 'rgba(255,255,255,0.14)'),
+      subAccent: g('--cv-sub-accent', isLight ? '#0d9488' : '#2dd4bf'),
+      subBg: g('--cv-sub-bg', isLight ? 'rgba(232,248,246,0.95)' : 'rgba(16,38,38,0.92)'),
+      accent: g('--accent', isLight ? '#2563eb' : '#6e9ef8'),
+      red: g('--red', isLight ? '#dc2626' : '#e56767'),
+    };
+  }
+  function getTheme() {
+    if (!W.theme) W.theme = readCanvasTheme();
+    return W.theme;
+  }
   let sideTab = localStorage.getItem('ncodex-sw-tab') || 'chat';
   if (!['chat', 'tasks', 'members', 'decisions'].includes(sideTab)) sideTab = 'chat';
   let demoTimer = 0;
@@ -98,50 +127,50 @@ const SWARM_UI = (() => {
 
     const body = h('div', {class: 'sw-node-card'},
       h('div', {class: 'sw-node-meta'},
-        h('div', {}, h('b', {text: 'Роль: '}), h('span', {text: isLeader ? '👑 Командир' : (isSub ? `🧩 Суб-агент (${a.specialty || 'general'})` : (a.role || 'Исполнитель'))})),
-        h('div', {}, h('b', {text: 'Статус: '}), h('span', {text: isSub ? (busySub ? `помогает ${a.assigned_to_name || a.assigned_to}` : 'свободен в пуле') : (a.state || 'working')})),
-        (a.subagent_task || a.focus) ? h('div', {}, h('b', {text: 'Текущая работа: '}), h('span', {text: a.subagent_task || a.focus})) : null,
-        agTasks.length ? h('div', {}, h('b', {text: 'Активные задачи: '}), h('span', {text: agTasks.map(t => `${t.id} (${t.title})`).join('; ')})) : null
+        h('div', {}, h('b', {text: _t('swarm.role_lbl', null, 'Role: ')}), h('span', {text: isLeader ? _t('swarm.legend_leader', null, 'Commander') : (isSub ? `${_t('swarm.legend_subagent', null, 'Sub-agent')} (${a.specialty || 'general'})` : (a.role || 'Worker'))})),
+        h('div', {}, h('b', {text: _t('swarm.status_lbl', null, 'Status: ')}), h('span', {text: isSub ? (busySub ? `${_t('swarm.helping', null, 'helping')} ${a.assigned_to_name || a.assigned_to}` : _t('swarm.sub_docked_hint', null, 'docked in pool')) : (a.state || 'working')})),
+        (a.subagent_task || a.focus) ? h('div', {}, h('b', {text: _t('swarm.focus_lbl', null, 'Focus: ')}), h('span', {text: a.subagent_task || a.focus})) : null,
+        agTasks.length ? h('div', {}, h('b', {text: _t('swarm.active_tasks_lbl', null, 'Active tasks: ')}), h('span', {text: agTasks.map(t => `${t.id} (${t.title})`).join('; ')})) : null
       ),
       !demoMode ? h('div', {class: 'sw-node-row'},
         nameIn,
-        h('button', {class: 'btn sm primary', type: 'button', text: 'Переименовать', onclick: saveRename})
+        h('button', {class: 'btn sm primary', type: 'button', text: _t('swarm.rename_btn', null, 'Rename'), onclick: saveRename})
       ) : null,
       agLocks.length ? h('div', {},
-        h('div', {class: 'small muted', style: 'margin-bottom:4px;font-weight:600', text: `🔒 Заблокировано файлов: ${agLocks.length}`}),
+        h('div', {class: 'small muted', style: 'margin-bottom:4px;font-weight:600', text: _t('swarm.locked_count', {n: agLocks.length}, `Locked files: ${agLocks.length}`)}),
         h('div', {class: 'sw-node-locks'}, ...agLocks.map(lk =>
           h('div', {class: 'swarm-item'},
             h('code', {style: 'overflow:hidden;text-overflow:ellipsis', text: lk.path}),
-            !demoMode ? h('button', {class: 'btn xs ghost', text: 'Снять', onclick: () => api('/api/swarm/unlock', {path: lk.path}).then(r => { sync(r.swarm); toast('Замок снят'); }).catch(e => toast(e.message, true))}) : null
+            !demoMode ? h('button', {class: 'btn xs ghost', text: _t('swarm.unlock_one', null, 'Unlock'), onclick: () => api('/api/swarm/unlock', {path: lk.path}).then(r => { sync(r.swarm); toast(_t('swarm.unlocked_toast', null, 'Lock released')); }).catch(e => toast(e.message, true))}) : null
           )
         ))
       ) : null,
       h('div', {class: 'sw-node-row', style: 'justify-content:flex-end;margin-top:4px'},
-        h('button', {class: 'btn sm primary', type: 'button', text: '💬 Написать', onclick: () => {
+        h('button', {class: 'btn sm primary', type: 'button', onclick: () => {
           closeModal();
           replyToAgent(a.id);
-        }}),
-        (!demoMode && busySub) ? h('button', {class: 'btn sm', type: 'button', text: '↩ Вернуть в пул', onclick: () => {
+        }}, window.IC ? window.IC('message', 13) : null, _t('swarm.write_btn', null, 'Message')),
+        (!demoMode && busySub) ? h('button', {class: 'btn sm', type: 'button', onclick: () => {
           api('/api/swarm/subagent_release', {sid: a.id}).then(r => {
-            sync(r.swarm); toast('Суб-агент возвращён в пул');
+            sync(r.swarm); toast(_t('swarm.sub_return_toast', null, 'Sub-agent returned to pool'));
             closeModal();
           }).catch(e => toast(e.message, true));
-        }}) : null,
-        (!demoMode && !isLeader && !isSub) ? h('button', {class: 'btn sm', type: 'button', text: '👑 Сделать Командиром', onclick: () => {
+        }}, window.IC ? window.IC('undo', 13) : null, _t('swarm.sub_return_btn', null, 'Return to pool')) : null,
+        (!demoMode && !isLeader && !isSub) ? h('button', {class: 'btn sm', type: 'button', onclick: () => {
           api('/api/swarm/leader', {sid: a.id}).then(r => {
-            sync(r.swarm); toast('Назначен Командиром');
+            sync(r.swarm); toast(_t('swarm.sub_leader_updated', null, 'Promoted to Commander'));
             closeModal();
           }).catch(e => toast(e.message, true));
-        }}) : null,
-        !demoMode ? h('button', {class: 'btn sm danger', type: 'button', text: 'Остановить', onclick: () => {
+        }}, window.IC ? window.IC('crown', 13) : null, _t('swarm.sub_make_leader', null, 'Make Commander')) : null,
+        !demoMode ? h('button', {class: 'btn sm danger', type: 'button', onclick: () => {
           api('/api/swarm/dismiss', {sid: a.id}).then(r => {
-            sync(r.swarm); toast('Агент остановлен');
+            sync(r.swarm); toast(_t('swarm.sub_dismiss_toast', null, 'Agent dismissed'));
             closeModal();
           }).catch(e => toast(e.message, true));
-        }}) : null
+        }}, window.IC ? window.IC('stop', 12) : null, _t('swarm.sub_dismiss', null, 'Dismiss')) : null
       )
     );
-    modal((isLeader ? '👑 ' : (isSub ? '🧩 ' : '🤖 ')) + (a.name || a.id), body);
+    modal((a.name || a.id) + (isLeader ? ' · ' + _t('swarm.legend_leader', null, 'Commander') : (isSub ? ' · ' + _t('swarm.legend_subagent', null, 'Sub-agent') : '')), body);
   }
 
   function exportSwarmMarkdown() {
@@ -353,6 +382,7 @@ const SWARM_UI = (() => {
   }
 
   function rebuildGraph() {
+    W.routeCache.clear();
     const d = activeData();
     W.nodes.clear();
     W.edges = [];
@@ -434,15 +464,17 @@ const SWARM_UI = (() => {
       // Ring layout: Командир ровно наверху (12 часов), исполнители по эллипсу вокруг него
       const rx = 285, ry = 162;
       if (leader) {
-        addNode(leader, 0, -ry, 0, true);
+        addNode(leader, 0, -ry - 6, 0, true);
         const n = workers.length;
+        // Leave a wider angular gap around the leader at 12 o'clock so neighbors never touch it
+        const gap = n >= 6 ? 0.44 : 0.56;
+        const arc = Math.PI * 2 - gap * 2;
         workers.forEach((a, i) => {
-          // Равномерная дуга по часовой стрелке от 1 часа до 11 часов
-          const frac = (i + 1) / (n + 1);
-          const ang = -Math.PI / 2 + frac * Math.PI * 2;
+          const frac = n === 1 ? 0.5 : i / (n - 1);
+          const ang = -Math.PI / 2 + gap + frac * arc;
           const x = Math.cos(ang) * rx;
-          const y = Math.sin(ang) * ry;
-          const z = Math.sin(ang * 2) * 28;
+          const y = Math.sin(ang) * ry + 10;
+          const z = Math.sin(ang * 2) * 24;
           addNode(a, x, y, z, false);
         });
       } else {
@@ -555,8 +587,11 @@ const SWARM_UI = (() => {
     const z1 = p.x * sy + p.z * cy;
     const y2 = p.y * cx - z1 * sx;
     const z2 = p.y * sx + z1 * cx;
-    const fit = Math.min(graphW / 730, graphH / 385);
-    const fov = 760 * W.zoom * Math.max(0.56, Math.min(1.28, fit));
+    // Dynamic fit so bottom ring/tree nodes always clear the bottom sub-agent lane
+    const fitX = (graphW - 60) / 680;
+    const fitY = (graphH - 56) / 380;
+    const fit = Math.max(0.45, Math.min(1.22, Math.min(fitX, fitY)));
+    const fov = 760 * W.zoom * fit;
     const dist = 760 + z2;
     const sc = fov / Math.max(180, dist);
     return {x: graphW / 2 + x1 * sc, y: graphTop + graphH / 2 + y2 * sc, sc, z: z2};
@@ -851,13 +886,25 @@ const SWARM_UI = (() => {
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     if (cv.width !== cw * dpr || cv.height !== ch * dpr) { cv.width = cw * dpr; cv.height = ch * dpr; }
     const ctx = cv.getContext('2d');
+    const th = getTheme();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cw, ch);
+
+    // Subtle engineering dot grid background (minimal Antigravity/Codex aesthetic)
+    ctx.fillStyle = th.bg;
+    ctx.fillRect(0, 0, cw, ch);
+    ctx.fillStyle = th.grid;
+    const gStep = 26;
+    for (let gx = 13; gx < cw; gx += gStep) {
+      for (let gy = 13; gy < ch; gy += gStep) {
+        ctx.fillRect(gx, gy, 1.4, 1.4);
+      }
+    }
 
     W.zoom += (W.targetZoom - W.zoom) * Math.min(1, dt * 8);
     if (W.autoOrbit && !W.drag) W.rotY += dt * 0.22;
 
-    const laneH = 68;
+    const laneH = 66;
     const laneX = 10;
     const laneW = Math.max(200, cw - 20);
     const laneY = ch - laneH - 10;
@@ -866,21 +913,24 @@ const SWARM_UI = (() => {
     const railY = 10;
     const railH = Math.max(110, laneY - 20);
     W.railRect = {x: railX, y: railY, w: railW, h: railH};
-    const graphTop = 40;
+    const graphTop = 44;
     const graphW = Math.max(200, railX - 18);
-    const graphH = Math.max(140, laneY - graphTop - 16);
+    const graphH = Math.max(140, laneY - graphTop - 26);
 
     const proj = new Map();
+    const maxNodeY = laneY - 26;
     for (const [id, n] of W.nodes) {
       const p = project(n, graphW, graphH, graphTop);
-      const fontSize = Math.max(10, Math.min(12.5, 11.5 * p.sc));
-      ctx.font = `700 ${fontSize.toFixed(1)}px system-ui,sans-serif`;
+      const fontSize = Math.max(10, Math.min(12.2, 11.4 * p.sc));
+      ctx.font = `600 ${fontSize.toFixed(1)}px Inter,system-ui,sans-serif`;
       const textW = ctx.measureText(n.label || '').width;
-      const ph = Math.max(24, Math.min(34, (n.isLeader ? 30 : 27) * p.sc));
-      const dotR = Math.max(4.5, ph * 0.24);
-      const minW = Math.ceil(ph * 0.52 + dotR + 6 + textW + 14);
-      const pw = Math.max(minW, Math.min(190, (n.isLeader ? 132 : 118) * p.sc));
-      proj.set(id, {n, ...p, pw, ph});
+      const ph = Math.max(24, Math.min(32, (n.isLeader ? 29 : 26) * p.sc));
+      const dotR = Math.max(4, ph * 0.21);
+      const minW = Math.ceil(ph * 0.5 + dotR + 7 + textW + 14);
+      const pw = Math.max(minW, Math.min(186, (n.isLeader ? 128 : 114) * p.sc));
+      // Hard clamp vertical clearance so bottom pills never touch the active sub-agent lane
+      const clampedY = Math.min(maxNodeY - ph / 2, Math.max(graphTop + ph / 2 + 2, p.y));
+      proj.set(id, {n, ...p, y: clampedY, pw, ph});
     }
 
     // 0. Докнутый правый столбик (только свободные суб-агенты) и нижняя полоса «В РАБОТЕ» на всю ширину
@@ -889,63 +939,63 @@ const SWARM_UI = (() => {
 
     ctx.save();
     // Правый столбик
-    ctx.fillStyle = 'rgba(13,19,29,0.74)';
-    ctx.strokeStyle = 'rgba(45,212,191,0.28)';
+    ctx.fillStyle = th.railBg;
+    ctx.strokeStyle = th.railBorder;
     ctx.lineWidth = 1;
-    ctx.setLineDash([5, 4]);
+    ctx.setLineDash([4, 4]);
     ctx.beginPath();
-    if (ctx.roundRect) ctx.roundRect(railX, railY, railW, railH, 11);
+    if (ctx.roundRect) ctx.roundRect(railX, railY, railW, railH, 10);
     else ctx.rect(railX, railY, railW, railH);
     ctx.fill();
     ctx.stroke();
     ctx.setLineDash([]);
-    ctx.fillStyle = '#5eead4';
-    ctx.font = '700 10px system-ui,sans-serif';
+    ctx.fillStyle = th.muted;
+    ctx.font = '600 9.5px Inter,system-ui,sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(window.I18N ? window.I18N.t('swarm.rail_title', {n: dockedCount}) : `SUB-AGENTS · ${dockedCount}`, railX + railW / 2, railY + 18);
-    ctx.strokeStyle = 'rgba(45,212,191,0.16)';
+    ctx.fillText(window.I18N ? window.I18N.t('swarm.rail_title', {n: dockedCount}) : `SUB-AGENTS · ${dockedCount}`, railX + railW / 2, railY + 17);
+    ctx.strokeStyle = th.railBorder;
     ctx.beginPath();
-    ctx.moveTo(railX + 12, railY + 30);
-    ctx.lineTo(railX + railW - 12, railY + 30);
+    ctx.moveTo(railX + 12, railY + 29);
+    ctx.lineTo(railX + railW - 12, railY + 29);
     ctx.stroke();
     if (!W.subagents.length) {
-      ctx.fillStyle = 'rgba(148,163,184,0.68)';
-      ctx.font = '600 10.5px system-ui,sans-serif';
+      ctx.fillStyle = th.muted;
+      ctx.font = '500 10.5px Inter,system-ui,sans-serif';
       ctx.fillText(window.I18N ? window.I18N.t('swarm.rail_empty') : 'Pool empty', railX + railW / 2, railY + railH / 2 - 9);
-      ctx.fillStyle = 'rgba(94,234,212,0.85)';
+      ctx.fillStyle = th.subAccent;
       ctx.fillText(window.I18N ? window.I18N.t('swarm.rail_add_hint') : '+ Sub-agent (click)', railX + railW / 2, railY + railH / 2 + 9);
     } else if (dockedCount === 0) {
-      ctx.fillStyle = 'rgba(148,163,184,0.55)';
-      ctx.font = '600 10px system-ui,sans-serif';
+      ctx.fillStyle = th.muted;
+      ctx.font = '500 10px Inter,system-ui,sans-serif';
       ctx.fillText(window.I18N ? window.I18N.t('swarm.rail_all_busy') : 'All working', railX + railW / 2, railY + railH / 2);
     }
 
     // Нижняя горизонтальная полоса «В РАБОТЕ · M»
-    ctx.fillStyle = 'rgba(10,16,25,0.8)';
-    ctx.strokeStyle = 'rgba(45,212,191,0.32)';
+    ctx.fillStyle = th.railBg;
+    ctx.strokeStyle = th.railBorder;
     ctx.lineWidth = 1;
-    ctx.setLineDash([5, 4]);
+    ctx.setLineDash([4, 4]);
     ctx.beginPath();
-    if (ctx.roundRect) ctx.roundRect(laneX, laneY, laneW, laneH, 11);
+    if (ctx.roundRect) ctx.roundRect(laneX, laneY, laneW, laneH, 10);
     else ctx.rect(laneX, laneY, laneW, laneH);
     ctx.fill();
     ctx.stroke();
     ctx.setLineDash([]);
     const laneLblW = Math.min(104, Math.max(82, laneW * 0.16));
-    ctx.fillStyle = '#5eead4';
-    ctx.font = '700 10px system-ui,sans-serif';
+    ctx.fillStyle = th.muted;
+    ctx.font = '600 9.5px Inter,system-ui,sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(window.I18N ? window.I18N.t('swarm.lane_title', {n: busyCount}) : `ACTIVE · ${busyCount}`, laneX + laneLblW / 2, laneY + laneH / 2);
-    ctx.strokeStyle = 'rgba(45,212,191,0.18)';
+    ctx.strokeStyle = th.railBorder;
     ctx.beginPath();
     ctx.moveTo(laneX + laneLblW, laneY + 13);
     ctx.lineTo(laneX + laneLblW, laneY + laneH - 13);
     ctx.stroke();
     if (busyCount === 0) {
-      ctx.fillStyle = 'rgba(148,163,184,0.56)';
-      ctx.font = '500 10.5px system-ui,sans-serif';
+      ctx.fillStyle = th.muted;
+      ctx.font = '500 10.5px Inter,system-ui,sans-serif';
       ctx.textAlign = 'center';
       const hintTxt = laneW < 520
         ? (window.I18N ? window.I18N.t('swarm.lane_empty') : 'Requested sub-agents fly here')
@@ -958,7 +1008,7 @@ const SWARM_UI = (() => {
     const subVisuals = [];
     const busyItems = [];
     const liveSubIds = new Set();
-    const dockPw = Math.min(railW - 18, 122), dockPh = 28;
+    const dockPw = Math.max(96, Math.min(railW - 20, 122)), dockPh = 28;
     let dockSlot = 0;
     for (const sa of W.subagents) {
       liveSubIds.add(sa.id);
@@ -1084,13 +1134,10 @@ const SWARM_UI = (() => {
       if (hoveredId) alpha = related ? Math.min(1, alpha + 0.35) : alpha * 0.18;
 
       ctx.save();
-      ctx.strokeStyle = isLeaderEdge ? `rgba(241,245,249,${alpha})` : `rgba(203,213,225,${alpha})`;
+      ctx.strokeStyle = isLeaderEdge ? (related ? th.edgeStrong : th.edge) : th.edge;
+      ctx.globalAlpha = Math.max(0.06, Math.min(1, alpha));
       ctx.lineWidth = lw;
       if (e.isAll) ctx.setLineDash([4, 5]);
-      if (isLeaderEdge && weightRatio > 0.45 && related) {
-        ctx.shadowColor = 'rgba(255,255,255,0.45)';
-        ctx.shadowBlur = 7;
-      }
       ctx.beginPath();
       ctx.moveTo(a.x, a.y);
       ctx.quadraticCurveTo(cx, cy, b.x, b.y);
@@ -1103,7 +1150,7 @@ const SWARM_UI = (() => {
         const ang = Math.atan2(ptTip.y - ptPre.y, ptTip.x - ptPre.x);
         const al = 5.5;
         ctx.setLineDash([]);
-        ctx.fillStyle = ctx.strokeStyle;
+        ctx.fillStyle = isLeaderEdge ? th.edgeStrong : th.edge;
         ctx.beginPath();
         ctx.moveTo(ptTip.x, ptTip.y);
         ctx.lineTo(ptTip.x - al * Math.cos(ang - 0.42), ptTip.y - al * Math.sin(ang - 0.42));
@@ -1116,15 +1163,15 @@ const SWARM_UI = (() => {
       if (!e.isAll && e.count >= 2 && (!hoveredId || related)) {
         const tPos = isLeaderEdge ? 0.56 : 0.48;
         const pt = quadPt(a, cx, cy, b, tPos);
-        ctx.shadowBlur = 0;
-        ctx.font = '700 10.5px system-ui,sans-serif';
+        ctx.font = '600 10px Inter,system-ui,sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         const txt = String(e.count);
-        const tw = ctx.measureText(txt).width + 6;
-        ctx.fillStyle = 'rgba(8,10,15,0.82)';
+        const tw = ctx.measureText(txt).width + 7;
+        ctx.fillStyle = th.bg;
+        ctx.globalAlpha = 0.92;
         ctx.fillRect(pt.x - tw / 2, pt.y - 6.5, tw, 13);
-        ctx.fillStyle = isLeaderEdge ? '#f8fafc' : '#cbd5e1';
+        ctx.fillStyle = isLeaderEdge ? th.text : th.muted;
         ctx.fillText(txt, pt.x, pt.y + 0.5);
       }
       ctx.restore();
@@ -1155,14 +1202,25 @@ const SWARM_UI = (() => {
     const tetherRoutes = [];
     const tetherBounds = {minX: 16, maxX: Math.max(40, railX - 18), minY: graphTop + 4, laneY};
     const anySubHover = !!hoveredId && subVisuals.some(sv => sv.isBusy && (hoveredId === sv.sa.id || hoveredId === sv.sa.assigned_to));
+    const railCenterX = railX + railW / 2;
+    const laneCenterY = laneY + laneH / 2;
     for (const sv of subVisuals) {
       const {sa, isBusy, cur, rp, laneIdx} = sv;
       const ddx = cur.tx - cur.x, ddy = cur.ty - cur.y;
       const ddw = cur.tpw - (cur.pw || cur.tpw), ddh = cur.tph - (cur.ph || cur.tph);
-      if (Math.hypot(ddx, ddy) > 0.6 || Math.abs(ddw) > 0.4 || Math.abs(ddh) > 0.4) {
-        const k = Math.min(1, dt * 7.8);
-        cur.x += ddx * k;
-        cur.y += ddy * k;
+      if (Math.hypot(ddx, ddy) > 0.8 || Math.abs(ddw) > 0.4 || Math.abs(ddh) > 0.4) {
+        // Corridor-guided motion along right rail / bottom lane so sub-agents never cross over graph nodes
+        let wpX = cur.tx, wpY = cur.ty;
+        if (isBusy && Math.abs(cur.y - laneCenterY) > 10) {
+          wpX = railCenterX;
+          wpY = laneCenterY;
+        } else if (!isBusy && Math.abs(cur.x - railCenterX) > 10) {
+          wpX = railCenterX;
+          wpY = laneCenterY;
+        }
+        const k = Math.min(1, dt * 11.5);
+        cur.x += (wpX - cur.x) * k;
+        cur.y += (wpY - cur.y) * k;
         cur.pw = (cur.pw || cur.tpw) + ddw * k;
         cur.ph = (cur.ph || cur.tph) + ddh * k;
         subMoving = true;
@@ -1173,21 +1231,28 @@ const SWARM_UI = (() => {
         cur.ph = cur.tph;
       }
       if (isBusy && rp) {
-        const obstacles = [];
-        for (const [id, p] of proj) if (id !== sa.assigned_to) obstacles.push(p);
         const startY = cur.y - cur.ph / 2;
-        const route = routeTether(cur.x, startY, rp, obstacles, laneIdx, tetherBounds);
+        const rKey = `${cw}x${ch}|${W.rotY.toFixed(3)}|${W.rotX.toFixed(3)}|${W.zoom.toFixed(3)}|${sa.id}|${Math.round(cur.x)},${Math.round(startY)}|${Math.round(rp.x)},${Math.round(rp.y)}|${W.nodes.size}`;
+        let route = W.routeCache.get(sa.id);
+        if (!route || route.key !== rKey) {
+          const obstacles = [];
+          for (const [id, p] of proj) if (id !== sa.assigned_to) obstacles.push(p);
+          const computed = routeTether(cur.x, startY, rp, obstacles, laneIdx, tetherBounds);
+          route = {key: rKey, data: computed};
+          W.routeCache.set(sa.id, route);
+        }
         const isHi = hoveredId === sa.id || hoveredId === sa.assigned_to;
-        tetherRoutes.push({sv, route, isHi});
+        tetherRoutes.push({sv, route: route.data, isHi});
       }
     }
 
     for (const tr of tetherRoutes) {
       if (tr.isHi) continue; // подсвеченную связь рисуем поверх узлов
       ctx.save();
-      ctx.strokeStyle = anySubHover ? 'rgba(45,212,191,0.16)' : 'rgba(45,212,191,0.44)';
-      ctx.lineWidth = 1.35;
-      ctx.setLineDash([5, 5]);
+      ctx.strokeStyle = th.subAccent;
+      ctx.globalAlpha = anySubHover ? 0.16 : 0.48;
+      ctx.lineWidth = 1.3;
+      ctx.setLineDash([4, 4]);
       drawTetherRoute(ctx, tr.route);
       ctx.restore();
     }
@@ -1201,102 +1266,104 @@ const SWARM_UI = (() => {
       const isOff = n.state === 'offline' || n.state === 'dismissed';
 
       ctx.save();
-      if (isOff) ctx.globalAlpha = 0.38;
-      else if (isDim) ctx.globalAlpha = 0.45;
+      if (isOff) ctx.globalAlpha = 0.36;
+      else if (isDim) ctx.globalAlpha = 0.42;
 
-      // Мягкое свечение для Командира или при hover
+      // Лёгкий halo-контур без дорогого shadowBlur
       if (n.isLeader || hoveredId === n.id) {
-        ctx.shadowColor = n.isLeader ? 'rgba(249,115,22,0.5)' : 'rgba(255,255,255,0.45)';
-        ctx.shadowBlur = n.isLeader ? 14 : 10;
+        drawPill(ctx, p.x, p.y, p.pw + 5, p.ph + 5);
+        ctx.strokeStyle = n.isLeader ? n.color : th.accent;
+        ctx.globalAlpha *= 0.28;
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+        ctx.globalAlpha = isOff ? 0.36 : (isDim ? 0.42 : 1);
       }
 
       // Дышащее кольцо ожидания для standby
       if (isStandby && !isOff) {
-        const pad = 2.5 + Math.sin(ts * 0.0045) * 1.8;
+        const pad = 2.5 + Math.sin(ts * 0.0045) * 1.6;
         drawPill(ctx, p.x, p.y, p.pw + pad * 2, p.ph + pad * 2);
-        ctx.strokeStyle = 'rgba(56,189,248,0.38)';
+        ctx.strokeStyle = th.accent;
+        ctx.globalAlpha *= 0.42;
         ctx.lineWidth = 1.2;
-        ctx.setLineDash([4, 4]);
+        ctx.setLineDash([4, 3]);
         ctx.stroke();
         ctx.setLineDash([]);
+        ctx.globalAlpha = isOff ? 0.36 : (isDim ? 0.42 : 1);
       }
 
       // Основная капсула-пилюля
       drawPill(ctx, p.x, p.y, p.pw, p.ph);
-      ctx.fillStyle = 'rgba(13,16,23,0.95)';
+      ctx.fillStyle = th.node;
       ctx.fill();
-      ctx.shadowBlur = 0;
 
-      ctx.strokeStyle = hoveredId === n.id ? '#ffffff' : (n.isLeader ? '#f8fafc' : (isStandby ? '#94a3b8' : '#e2e8f0'));
-      ctx.lineWidth = n.isLeader ? 2.1 : 1.5;
+      ctx.strokeStyle = hoveredId === n.id ? th.accent : (n.isLeader ? th.edgeStrong : th.nodeBorder);
+      ctx.lineWidth = n.isLeader ? 1.8 : 1.15;
       if (isStandby || isOff) ctx.setLineDash([4, 3]);
       ctx.stroke();
       ctx.setLineDash([]);
 
       // Цветная иконка-индикатор роли слева внутри пилюли
-      const dotR = Math.max(4.5, p.ph * 0.24);
-      const dotX = p.x - p.pw / 2 + p.ph * 0.52;
+      const dotR = Math.max(4, p.ph * 0.21);
+      const dotX = p.x - p.pw / 2 + p.ph * 0.5;
       ctx.fillStyle = n.color;
       ctx.beginPath();
       ctx.arc(dotX, p.y, dotR, 0, Math.PI * 2);
       ctx.fill();
-      ctx.strokeStyle = 'rgba(255,255,255,0.55)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
 
       // Имя агента внутри пилюли
-      const fontSize = Math.max(10, Math.min(12.5, 11.5 * p.sc));
-      ctx.fillStyle = '#f8fafc';
-      ctx.font = `700 ${fontSize.toFixed(1)}px system-ui,sans-serif`;
+      const fontSize = Math.max(10, Math.min(12.2, 11.4 * p.sc));
+      ctx.fillStyle = th.text;
+      ctx.font = `600 ${fontSize.toFixed(1)}px Inter,system-ui,sans-serif`;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(n.label, dotX + dotR + 6, p.y + 0.5);
+      ctx.fillText(n.label, dotX + dotR + 7, p.y + 0.5);
 
-      // Мини-бейдж @all сверху справа у Командира (как на фото 2!)
+      // Мини-бейдж @all сверху справа у Командира
       if (n.isLeader && W.allBroadcastCount > 0) {
         const bx = p.x + p.pw / 2 - 4, by = p.y - p.ph / 2 - 1;
         const btxt = `@all ${W.allBroadcastCount}`;
-        ctx.font = '700 9.5px system-ui,sans-serif';
+        ctx.font = '600 9px Inter,system-ui,sans-serif';
         const bw = ctx.measureText(btxt).width + 10;
-        drawPill(ctx, bx, by, bw, 15);
-        ctx.fillStyle = '#0f172a';
+        drawPill(ctx, bx, by, bw, 14);
+        ctx.fillStyle = th.bg;
         ctx.fill();
-        ctx.strokeStyle = '#94a3b8';
+        ctx.strokeStyle = th.nodeBorder;
         ctx.lineWidth = 1;
         ctx.stroke();
-        ctx.fillStyle = '#e2e8f0';
+        ctx.fillStyle = th.text;
         ctx.textAlign = 'center';
         ctx.fillText(btxt, bx, by + 0.5);
       }
 
-      // Мини-бейдж замков файлов / прикреплённых суб-агентов
+      // Мини-бейдж замков файлов / прикреплённых суб-агентов (чистая векторная типографика без эмодзи)
       if (n.locks > 0) {
         const lx = p.x + p.pw / 2 - 6, ly = p.y + p.ph / 2 + 1;
-        const ltxt = `🔒${n.locks}`;
-        ctx.font = '700 9px system-ui,sans-serif';
-        const lw = ctx.measureText(ltxt).width + 8;
-        drawPill(ctx, lx, ly, lw, 14);
-        ctx.fillStyle = '#450a0a';
+        const ltxt = `L${n.locks}`;
+        ctx.font = '700 8.5px "JetBrains Mono",ui-monospace,monospace';
+        const lw = ctx.measureText(ltxt).width + 10;
+        drawPill(ctx, lx, ly, lw, 13.5);
+        ctx.fillStyle = th.isLight ? '#fee2e2' : '#351719';
         ctx.fill();
-        ctx.strokeStyle = '#ef4444';
+        ctx.strokeStyle = th.red;
         ctx.lineWidth = 1;
         ctx.stroke();
-        ctx.fillStyle = '#fecaca';
+        ctx.fillStyle = th.red;
         ctx.textAlign = 'center';
         ctx.fillText(ltxt, lx, ly + 0.5);
       }
       if (n.subCount > 0) {
         const sx = p.x - p.pw / 2 + 10, sy = p.y - p.ph / 2 - 1;
-        const stxt = `🧩${n.subCount}`;
-        ctx.font = '700 9px system-ui,sans-serif';
-        const sw = ctx.measureText(stxt).width + 8;
-        drawPill(ctx, sx, sy, sw, 14);
-        ctx.fillStyle = '#042f2e';
+        const stxt = `S${n.subCount}`;
+        ctx.font = '700 8.5px "JetBrains Mono",ui-monospace,monospace';
+        const sw = ctx.measureText(stxt).width + 10;
+        drawPill(ctx, sx, sy, sw, 13.5);
+        ctx.fillStyle = th.subBg;
         ctx.fill();
-        ctx.strokeStyle = '#2dd4bf';
+        ctx.strokeStyle = th.subAccent;
         ctx.lineWidth = 1;
         ctx.stroke();
-        ctx.fillStyle = '#99f6e4';
+        ctx.fillStyle = th.subAccent;
         ctx.textAlign = 'center';
         ctx.fillText(stxt, sx, sy + 0.5);
       }
@@ -1308,12 +1375,10 @@ const SWARM_UI = (() => {
       if (!tr.isHi) continue;
       const {sa} = tr.sv;
       ctx.save();
-      ctx.strokeStyle = '#5eead4';
-      ctx.lineWidth = 2.2;
+      ctx.strokeStyle = th.subAccent;
+      ctx.lineWidth = 2;
       ctx.setLineDash([6, 4]);
       ctx.lineDashOffset = -((ts * 0.032) % 20);
-      ctx.shadowColor = 'rgba(45,212,191,0.68)';
-      ctx.shadowBlur = 10;
       drawTetherRoute(ctx, tr.route);
       ctx.restore();
 
@@ -1322,17 +1387,17 @@ const SWARM_UI = (() => {
         const bp = tetherBadgePoint(tr.route);
         const label = trimLabel(taskTxt, 26);
         ctx.save();
-        ctx.font = '600 10px system-ui,sans-serif';
+        ctx.font = '600 10px Inter,system-ui,sans-serif';
         const bw = ctx.measureText(label).width + 14;
         const bx = Math.max(bw / 2 + 6, Math.min(cw - bw / 2 - 6, bp.x));
         const by = Math.max(graphTop + 10, Math.min(laneY - 12, bp.y));
         drawPill(ctx, bx, by, bw, 18);
-        ctx.fillStyle = 'rgba(4,47,46,0.95)';
+        ctx.fillStyle = th.subBg;
         ctx.fill();
-        ctx.strokeStyle = '#2dd4bf';
-        ctx.lineWidth = 1.1;
+        ctx.strokeStyle = th.subAccent;
+        ctx.lineWidth = 1;
         ctx.stroke();
-        ctx.fillStyle = '#ccfbf1';
+        ctx.fillStyle = th.text;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(label, bx, by + 0.5);
@@ -1350,22 +1415,24 @@ const SWARM_UI = (() => {
       const isRW = (sa.allow_write_paths || []).length > 0;
       const specTag = String(sa.specialty || 'gen').slice(0, isBusy ? 5 : 2).toUpperCase();
       ctx.save();
-      if (isDim) ctx.globalAlpha = 0.45;
+      if (isDim) ctx.globalAlpha = 0.42;
       if (isHover) {
-        ctx.shadowColor = 'rgba(45,212,191,0.6)';
-        ctx.shadowBlur = 12;
-      } else if (isBusy) {
-        ctx.shadowColor = 'rgba(45,212,191,0.28)';
-        ctx.shadowBlur = 6;
+        ctx.beginPath();
+        if (isBusy && ctx.roundRect) ctx.roundRect(cur.x - pw / 2 - 2.5, cur.y - ph / 2 - 2.5, pw + 5, ph + 5, 11);
+        else drawPill(ctx, cur.x, cur.y, pw + 5, ph + 5);
+        ctx.strokeStyle = th.subAccent;
+        ctx.globalAlpha *= 0.35;
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+        ctx.globalAlpha = isDim ? 0.42 : 1;
       }
       ctx.beginPath();
-      if (isBusy && ctx.roundRect) ctx.roundRect(cur.x - pw / 2, cur.y - ph / 2, pw, ph, 11);
+      if (isBusy && ctx.roundRect) ctx.roundRect(cur.x - pw / 2, cur.y - ph / 2, pw, ph, 9);
       else drawPill(ctx, cur.x, cur.y, pw, ph);
-      ctx.fillStyle = isBusy ? 'rgba(6,38,40,0.96)' : 'rgba(13,20,30,0.94)';
+      ctx.fillStyle = isBusy ? th.subBg : th.node;
       ctx.fill();
-      ctx.shadowBlur = 0;
-      ctx.strokeStyle = isHover ? '#ffffff' : (isBusy ? '#2dd4bf' : 'rgba(45,212,191,0.55)');
-      ctx.lineWidth = isHover ? 2 : (isBusy ? 1.55 : 1.25);
+      ctx.strokeStyle = isHover ? th.text : (isBusy ? th.subAccent : th.railBorder);
+      ctx.lineWidth = isHover ? 1.6 : (isBusy ? 1.2 : 1.05);
       if (!isBusy) ctx.setLineDash([3, 3]);
       ctx.stroke();
       ctx.setLineDash([]);
@@ -1374,37 +1441,37 @@ const SWARM_UI = (() => {
         const topY = cur.y - 7.5;
         const botY = cur.y + 8.5;
         const dx = cur.x - pw / 2 + 12;
-        ctx.fillStyle = '#2dd4bf';
+        ctx.fillStyle = th.subAccent;
         ctx.beginPath();
-        ctx.arc(dx, topY, 3.8, 0, Math.PI * 2);
+        ctx.arc(dx, topY, 3.4, 0, Math.PI * 2);
         ctx.fill();
-        ctx.fillStyle = '#ecfeff';
-        ctx.font = '700 10.5px system-ui,sans-serif';
+        ctx.fillStyle = th.text;
+        ctx.font = '600 10.5px Inter,system-ui,sans-serif';
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
         ctx.fillText(trimLabel(sa.name || sa.id, pw < 116 ? 8 : 10), dx + 7, topY + 0.5);
-        ctx.fillStyle = isRW ? '#fbbf24' : '#5eead4';
-        ctx.font = '700 8.5px system-ui,sans-serif';
+        ctx.fillStyle = isRW ? '#d99b3d' : th.subAccent;
+        ctx.font = '600 8.5px "JetBrains Mono",ui-monospace,monospace';
         ctx.textAlign = 'right';
         ctx.fillText(isRW ? 'RW' : specTag, cur.x + pw / 2 - 8, topY + 0.5);
-        ctx.fillStyle = 'rgba(153,246,228,0.84)';
-        ctx.font = '500 9.5px system-ui,sans-serif';
+        ctx.fillStyle = th.muted;
+        ctx.font = '500 9.5px Inter,system-ui,sans-serif';
         ctx.textAlign = 'left';
         const reqLabel = trimLabel(sa.assigned_to_name || sa.assigned_to || '', pw < 116 ? 11 : 15);
         ctx.fillText(`→ ${reqLabel}`, cur.x - pw / 2 + 10, botY);
       } else {
         const dx = cur.x - pw / 2 + 12;
-        ctx.fillStyle = isBusy ? '#2dd4bf' : '#67e8f9';
+        ctx.fillStyle = th.subAccent;
         ctx.beginPath();
-        ctx.arc(dx, cur.y, 4.2, 0, Math.PI * 2);
+        ctx.arc(dx, cur.y, 3.6, 0, Math.PI * 2);
         ctx.fill();
-        ctx.fillStyle = '#ecfeff';
-        ctx.font = '700 10.5px system-ui,sans-serif';
+        ctx.fillStyle = th.text;
+        ctx.font = '600 10.5px Inter,system-ui,sans-serif';
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
         ctx.fillText(trimLabel(sa.name || sa.id, 10), dx + 8, cur.y + 0.5);
-        ctx.fillStyle = isRW ? '#fbbf24' : '#5eead4';
-        ctx.font = '700 8.5px system-ui,sans-serif';
+        ctx.fillStyle = isRW ? '#d99b3d' : th.subAccent;
+        ctx.font = '600 8.5px "JetBrains Mono",ui-monospace,monospace';
         ctx.textAlign = 'right';
         ctx.fillText(isRW ? 'RW' : specTag, cur.x + pw / 2 - 8, cur.y + 0.5);
       }
@@ -1420,9 +1487,9 @@ const SWARM_UI = (() => {
         if (W.tipKey !== tkey) {
           W.tipKey = tkey;
           tip.replaceChildren(
-            h('b', { text: (hn.isLeader ? '👑 ' : '') + (hn.rawName || hn.label) }),
+            h('b', { text: hn.rawName || hn.label }),
             h('div', { class: 'small muted', text: hn.sub || '' }),
-            h('div', { class: 'small muted', text: `Связей/сообщений: ${hn.msgs || 0}` }),
+            h('div', { class: 'small muted', text: _t('swarm.tip_links', {n: hn.msgs || 0}, `Links/messages: ${hn.msgs || 0}`) }),
           );
           tip.classList.remove('hidden');
           W.tipW = tip.offsetWidth || 240;
@@ -1467,7 +1534,10 @@ const SWARM_UI = (() => {
     }
     if (apBtn) {
       const apOn = !!state.autopilot_enabled;
-      apBtn.textContent = apOn ? _t('swarm.autopilot_on') : _t('swarm.autopilot_off');
+      const apLbl = $('#sw-autopilot-lbl');
+      const txt = apOn ? _t('swarm.autopilot_on') : _t('swarm.autopilot_off');
+      if (apLbl) apLbl.textContent = txt;
+      else apBtn.textContent = txt;
       apBtn.classList.toggle('on', apOn);
     }
     const goalIn = $('#sw-goal');
@@ -1481,21 +1551,22 @@ const SWARM_UI = (() => {
     if ($('#sw-agents-cnt')) $('#sw-agents-cnt').textContent = String(agents.length + (d.locks || []).length);
     if ($('#sw-sub-summary')) {
       $('#sw-sub-summary').textContent = subSum.total
-        ? `🧩 ${subSum.busy || 0}/${subSum.total}` + (subSum.queued ? _t('swarm.queue_suffix', {n: subSum.queued}) : '')
+        ? `${subSum.busy || 0}/${subSum.total}` + (subSum.queued ? _t('swarm.queue_suffix', {n: subSum.queued}) : '')
         : '';
     }
     if (agBox) {
-      const stLabel = st => st === 'standby' ? '⏳ ' + _t('swarm.state_waiting') : (st === 'offline' ? '○ ' + _t('swarm.state_offline') : (st === 'dismissed' ? '✓ ' + _t('swarm.state_dismissed') : '● ' + _t('swarm.state_working')));
+      const stLabel = st => st === 'standby' ? _t('swarm.state_waiting') : (st === 'offline' ? _t('swarm.state_offline') : (st === 'dismissed' ? _t('swarm.state_dismissed') : _t('swarm.state_working')));
       const mainA = agents.filter(a => !(a.is_subagent || String(a.role || '').toLowerCase() === 'subagent'));
       const subA = agents.filter(a => (a.is_subagent || String(a.role || '').toLowerCase() === 'subagent'));
       const rows = mainA.map(a => h('div', {class: 'swarm-item'},
         h('div', {style: 'flex:1;min-width:0'},
-          h('b', {text: (a.is_leader ? '👑 ' : '') + (a.name || a.id)}), ' ',
+          a.is_leader && window.IC ? h('span', {style: 'color:var(--accent);margin-right:4px;display:inline-flex;vertical-align:-2px'}, window.IC('crown', 12)) : null,
+          h('b', {text: a.name || a.id}), ' ',
           h('span', {class: 'swarm-pill ' + (a.is_leader ? 'done' : 'in_progress'), text: a.role || 'unassigned'}),
           a.focus ? h('div', {class: 'small muted', text: a.focus}) : null),
         h('span', {class: 'small muted', text: stLabel(a.state || (a.active ? 'working' : 'offline'))}),
-        (!demoMode && !a.is_leader && a.active) ? h('button', {class: 'btn xs ghost', text: '👑', title: _t('swarm.sub_make_leader'), onclick: () => api('/api/swarm/leader', {sid: a.id}).then(r => { sync(r.swarm); toast(_t('swarm.sub_leader_updated')); }).catch(e => toast(e.message, true))}) : null,
-        (!demoMode && a.active) ? h('button', {class: 'btn xs ghost', text: '⏹', title: _t('swarm.sub_dismiss'), onclick: () => api('/api/swarm/dismiss', {sid: a.id}).then(r => { sync(r.swarm); toast(_t('swarm.sub_dismiss_toast')); }).catch(e => toast(e.message, true))}) : null
+        (!demoMode && !a.is_leader && a.active) ? h('button', {class: 'btn xs ghost icon-only', title: _t('swarm.sub_make_leader'), onclick: () => api('/api/swarm/leader', {sid: a.id}).then(r => { sync(r.swarm); toast(_t('swarm.sub_leader_updated')); }).catch(e => toast(e.message, true))}, window.IC ? window.IC('crown', 12) : 'L') : null,
+        (!demoMode && a.active) ? h('button', {class: 'btn xs ghost icon-only', title: _t('swarm.sub_dismiss'), onclick: () => api('/api/swarm/dismiss', {sid: a.id}).then(r => { sync(r.swarm); toast(_t('swarm.sub_dismiss_toast')); }).catch(e => toast(e.message, true))}, window.IC ? window.IC('stop', 11) : '×') : null
       ));
       if (subA.length) {
         rows.push(h('div', {class: 'small muted', style: 'margin-top:6px;font-weight:600', text: _t('swarm.sub_pool_title', {n: subA.length})}));
@@ -1507,8 +1578,8 @@ const SWARM_UI = (() => {
               h('b', {text: sa.name || sa.id}), ' ',
               h('span', {class: 'swarm-pill subagent', text: (sa.specialty || 'general') + (rw ? ' · RW' : ' · RO')}),
               h('div', {class: 'small muted', text: busy ? (`→ ${sa.assigned_to_name || sa.assigned_to}: ${sa.subagent_task || ''}`) : _t('swarm.sub_docked_hint')})),
-            (!demoMode && busy) ? h('button', {class: 'btn xs ghost', text: '↩', title: _t('swarm.sub_return_btn'), onclick: () => api('/api/swarm/subagent_release', {sid: sa.id}).then(r => { sync(r.swarm); toast(_t('swarm.sub_return_toast')); }).catch(e => toast(e.message, true))}) : null,
-            (!demoMode && sa.active) ? h('button', {class: 'btn xs ghost', text: '⏹', title: _t('swarm.sub_release'), onclick: () => api('/api/swarm/dismiss', {sid: sa.id}).then(r => sync(r.swarm)).catch(e => toast(e.message, true))}) : null
+            (!demoMode && busy) ? h('button', {class: 'btn xs ghost icon-only', title: _t('swarm.sub_return_btn'), onclick: () => api('/api/swarm/subagent_release', {sid: sa.id}).then(r => { sync(r.swarm); toast(_t('swarm.sub_return_toast')); }).catch(e => toast(e.message, true))}, window.IC ? window.IC('undo', 12) : '↩') : null,
+            (!demoMode && sa.active) ? h('button', {class: 'btn xs ghost icon-only', title: _t('swarm.sub_release'), onclick: () => api('/api/swarm/dismiss', {sid: sa.id}).then(r => sync(r.swarm)).catch(e => toast(e.message, true))}, window.IC ? window.IC('stop', 11) : '×') : null
           ));
         }
       }
@@ -1541,8 +1612,8 @@ const SWARM_UI = (() => {
       }
       const agentOpts = liveSel.map(a => {
         const base = a.name || a.id;
-        const icon = a.is_leader ? '👑 ' : (a.is_subagent ? '🧩 ' : '');
-        const label = icon + (nameCounts.get(base) > 1 ? `${base} (${a.id})` : base);
+        const prefix = a.is_leader ? '[L] ' : (a.is_subagent ? '[S] ' : '');
+        const label = prefix + (nameCounts.get(base) > 1 ? `${base} (${a.id})` : base);
         const roleHint = a.is_leader ? 'Leader' : (a.is_subagent ? (a.specialty || 'sub') : (a.role && a.role !== 'unassigned' ? a.role : ''));
         return {id: a.id, label, roleHint};
       });
@@ -1619,7 +1690,7 @@ const SWARM_UI = (() => {
       const bl = d.build_lock;
       if (bl && bl.owner_name) {
         blBox.classList.remove('hidden');
-        blBox.textContent = `⚙️ Build lock: ${bl.owner_name} (${bl.label || 'build'})`;
+        blBox.textContent = `Build lock: ${bl.owner_name} (${bl.label || 'build'})`;
       } else {
         blBox.classList.add('hidden');
       }
@@ -2031,7 +2102,7 @@ const SWARM_UI = (() => {
     });
     onClk('#s3d-layout', e => {
       W.layout = W.layout === 'ring' ? 'tree' : 'ring';
-      e.target.textContent = W.layout === 'ring' ? 'Вид: Кольцо' : 'Вид: Иерархия';
+      e.target.textContent = W.layout === 'ring' ? _t('swarm.layout_ring', null, 'Layout: Ring') : _t('swarm.layout_tree', null, 'Layout: Hierarchy');
       rebuildGraph(); requestDraw();
     });
     onClk('#s3d-orbit', e => { W.autoOrbit = !W.autoOrbit; e.target.classList.toggle('on', W.autoOrbit); requestDraw(); });
@@ -2160,6 +2231,11 @@ const SWARM_UI = (() => {
     const si = $('#sw-say-in'); if (si) si.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendSwarm(); } });
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && W.visible) requestDraw();
+    });
+    window.addEventListener('ncodex-theme-change', () => {
+      W.theme = readCanvasTheme();
+      W.routeCache.clear();
+      requestDraw();
     });
   }
   bind();

@@ -264,9 +264,12 @@ class TestProfilesWindowsAndUI(unittest.TestCase):
         try:
             key = ncodex.ui_key()
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            # Check static UI modules
+            # Check static UI modules (incl. gzip + ETag/304)
             for asset, expect in (
                 ("/ui/styles.css", b"--border"),
+                ("/ui/icons.js", b"hydrateIcons"),
+                ("/ui/cmdk.js", b"CMDK"),
+                ("/ui/sculta3d.js", b"SCULTA3D"),
                 ("/ui/core.js", b"profile-select"),
                 ("/ui/settings.js", b"tool_profile"),
                 ("/ui/web3d.js", b"cat:swarm"),
@@ -277,14 +280,55 @@ class TestProfilesWindowsAndUI(unittest.TestCase):
                 body = r.read()
                 self.assertEqual(r.status, 200, asset)
                 self.assertIn(expect, body, asset)
-            # Check styles.css has ZERO undefined --bd/--fg/--mut
+                etag = r.getheader("ETag")
+                self.assertTrue(etag, f"Missing ETag on {asset}")
+                conn.request("GET", asset, headers={"Host": f"127.0.0.1:{port}", "If-None-Match": etag})
+                r304 = conn.getresponse()
+                r304.read()
+                self.assertEqual(r304.status, 304, f"Expected 304 on {asset}")
+                conn.request("GET", asset, headers={"Host": f"127.0.0.1:{port}", "Accept-Encoding": "gzip"})
+                rgz = conn.getresponse()
+                gz_body = rgz.read()
+                self.assertEqual(rgz.status, 200, asset)
+                self.assertEqual(rgz.getheader("Content-Encoding"), "gzip", f"Expected gzip on {asset}")
+                import gzip as _gz
+                self.assertEqual(_gz.decompress(gz_body), body, f"Gzip mismatch on {asset}")
+            # Check styles.css has presets and ZERO undefined --bd/--fg/--mut
             conn.request("GET", "/ui/styles.css", headers={"Host": f"127.0.0.1:{port}"})
             css = conn.getresponse().read().decode("utf-8")
             self.assertNotIn("var(--bd)", css)
             self.assertNotIn("var(--fg)", css)
             self.assertNotIn("var(--mut)", css)
-            # Check /api/state & /api/swarm/archive
+            for preset in ("antigravity", "codex", "claude"):
+                self.assertIn(f'data-preset="{preset}"', css)
+            # Check 3D canvas optimizations present
+            web3d_js = (APP_DIR / "ui" / "web3d.js").read_text(encoding="utf-8")
+            self.assertIn("glowCache", web3d_js)
+            swarm_js_chk = (APP_DIR / "ui" / "swarm.js").read_text(encoding="utf-8")
+            self.assertIn("routeCache", swarm_js_chk)
+            # Check /api/sculta/file MIME types
+            pdir = ncodex._sculta_preview_dir()
+            probe_files = {
+                "_test_ncodex_probe.stl": (b"solid t\nendsolid t\n", "model/stl"),
+                "_test_ncodex_probe.obj": (b"v 0 0 0\n", "text/plain"),
+                "_test_ncodex_probe.glb": (b"glTF\x02\x00\x00\x00\x0c\x00\x00\x00", "model/gltf-binary"),
+            }
             hdrs = {"Host": f"127.0.0.1:{port}", "X-Ncodex-Key": key}
+            try:
+                for fname, (payload, exp_mime) in probe_files.items():
+                    (pdir / fname).write_bytes(payload)
+                    conn.request("GET", f"/api/sculta/file?rel={fname}", headers=hdrs)
+                    rf = conn.getresponse()
+                    rf.read()
+                    self.assertEqual(rf.status, 200, fname)
+                    self.assertTrue((rf.getheader("Content-Type") or "").startswith(exp_mime), f"{fname}: {rf.getheader('Content-Type')}")
+            finally:
+                for fname in probe_files:
+                    try:
+                        (pdir / fname).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            # Check /api/state & /api/swarm/archive
             conn.request("GET", "/api/state", headers=hdrs)
             r = conn.getresponse()
             st = json.loads(r.read().decode("utf-8"))

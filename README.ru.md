@@ -1,11 +1,11 @@
 <div align="center">
 
-# Ncodex v2.1.0
+# Ncodex v2.2.0
 
-**Подключай ChatGPT, Claude, Gemini, Notion AI или Cursor напрямую к своему ПК по MCP — с экономией до 70% токенов, командным центром Роя v3, встроенными туннелями и единым Windows-установщиком на 14.65 МБ (без ручной установки Python и Node).**
+**Подключай ChatGPT, Claude, Gemini, Notion AI или Cursor напрямую к своему ПК по MCP — с экономией до 70% токенов, командным центром Роя v3, встроенными туннелями и единым Windows-установщиком на 14.68 МБ (без ручной установки Python и Node).**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-2.1.0-34d399.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.2.0-34d399.svg)](CHANGELOG.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/GhosTnever-lkm/ncodex/ci.yml?label=CI)](https://github.com/GhosTnever-lkm/ncodex/actions/workflows/ci.yml)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-6366f1.svg)](docs/CROSS_PLATFORM.md)
 [![Python](https://img.shields.io/badge/python-3.10%2B%20stdlib-38bdf8.svg)](docs/ARCHITECTURE.md)
@@ -23,7 +23,7 @@
 - **Подключение любых облачных и локальных ИИ**: единый Streamable HTTP эндпоинт `/mcp` с 5 режимами туннеля (`cloudflared`, `ngrok`, свой WSS `relay`, именованный Cloudflare Tunnel или локально).
 - **До −70% меньше токенов на шаг**: переключаемые профили инструментов MCP (`code`, `swarm`, `desktop`, `cad`, `all`) + умное сжатие длинных логов сборок и тестов.
 - **Рой 2.0 между разными моделями**: координация ChatGPT, Gemini и Claude на одной DAG-доске задач с файловыми замками, ревью и пулом read-only суб-агентов.
-- **Ноль `pip`-зависимостей и компактный установщик**: ядро на чистой **стандартной библиотеке Python 3.10+**. На Windows один `.exe` (`14.65 МБ`) включает portable Python 3.12.9, оболочку **Rust/WebView2** (`594 КБ`) и опциональный оверлей (`291 КБ`).
+- **Ноль `pip`-зависимостей и минималистичный нативный UI**: ядро на чистой **стандартной библиотеке Python 3.10+** с пресетами дизайна **Antigravity / Codex / Claude**, монохромными SVG-иконками, палитрой команд `Ctrl+K` и офлайн-просмотрщиком **Sculta 3D Studio** (`.stl` / `.obj` / `.glb`). На Windows один `.exe` (`14.68 МБ`) включает portable Python 3.12.9, оболочку **Rust/WebView2** (`600 КБ`, синхронизация темы DWM) и опциональный оверлей (`291 КБ`).
 
 ---
 
@@ -99,7 +99,7 @@ ncodex/
 ├── desktop/                      # Оболочка Rust + WebView2 (ncodex-app.exe)
 ├── overlay/                      # Оверлей Rust 60–144 fps (ncodex-overlay.exe)
 ├── installer/                    # Скрипт Inno Setup 6 и ChineseSimplified.isl
-├── packaging/winget/             # Проверенные манифесты winget (v2.1.0)
+├── packaging/winget/             # Проверенные манифесты winget (v2.2.0)
 ├── scripts/                      # Сборка Windows .exe и Unix .tar.gz
 ├── firefox_userscripts/          # Опциональный Swarm Autopilot и хелперы
 ├── docs/                         # Гайды (туннели, ИИ-клиенты, пресеты, Рой)
@@ -112,10 +112,10 @@ ncodex/
 
 ## Когда нужен Ncodex, а когда хватит обычного stdio MCP
 
-| Критерий | Обычный stdio MCP-сервер | Ncodex v2.1.0 |
+| Критерий | Обычный stdio MCP-сервер | Ncodex v2.2.0 |
 |---|---|---|
 | Облачные веб-чаты (**ChatGPT / Gemini / Notion AI**) | Нужны отдельный туннель и авторизация | Из коробки (5 режимов туннеля + auth gate) |
-| Установка **без Python / Node** на Windows | Обычно требует `npx` / `uv` / `pip` | Единый `.exe` (`14.65 МБ`) с встроенным Python 3.12 |
+| Установка **без Python / Node** на Windows | Обычно требует `npx` / `uv` / `pip` | Единый `.exe` (`14.68 МБ`) с встроенным Python 3.12 |
 | **Экономия токенов** при 30–40 инструментах | Полные схемы на каждом ходу | Профили (**−47…−70%**) + сжатие логов |
 | **Рой между разными ИИ** (DAG, замки, ревью) | Нет | Встроенный Рой 2.0 + пул суб-агентов |
 | Один простой локальный инструмент (напр. только SQLite) | **Проще взять его напрямую** | Избыточен, если не нужны туннели/UI/откат |
@@ -125,16 +125,16 @@ ncodex/
 ## Быстрый старт
 
 ### Windows 10 / 11 (рекомендуется)
-1. Скачай **`Ncodex-Setup-2.1.0-x64.exe`** со страницы [Releases](../../releases/latest).
+1. Скачай **`Ncodex-Setup-2.2.0-x64.exe`** со страницы [Releases](../../releases/latest).
 2. Пройди мастер (установка для текущего пользователя, без прав администратора, опционально: ярлык, автозапуск и `cloudflared`).
 3. Нажми **Ссылка MCP** в сайдбаре и вставь адрес в свой ИИ-клиент.
 
 ### Linux и macOS
-Скачай `ncodex-2.1.0-linux.tar.gz` или `ncodex-2.1.0-macos.tar.gz` из [Releases](../../releases/latest):
+Скачай `ncodex-2.2.0-linux.tar.gz` или `ncodex-2.2.0-macos.tar.gz` из [Releases](../../releases/latest):
 
 ```bash
-tar xzf ncodex-2.1.0-linux.tar.gz   # или macos
-cd ncodex-2.1.0-linux
+tar xzf ncodex-2.2.0-linux.tar.gz   # или macos
+cd ncodex-2.2.0-linux
 chmod +x install.sh uninstall.sh
 ./install.sh --enable
 ```
@@ -157,7 +157,7 @@ brew install ncodex
 
 **Windows (манифесты winget):** готовые манифесты лежат в [packaging/winget/](packaging/winget/) и прошли `winget validate`.
 
-> **Подпись `.exe` и SmartScreen:** `Ncodex-Setup-2.1.0-x64.exe` пока без сертификата Authenticode (подготовка к бесплатному open-source подписанию через SignPath Foundation описана в [Code Signing Policy](docs/CODE_SIGNING_POLICY.md)). Проверяй целостность через `SHA256SUMS.txt`. В скрипте [build_windows_installer.ps1](scripts/build_windows_installer.ps1) также встроен флаг `-SignCertThumbprint`.
+> **Подпись `.exe` и SmartScreen:** `Ncodex-Setup-2.2.0-x64.exe` пока без сертификата Authenticode (подготовка к бесплатному open-source подписанию через SignPath Foundation описана в [Code Signing Policy](docs/CODE_SIGNING_POLICY.md)). Проверяй целостность через `SHA256SUMS.txt`. В скрипте [build_windows_installer.ps1](scripts/build_windows_installer.ps1) также встроен флаг `-SignCertThumbprint`.
 
 ### Из исходников
 ```bash
@@ -207,15 +207,15 @@ python app/ncodex.py gui
 | `detect_proxies()` холодный параллельный скан | **164.5 мс** |
 | `detect_proxies()` из кэша | **0.005 мс** |
 | `run_sync("echo bench-ok")` полный прогон | **563.0 мс** *(было ~11.4 с до кэша)* |
-| Нативная оболочка (`ncodex-app.exe`) | **594 КБ** (608 256 Б) |
+| Нативная оболочка (`ncodex-app.exe`) | **600 КБ** (614 400 Б) |
 | Нативный Skydive Overlay (`ncodex-overlay.exe`) | **291 КБ** (297 984 Б) |
-| Единый установщик (`Ncodex-Setup-2.1.0-x64.exe`) | **14.65 МБ** *(внутри Python 3.12.9 + оба Rust-бинарника + 12 языков)* |
+| Единый установщик (`Ncodex-Setup-2.2.0-x64.exe`) | **14.68 МБ** *(внутри Python 3.12.9 + оба Rust-бинарника + 12 языков)* |
 
 ---
 
 ## Локализация (12 языков)
 
-Все 12 словарей лежат в `app/ui/locales/*.json` (по 488 ключей, автотест `tests/test_i18n.py` проверяет 100% совпадение ключей и `{placeholder}`, отсутствие пустых строк и UTF-8 без BOM) и переключаются на лету в панели, трее Windows и установщике:
+Все 12 словарей лежат в `app/ui/locales/*.json` (по 554 ключа, автотест `tests/test_i18n.py` проверяет 100% совпадение ключей и `{placeholder}`, отсутствие пустых строк и UTF-8 без BOM) и переключаются на лету в панели, трее Windows и установщике:
 
 `English` · `Русский` · `Українська` · `Deutsch` · `Français` · `Español` · `Português (BR)` · `Polski` · `Türkçe` · `简体中文` · `日本語` · `한국어` (+ `Авто`).
 
@@ -237,7 +237,7 @@ python app/ncodex.py gui
 ```bash
 python -m unittest tests/test_i18n.py tests/test_cross_platform.py tests/test_ncodex_upgrades.py -v
 python tests/test_e2e_live.py
-node --check app/ui/i18n.js app/ui/core.js app/ui/settings.js app/ui/swarm.js app/ui/web3d.js
+node --check app/ui/i18n.js app/ui/icons.js app/ui/core.js app/ui/settings.js app/ui/swarm.js app/ui/web3d.js app/ui/cmdk.js app/ui/sculta3d.js
 bash -n install.sh uninstall.sh
 ```
 

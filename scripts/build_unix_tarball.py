@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 APP_DIR = ROOT / "app"
 DIST_DIR = ROOT / "dist"
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 ROOT_FILES = [
     "install.sh",

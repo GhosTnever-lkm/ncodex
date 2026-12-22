@@ -91,7 +91,7 @@ function cardLanguage() {
     }
   });
   return h('div', {class: 'card'},
-    h('h3', null, '🌐 ' + _t('lang.title')),
+    h('h3', null, window.IC ? window.IC('globe', 15) : null, _t('lang.title')),
     h('div', {class: 'desc', text: _t('lang.desc')}),
     row(_t('lang.label'), _t('lang.hint'), sel));
 }
@@ -191,7 +191,7 @@ function cardMcpHub(st) {
     const hint = (srv.description ? srv.description + ' · ' : '') + statusParts.join(', ');
     const rows = [row(srv.name || srv.id, hint, restartBtn, h('label', {class: 'switch'}, sw, h('span')))];
     if (Array.isArray(srv.warnings) && srv.warnings.length) {
-      srv.warnings.forEach(w => rows.push(h('div', {class: 'note warn small', text: '⚠️ ' + w})));
+      srv.warnings.forEach(w => rows.push(h('div', {class: 'note warn small'}, window.IC ? window.IC('alert', 13) : null, h('span', {text: w}))));
     }
     const env = srv.env || {};
     Object.entries(env).forEach(([k, meta]) => {
@@ -653,6 +653,30 @@ function cardWindow(st) {
   const theme = h('select', null, [['dark', _t('settings.theme_dark')], ['light', _t('settings.theme_light')], ['auto', _t('settings.theme_system')]].map(([v, t]) =>
     h('option', {value: v, text: t, selected: (localStorage.getItem('ncodex-theme') || 'dark') === v})));
   theme.addEventListener('change', () => { localStorage.setItem('ncodex-theme', theme.value); applyTheme(); });
+  const curPreset = localStorage.getItem('ncodex-preset') || 'antigravity';
+  const presets = [
+    ['antigravity', _t('settings.preset_antigravity', null, 'Antigravity'), '#0f0f11', '#6e9ef8'],
+    ['codex', _t('settings.preset_codex', null, 'Codex'), '#0c0c0d', '#e4e4e7'],
+    ['claude', _t('settings.preset_claude', null, 'Claude Code'), '#161513', '#d97757'],
+  ];
+  const presetGrid = h('div', {class: 'preset-grid'});
+  const presetBtns = presets.map(([id, lbl, bgCol, acCol]) => h('button', {
+    type: 'button',
+    class: 'preset-chip' + (curPreset === id ? ' active' : ''),
+    dataset: {presetId: id},
+    onclick: () => {
+      localStorage.setItem('ncodex-preset', id);
+      applyTheme();
+      presetBtns.forEach(b => b.classList.toggle('active', b.dataset.presetId === id));
+    },
+  },
+    h('span', {class: 'preset-sw'},
+      h('i', {style: 'background:' + bgCol}),
+      h('i', {style: 'background:' + acCol})
+    ),
+    h('span', {text: lbl})
+  ));
+  presetGrid.replaceChildren(...presetBtns);
   return h('div', {class: 'card'}, h('h3', null, _t('settings.win_title')),
     row(_t('settings.win_autostart'), !svc.systemd ? 'systemd недоступен.' : svc.enabled
       ? 'ncodex стартует при входе в систему и работает, даже когда окно закрыто.'
@@ -661,7 +685,8 @@ function cardWindow(st) {
     row(_t('settings.win_start_url'), 'Какой чат или сайт открывать слева в окне ncodex (по умолчанию сохраняется последний URL).', textIn('notion_url', 'https://www.notion.so/', 220)),
     proxyRow('gui_proxy', _t('settings.win_proxy'), 'Авто: если Happ в режиме TUN — напрямую, иначе через его прокси (SOCKS5 10808). Применится после перезапуска окна.', 'авто (TUN или Happ)'),
     row(_t('settings.win_close'), 'Если ncodex запущен самим окном (без автозапуска).', selectIn('gui_close', [['ask', _t('settings.win_close_ask')], ['stop', _t('settings.win_close_stop')], ['background', _t('settings.win_close_bg')]])),
-    row(_t('settings.win_theme'), null, theme));
+    row(_t('settings.win_theme'), null, theme),
+    row(_t('settings.preset_label', null, 'Visual preset'), _t('settings.preset_hint', null, 'Applies instantly across UI and 3D canvases.'), presetGrid));
 }
 async function setAutostart(enable, el) {
   const svc = S.st.service || {};

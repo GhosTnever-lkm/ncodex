@@ -1,11 +1,11 @@
 <div align="center">
 
-# Ncodex v2.1.0
+# Ncodex v2.2.0
 
-**Give ChatGPT, Claude, Gemini, Notion AI, or Cursor safe, token-efficient access to your PC over MCP — with a multi-model Swarm v3 Command Center, built-in tunnels, and a 14.65 MB Windows installer that needs no pre-installed Python or Node.**
+**Give ChatGPT, Claude, Gemini, Notion AI, or Cursor safe, token-efficient access to your PC over MCP — with a multi-model Swarm v3 Command Center, built-in tunnels, and a 14.68 MB Windows installer that needs no pre-installed Python or Node.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-2.1.0-34d399.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.2.0-34d399.svg)](CHANGELOG.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/GhosTnever-lkm/ncodex/ci.yml?label=CI)](https://github.com/GhosTnever-lkm/ncodex/actions/workflows/ci.yml)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-6366f1.svg)](docs/CROSS_PLATFORM.md)
 [![Python](https://img.shields.io/badge/python-3.10%2B%20stdlib-38bdf8.svg)](docs/ARCHITECTURE.md)
@@ -23,7 +23,7 @@
 - **Works with any cloud or local AI client**: Exposes a single Streamable HTTP `/mcp` endpoint with 5 built-in tunnel options (`cloudflared`, `ngrok`, custom WSS `relay`, named Cloudflare Tunnel, or local-only).
 - **Up to 70% fewer tokens per turn**: Switchable MCP tool profiles (`code`, `swarm`, `desktop`, `cad`, `all`) plus automatic build/test log compaction keep prompts fast and cheap.
 - **Multi-model Swarm 2.0**: Coordinate ChatGPT, Gemini, and Claude together on one shared DAG task board with file locks, code review states, and a docked read-only sub-agent pool.
-- **Zero-dependency core & tiny installer**: Pure **Python 3.10+ stdlib** backend (0 `pip` packages). On Windows, a single `14.65 MB` `.exe` bundles portable Python 3.12.9, a `594 KB` Rust/WebView2 desktop app, and an optional `291 KB` Rust visual overlay.
+- **Zero-dependency core & minimalist native UI**: Pure **Python 3.10+ stdlib** backend (0 `pip` packages) with switchable **Antigravity / Codex / Claude** presets, monochrome SVG icons, a `Ctrl+K` Command Palette, and an offline **Sculta 3D Studio** viewer (`.stl` / `.obj` / `.glb`). On Windows, a single `14.68 MB` `.exe` bundles portable Python 3.12.9, a `600 KB` Rust/WebView2 desktop app (DWM theme sync), and an optional `291 KB` Rust visual overlay.
 
 ---
 
@@ -99,7 +99,7 @@ ncodex/
 ├── desktop/                      # Rust + WebView2 desktop shell (ncodex-app.exe)
 ├── overlay/                      # Rust 60–144 fps overlay (ncodex-overlay.exe)
 ├── installer/                    # Inno Setup 6 script + Simplified Chinese .isl
-├── packaging/winget/             # Validated winget manifests (v2.1.0)
+├── packaging/winget/             # Validated winget manifests (v2.2.0)
 ├── scripts/                      # Windows .exe & Unix .tar.gz build scripts
 ├── firefox_userscripts/          # Optional Swarm Autopilot & browser helpers
 ├── docs/                         # Guides (tunnels, AI clients, settings, swarm)
@@ -112,10 +112,10 @@ ncodex/
 
 ## When Ncodex Makes Sense vs Standard stdio MCP
 
-| Scenario | Standard stdio MCP server | Ncodex v2.1.0 |
+| Scenario | Standard stdio MCP server | Ncodex v2.2.0 |
 |---|---|---|
 | Connecting **cloud web chats** (ChatGPT / Gemini / Notion AI) | Usually needs separate tunnel + auth proxy | Built-in (5 tunnel modes + auth gate) |
-| **No Python/Node** installed on target Windows PC | Often requires `npx` / `uv` / `pip` | Single `14.65 MB` `.exe` with embedded Python 3.12 |
+| **No Python/Node** installed on target Windows PC | Often requires `npx` / `uv` / `pip` | Single `14.68 MB` `.exe` with embedded Python 3.12 |
 | **Token budget** across 30–40 tools | Sends full schemas every turn | Profiles cut schema tokens by **47–70%** + log compaction |
 | **Multi-model coordination** (DAG, locks, reviews) | Not included | Built-in Swarm 2.0 + Sub-agent pool |
 | Single minimal local tool (e.g. only SQLite in Claude Desktop) | **Simpler — use that directly** | Overkill unless you want remote/UI/undo |
@@ -125,16 +125,16 @@ ncodex/
 ## Quick Start
 
 ### Windows 10 / 11 (Recommended)
-1. Download **`Ncodex-Setup-2.1.0-x64.exe`** from [Releases](../../releases/latest).
+1. Download **`Ncodex-Setup-2.2.0-x64.exe`** from [Releases](../../releases/latest).
 2. Run the wizard (per-user install, no admin required, optional shortcut/autostart/`cloudflared`).
 3. Click **MCP Link** in the sidebar and paste the URL into your AI client.
 
 ### Linux & macOS
-Download `ncodex-2.1.0-linux.tar.gz` or `ncodex-2.1.0-macos.tar.gz` from [Releases](../../releases/latest):
+Download `ncodex-2.2.0-linux.tar.gz` or `ncodex-2.2.0-macos.tar.gz` from [Releases](../../releases/latest):
 
 ```bash
-tar xzf ncodex-2.1.0-linux.tar.gz   # or macos
-cd ncodex-2.1.0-linux
+tar xzf ncodex-2.2.0-linux.tar.gz   # or macos
+cd ncodex-2.2.0-linux
 chmod +x install.sh uninstall.sh
 ./install.sh --enable
 ```
@@ -157,7 +157,7 @@ brew install ncodex
 
 **Windows (winget manifests):** ready-to-submit manifests live in [packaging/winget/](packaging/winget/) and pass `winget validate`.
 
-> **SmartScreen / Code Signing note:** `Ncodex-Setup-2.1.0-x64.exe` is currently unsigned (Authenticode certificates require paid OV/EV verification or free OSS approval via SignPath Foundation — see [Code Signing Policy](docs/CODE_SIGNING_POLICY.md)). Verify integrity via `SHA256SUMS.txt`. Maintainers can also sign locally with `scripts/build_windows_installer.ps1 -SignCertThumbprint <THUMBPRINT>`.
+> **SmartScreen / Code Signing note:** `Ncodex-Setup-2.2.0-x64.exe` is currently unsigned (Authenticode certificates require paid OV/EV verification or free OSS approval via SignPath Foundation — see [Code Signing Policy](docs/CODE_SIGNING_POLICY.md)). Verify integrity via `SHA256SUMS.txt`. Maintainers can also sign locally with `scripts/build_windows_installer.ps1 -SignCertThumbprint <THUMBPRINT>`.
 
 ### From Source
 ```bash
@@ -207,15 +207,15 @@ Measured directly on Windows 11 (Python 3.12, Rust 1.100 MSVC release):
 | `detect_proxies()` cold scan (parallel) | **164.5 ms** |
 | `detect_proxies()` warm cache hit | **0.005 ms** |
 | `run_sync("echo bench-ok")` end-to-end | **563.0 ms** *(was ~11.4 s before parallel cache)* |
-| Native desktop shell (`ncodex-app.exe`) | **594 KB** (608,256 B) |
+| Native desktop shell (`ncodex-app.exe`) | **600 KB** (614,400 B) |
 | Native Skydive Overlay (`ncodex-overlay.exe`) | **291 KB** (297,984 B) |
-| Single-file Windows installer (`Ncodex-Setup-2.1.0-x64.exe`) | **14.65 MB** *(incl. Python 3.12.9 + both Rust exes + 12 langs)* |
+| Single-file Windows installer (`Ncodex-Setup-2.2.0-x64.exe`) | **14.68 MB** *(incl. Python 3.12.9 + both Rust exes + 12 langs)* |
 
 ---
 
 ## Localization (12 Languages)
 
-All 12 locales live in `app/ui/locales/*.json` (488 keys each, verified automatically by `tests/test_i18n.py` for 100% key and `{placeholder}` parity, zero empty strings, UTF-8 without BOM) and switch live across Web UI, Settings, Windows System Tray, and installer:
+All 12 locales live in `app/ui/locales/*.json` (554 keys each, verified automatically by `tests/test_i18n.py` for 100% key and `{placeholder}` parity, zero empty strings, UTF-8 without BOM) and switch live across Web UI, Settings, Windows System Tray, and installer:
 
 `English` · `Русский` · `Українська` · `Deutsch` · `Français` · `Español` · `Português (BR)` · `Polski` · `Türkçe` · `简体中文` · `日本語` · `한국어` (+ `Auto`).
 
@@ -239,7 +239,7 @@ Every push runs **7 jobs** in [GitHub Actions](https://github.com/GhosTnever-lkm
 ```bash
 python -m unittest tests/test_i18n.py tests/test_cross_platform.py tests/test_ncodex_upgrades.py -v
 python tests/test_e2e_live.py
-node --check app/ui/i18n.js app/ui/core.js app/ui/settings.js app/ui/swarm.js app/ui/web3d.js
+node --check app/ui/i18n.js app/ui/icons.js app/ui/core.js app/ui/settings.js app/ui/swarm.js app/ui/web3d.js app/ui/cmdk.js app/ui/sculta3d.js
 bash -n install.sh uninstall.sh
 ```
 

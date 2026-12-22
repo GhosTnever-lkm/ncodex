@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: GhosTnever-lkm.Ncodex
+PackageVersion: 2.2.0
+InstallerType: inno
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+UpgradeBehavior: install
+Commands:
+  - ncodex
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/GhosTnever-lkm/ncodex/releases/download/v2.2.0/Ncodex-Setup-2.2.0-x64.exe
+    InstallerSha256: A4F17C6A1BEAB0B5EB8B6EF56886C25FC52E129229DB23514FB19DB53B39C045
+ManifestType: installer
+ManifestVersion: 1.6.0

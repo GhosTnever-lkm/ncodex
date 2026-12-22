@@ -28,7 +28,7 @@ jobs:
         run: python -m unittest tests/test_i18n.py tests/test_cross_platform.py -v
 
       - name: Check JS syntax
-        run: node --check app/ui/i18n.js app/ui/core.js app/ui/settings.js app/ui/swarm.js app/ui/web3d.js
+        run: node --check app/ui/i18n.js app/ui/icons.js app/ui/core.js app/ui/settings.js app/ui/swarm.js app/ui/web3d.js app/ui/cmdk.js app/ui/sculta3d.js
 
       - name: Check shell installer syntax
         if: runner.os != 'Windows'
@@ -77,8 +77,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $exeUrl = "https://github.com/GhosTnever-lkm/ncodex/releases/download/v2.0.0/Ncodex-Setup-2.0.0-x64.exe"
-          $exe = Join-Path $env:RUNNER_TEMP "Ncodex-Setup-2.0.0-x64.exe"
+          $exeUrl = "https://github.com/GhosTnever-lkm/ncodex/releases/download/v2.1.0/Ncodex-Setup-2.1.0-x64.exe"
+          $exe = Join-Path $env:RUNNER_TEMP "Ncodex-Setup-2.1.0-x64.exe"
           Invoke-WebRequest -Uri $exeUrl -OutFile $exe -UseBasicParsing
           $dir = Join-Path $env:RUNNER_TEMP "NcodexCleanVM"
           $p = Start-Process -FilePath $exe -ArgumentList "/DIR=`"$dir`"","/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/TASKS=`"`"" -Wait -PassThru

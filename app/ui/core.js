@@ -149,41 +149,41 @@ async function pickFolder() {
 
 // ── инструменты по-человечески ──
 const TOOL = {
-  workspace_info: ['🖥️', 'Знакомится с компьютером'],
-  ncodex_help: ['📘', 'Справка Ncodex', a => a.topic || 'all'],
-  list_dir: ['📂', 'Смотрит папку', a => a.path || 'корневая папка'],
-  read_file: ['📖', 'Читает файл', a => (a.path || '') + (a.offset > 1 ? ' · с ' + a.offset + ' строки' : '')],
-  find_files: ['🔎', 'Ищет файлы', a => (a.pattern || '') + (a.path ? ' · ' + a.path : '')],
-  search_text: ['🔍', 'Ищет в тексте', a => '«' + (a.pattern || '') + '»' + (a.path ? ' · ' + a.path : '')],
-  write_file: ['✍️', 'Пишет файл', a => a.path],
-  edit_file: ['✏️', 'Правит файл', a => a.path],
-  apply_patch: ['🩹', 'Применяет патч', (a, c) => c.summary],
-  file_outline: ['🗺️', 'Карта кода', a => a.path],
-  move_path: ['📦', 'Перемещает', a => (a.source || '') + ' → ' + (a.destination || '')],
-  delete_path: ['🗑️', 'Удаляет', a => a.path],
-  make_dir: ['📁', 'Создаёт папку', a => a.path],
-  list_changes: ['🧾', 'Смотрит историю изменений'],
-  undo_change: ['↩️', 'Откатывает изменение', a => a.change_id || 'последнее'],
-  run_command: ['▶️', 'Выполняет команду', a => (a.background ? '[в фоне] ' : '') + (a.command || ''), true],
-  job_output: ['📜', 'Смотрит вывод задачи', a => a.job_id || 'список задач'],
-  job_kill: ['⏹️', 'Останавливает задачу', a => a.job_id],
-  message_user: ['💬', 'Пишет тебе', a => a.text],
-  check_user_messages: ['📨', 'Проверяет твои сообщения', a => a.wait_sec ? 'ждёт до ' + a.wait_sec + ' с' : ''],
-  screen_look: ['👁️', 'Смотрит на экран агента', a => a.find ? 'ищет «' + a.find + '»' : (a.region ? 'часть экрана' : '')],
-  screen_act: ['🖱️', 'Действует на экране агента', a => actionsText(a)],
-  screen_open: ['🪟', 'Открывает на экране агента', a => a.url || a.command || ''],
-  batch_run: ['⚡', 'Параллельный запуск', a => Array.isArray(a.calls) ? a.calls.length + ' задач(и) сразу' : ''],
-  mcp_hub: ['🔌', 'MCP Hub плагин', a => [a.server, a.tool || a.action].filter(Boolean).join(' · ')],
-  sculta: ['🧊', 'Sculta 3D', a => [a.action || 'status', a.name || a.profile || a.view || a.part].filter(Boolean).join(' · ')],
-  get_ai_email_account: ['✉️', 'Почта для ИИ'],
-  system_manager: ['💻', 'System Manager', a => a.action || 'overview'],
-  software_manager: ['📦', 'Software Manager', a => [a.action, a.query || a.package_id].filter(Boolean).join(' · ')],
-  network_manager: ['🌐', 'Network Manager', a => a.action || 'diagnose'],
-  developer_manager: ['🛠️', 'Developer Manager', a => [a.action, a.path].filter(Boolean).join(' · ')],
-  workspace_manager: ['🗂️', 'Workspace Manager', a => a.action || 'list'],
-  task_automation: ['⚙️', 'Task Automation', a => a.action || 'list'],
-  swarm_read: ['🐝', 'Рой (чтение)', a => [a.action || 'status', a.since_ver ? 'v' + a.since_ver : ''].filter(Boolean).join(' · ')],
-  swarm: ['🐝', 'Рой агентов', a => [a.action || 'status', a.op, a.task_id || a.target || a.title || a.role].filter(Boolean).join(' · ')],
+  workspace_info: ['screen', 'Знакомится с компьютером'],
+  ncodex_help: ['info', 'Справка Ncodex', a => a.topic || 'all'],
+  list_dir: ['folder', 'Смотрит папку', a => a.path || 'корневая папка'],
+  read_file: ['file', 'Читает файл', a => (a.path || '') + (a.offset > 1 ? ' · с ' + a.offset + ' строки' : '')],
+  find_files: ['search', 'Ищет файлы', a => (a.pattern || '') + (a.path ? ' · ' + a.path : '')],
+  search_text: ['search', 'Ищет в тексте', a => '«' + (a.pattern || '') + '»' + (a.path ? ' · ' + a.path : '')],
+  write_file: ['file-plus', 'Пишет файл', a => a.path],
+  edit_file: ['file-edit', 'Правит файл', a => a.path],
+  apply_patch: ['layers', 'Применяет патч', (a, c) => c.summary],
+  file_outline: ['map', 'Карта кода', a => a.path],
+  move_path: ['move', 'Перемещает', a => (a.source || '') + ' → ' + (a.destination || '')],
+  delete_path: ['trash', 'Удаляет', a => a.path],
+  make_dir: ['folder-plus', 'Создаёт папку', a => a.path],
+  list_changes: ['changes', 'Смотрит историю изменений'],
+  undo_change: ['undo', 'Откатывает изменение', a => a.change_id || 'последнее'],
+  run_command: ['terminal', 'Выполняет команду', a => (a.background ? '[в фоне] ' : '') + (a.command || ''), true],
+  job_output: ['log', 'Смотрит вывод задачи', a => a.job_id || 'список задач'],
+  job_kill: ['stop', 'Останавливает задачу', a => a.job_id],
+  message_user: ['message', 'Пишет тебе', a => a.text],
+  check_user_messages: ['mail', 'Проверяет твои сообщения', a => a.wait_sec ? 'ждёт до ' + a.wait_sec + ' с' : ''],
+  screen_look: ['eye', 'Смотрит на экран агента', a => a.find ? 'ищет «' + a.find + '»' : (a.region ? 'часть экрана' : '')],
+  screen_act: ['mouse', 'Действует на экране агента', a => actionsText(a)],
+  screen_open: ['window', 'Открывает на экране агента', a => a.url || a.command || ''],
+  batch_run: ['bolt', 'Параллельный запуск', a => Array.isArray(a.calls) ? a.calls.length + ' задач(и) сразу' : ''],
+  mcp_hub: ['plug', 'MCP Hub плагин', a => [a.server, a.tool || a.action].filter(Boolean).join(' · ')],
+  sculta: ['cube', 'Sculta 3D', a => [a.action || 'status', a.name || a.profile || a.view || a.part].filter(Boolean).join(' · ')],
+  get_ai_email_account: ['mail', 'Почта для ИИ'],
+  system_manager: ['cpu', 'System Manager', a => a.action || 'overview'],
+  software_manager: ['box', 'Software Manager', a => [a.action, a.query || a.package_id].filter(Boolean).join(' · ')],
+  network_manager: ['globe', 'Network Manager', a => a.action || 'diagnose'],
+  developer_manager: ['wrench', 'Developer Manager', a => [a.action, a.path].filter(Boolean).join(' · ')],
+  workspace_manager: ['layers', 'Workspace Manager', a => a.action || 'list'],
+  task_automation: ['settings', 'Task Automation', a => a.action || 'list'],
+  swarm_read: ['swarm', 'Рой (чтение)', a => [a.action || 'status', a.since_ver ? 'v' + a.since_ver : ''].filter(Boolean).join(' · ')],
+  swarm: ['swarm', 'Рой агентов', a => [a.action || 'status', a.op, a.task_id || a.target || a.title || a.role].filter(Boolean).join(' · ')],
 };
 const FILE_TOOLS = new Set(['read_file', 'write_file', 'edit_file', 'file_outline', 'delete_path', 'list_dir', 'make_dir']);
 const READ_GROUP_TOOLS = new Set(['read_file', 'search_text', 'find_files', 'list_dir', 'file_outline', 'swarm_read']);
@@ -227,13 +227,13 @@ function actionsText(a) {
   const parts = acts.slice(0, 4).map(actText);
   return parts.join(' · ') + (acts.length > 4 ? ' · ещё ' + (acts.length - 4) : '');
 }
-const KIND_ICON = {question: '❓ ', warning: '⚠️ ', success: '✅ '};
+const KIND_ICON = {question: '', warning: '', success: ''};
 function toolInfo(c) {
   const _t = (k, v, fb) => window.I18N ? window.I18N.t(k, v, fb) : (fb || k);
-  let t = TOOL[c.tool] || ['🔧', (S.st && S.st.tool_titles && S.st.tool_titles[c.tool]) || c.tool];
+  let t = TOOL[c.tool] || ['wrench', (S.st && S.st.tool_titles && S.st.tool_titles[c.tool]) || c.tool];
   const label = _t('tool.' + c.tool, null, t[1]);
   t = [t[0], label, t[2], t[3]];
-  if (c.tool === 'write_file' && c.is_new_file === false) t = ['✏️', 'Правит файл', t[2]];
+  if (c.tool === 'write_file' && c.is_new_file === false) t = ['file-edit', _t('tool.edit_file', null, 'Edit file'), t[2]];
   let arg = '';
   try { arg = t[2] ? (t[2](c.args || {}, c) || '') : ''; } catch (e) { arg = ''; }
   return {icon: t[0], title: t[1], arg: String(arg).replace(/\s+/g, ' ').slice(0, 400), mono: !!t[3]};
@@ -355,20 +355,22 @@ function isGroupableRead(it) {
   return !!(it && it.c && READ_GROUP_TOOLS.has(it.c.tool) && it.c.ok !== false && !it.c.shot && !S.open.has(it.c.id));
 }
 function renderReadGroup(batch, multi) {
+  const _t = (k, v, fb) => window.I18N ? window.I18N.t(k, v, fb) : (fb || k);
   const gid = 'grp:' + batch[0].c.id + ':' + batch.length;
   const expanded = S.openGroups.has(gid);
   const totalMs = batch.reduce((acc, it) => acc + (Number(it.c.ms) || 0), 0);
   const swarmOnly = batch.every(it => it.c.tool === 'swarm_read');
   const label = swarmOnly
-    ? `🐝 Опросы Роя (${batch.length})`
-    : `📖 Чтение / поиск (${batch.length} вызовов)`;
+    ? _t('act.group_swarm', {n: batch.length}, `Swarm polls (${batch.length})`)
+    : _t('act.group_read', {n: batch.length}, `Read / search (${batch.length} calls)`);
   const wrap = h('div', {class: 'call-group'},
     h('div', {class: 'call-group-hd', onclick: () => {
       if (S.openGroups.has(gid)) S.openGroups.delete(gid); else S.openGroups.add(gid);
       renderFeed();
     }},
-      h('span', {text: expanded ? '▾' : '▸'}),
-      h('span', {style: 'font-weight:550', text: label}),
+      window.IC ? window.IC(expanded ? 'chevron-down' : 'chevron-right', 13) : h('span', {text: expanded ? '▾' : '▸'}),
+      window.IC ? window.IC(swarmOnly ? 'swarm' : 'search', 13) : null,
+      h('span', {style: 'font-weight:540', text: label}),
       h('span', {class: 'spacer'}),
       h('span', {class: 'small faint num', text: dur(totalMs) || hm(batch[batch.length - 1].t)})),
     expanded ? h('div', {class: 'call-group-body'}, ...batch.map(it => renderCall(it.c, multi))) : null);
@@ -483,13 +485,13 @@ function renderCall(c, multiCached) {
       if (S.open.has(c.id)) S.open.delete(c.id); else S.open.add(c.id);
       el.replaceWith(renderCall(S.calls.get(c.id) || c));
     }},
-      h('span', {class: 'ico', text: ti.icon}),
+      h('span', {class: 'ico'}, window.IC ? window.IC(ti.icon, 14) : ''),
       h('span', {class: 'what'}, h('span', {class: 't', text: ti.title}), argNodes),
       h('span', {class: 'meta'},
         multi && !c.history ? h('span', {class: 'stag', text: sessLabel(c.sid)}) : null,
-        c.msgs && c.msgs.length ? h('span', {title: 'с этим результатом агенту ушло твоё сообщение', text: '✉️'}) : null,
+        c.msgs && c.msgs.length ? h('span', {title: 'с этим результатом агенту ушло твоё сообщение'}, window.IC ? window.IC('mail', 12) : '') : null,
         st === 'run' ? h('span', {class: 'spin'}) : h('span', {text: dur(c.ms)}),
-        st === 'ok' && !c.history ? h('span', {class: 'st'}, icon('check', 14)) : st === 'err' ? h('span', {class: 'st', title: 'ошибка'}, icon('x', 14)) : null)),
+        st === 'ok' && !c.history ? h('span', {class: 'st'}, window.IC ? window.IC('check', 13) : icon('check', 13)) : st === 'err' ? h('span', {class: 'st', title: 'ошибка'}, window.IC ? window.IC('x', 13) : icon('x', 13)) : null)),
     c.shot && !open && !c.history ? shotImg(c.shot, 'shot') : null,
     open ? renderDetails(c) : null);
   return el;
@@ -554,10 +556,10 @@ function fmtAttSize(n) {
   return (n / (1024 * 1024)).toFixed(1) + ' МБ';
 }
 function attKindIcon(kind) {
-  if (kind === 'image') return '🖼';
-  if (kind === 'video') return '🎬';
-  if (kind === 'audio') return '🎵';
-  return '📎';
+  if (kind === 'image') return 'image';
+  if (kind === 'video') return 'video';
+  if (kind === 'audio') return 'music';
+  return 'paperclip';
 }
 function renderAttachments(atts, hasText) {
   if (!Array.isArray(atts) || !atts.length) return null;
@@ -585,7 +587,7 @@ function renderAttachments(atts, hasText) {
       return h('audio', {class: 'msg-att-aud', src: url, controls: true, preload: 'metadata'});
     }
     return h('a', {class: 'msg-att-file', href: dlUrl, download: a.name || 'file', title: a.path || a.name || ''},
-      h('span', {text: attKindIcon(a.kind)}),
+      window.IC ? window.IC(attKindIcon(a.kind), 14) : null,
       h('span', {class: 'att-meta'},
         h('span', {class: 'att-fn', text: a.name || a.id || 'файл'}),
         h('span', {class: 'att-fs', text: fmtAttSize(a.size)})
@@ -681,7 +683,7 @@ function renderPendingAtts() {
   const chips = pendingAtts.map((a, idx) => h('div', {class: 'att-chip'},
     a.kind === 'image'
       ? h('img', {src: a.url, alt: a.name || ''})
-      : h('span', {class: 'att-ic', text: attKindIcon(a.kind)}),
+      : h('span', {class: 'att-ic'}, window.IC ? window.IC(attKindIcon(a.kind), 14) : null),
     h('span', {class: 'att-meta'},
       h('span', {class: 'att-name', text: a.name || a.id}),
       h('span', {class: 'att-sz', text: fmtAttSize(a.size)})
@@ -693,7 +695,7 @@ function renderPendingAtts() {
   ));
   if (uploadingAtts > 0) {
     chips.push(h('div', {class: 'att-chip'},
-      h('span', {class: 'att-ic', text: '⏳'}),
+      h('span', {class: 'att-ic'}, h('span', {class: 'spin'})),
       h('span', {class: 'att-meta'},
         h('span', {class: 'att-name', text: 'Загрузка (' + uploadingAtts + ')…'})
       )
@@ -787,6 +789,7 @@ function onSession(s) { S.sess.set(s.id, s); renderSessionsSoon(); if (window._w
 function onLog(l) {
   S.logs.push(l);
   if (S.logs.length > 800) S.logs.splice(0, S.logs.length - 800);
+  S.renderedLogCount = S.logs.length;
   const box = $('#logbox');
   box.append(logLine(l));
   while (box.childElementCount > 800) box.firstElementChild.remove();
@@ -889,6 +892,7 @@ async function loadState(full) {
     S.msgs = new Map(st.messages.map(m => [m.id, m]));
     S.sess = new Map(st.sessions.map(s => [s.id, s]));
     S.logs = st.logs.slice();
+    S.renderedLogCount = 0;
     if (S.filter && !S.sess.has(S.filter)) S.filter = null;
     renderFeed();
     renderLogs();
@@ -919,14 +923,21 @@ function renderHeader() {
   if (st.local_only) { cls = 'local'; text = _t('conn.no_tunnel'); }
   else if (st.status === 'online' && st.public_url) { cls = 'on'; text = _t('common.online') + ' · ' + st.public_url.replace(/^https?:\/\//, ''); }
   else if (st.status === 'tunnel down') { cls = 'bad'; text = _t('conn.tunnel_reconnecting'); }
-  else text = _t('conn.tunnel_connecting', {name: tnames[st.tunnel] || st.tunnel});
+  else {
+    const tLabel = tnames[st.tunnel] || st.tunnel || 'MCP';
+    text = _t('conn.tunnel_connecting', {name: tLabel});
+  }
   $('#st-dot').className = 'dot ' + cls;
   $('#st-text').textContent = st.paused ? _t('conn.paused_prefix') + text : text;
   $('#st-text').title = st.public_url || '';
   $('#copy-link').disabled = !st.secret_url;
   const pb = $('#btn-pause');
   if (pb) {
-    pb.textContent = st.paused ? _t('nav.resume') : _t('nav.pause');
+    const lbl = $('#btn-pause-lbl');
+    const ic = $('#btn-pause-ic');
+    const txt = st.paused ? _t('nav.resume') : _t('nav.pause');
+    if (lbl) lbl.textContent = txt; else pb.textContent = txt;
+    if (ic && window.IC) ic.replaceChildren(window.IC(st.paused ? 'play' : 'pause', 13));
     pb.classList.toggle('danger', !!st.paused);
   }
   const psel = $('#profile-select');
@@ -950,10 +961,14 @@ function renderHeader() {
   }
   const wp = $('#w3d-pause');
   if (wp) {
-    wp.textContent = st.paused ? _t('nav.resume') : _t('nav.pause_short');
-    wp.style.borderColor = st.paused ? 'rgba(248,113,113,.8)' : '';
-    wp.style.color = st.paused ? '#fecaca' : '';
-    wp.style.background = st.paused ? 'rgba(239,68,68,.28)' : '';
+    const wlbl = $('#w3d-pause-lbl');
+    const wic = $('#w3d-pause-ic');
+    const txt = st.paused ? _t('nav.resume') : _t('nav.pause_short');
+    if (wlbl) wlbl.textContent = txt; else wp.textContent = txt;
+    if (wic && window.IC) wic.replaceChildren(window.IC(st.paused ? 'play' : 'pause', 12));
+    wp.style.borderColor = st.paused ? 'rgba(229,103,103,.7)' : '';
+    wp.style.color = st.paused ? 'var(--red)' : '';
+    wp.style.background = st.paused ? 'var(--red-bg)' : '';
   }
   document.title = (st.paused ? '[PAUSED] ' : '') + 'ncodex — ' + text.split(' · ')[0];
   $('#b-settings').textContent = st.restart_pending ? '!' : '';
@@ -985,38 +1000,11 @@ async function togglePause() {
     }
   } catch (e) { toast(e.message, true); }
 }
-async function openScultaGallery() {
-  try {
-    const data = await api('/api/sculta/previews');
-    const items = data.items || [];
-    const imgs = items.filter(x => x.is_image);
-    const models = items.filter(x => !x.is_image);
-    const body = [];
-    body.push(h('div', {class: 'btns', style: 'margin-bottom:10px;justify-content:space-between'},
-      h('span', {class: 'small muted', text: 'Папка: ' + (data.dir || '')}),
-      h('button', {class: 'btn sm primary', text: 'Открыть папку с моделями', onclick: async () => {
-        try { await api('/api/sculta/open_dir', {}); toast('Открыл папку Sculta'); } catch (e) { toast(e.message, true); }
-      }})));
-    if (!items.length) {
-      body.push(h('div', {class: 'muted', text: 'Пока нет рендеров. Попроси ИИ создать 3D-деталь или пресет через Sculta.'}));
-    } else {
-      if (imgs.length) {
-        body.push(h('div', {style: 'display:grid;grid-template-columns:repeat(auto-fill,minmax(175px,1fr));gap:10px;margin-bottom:12px'},
-          ...imgs.slice(0, 18).map(it => {
-            const url = '/api/sculta/file?rel=' + encodeURIComponent(it.rel) + '&t=' + Math.floor(it.mtime || 0);
-            return h('div', {style: 'border:1px solid var(--border2);border-radius:8px;overflow:hidden;background:var(--bg2);cursor:pointer',
-              onclick: () => modal(it.name, [h('img', {src: url, style: 'max-width:100%;max-height:70vh;display:block;margin:0 auto;border-radius:6px'})])},
-              h('img', {src: url, loading: 'lazy', style: 'width:100%;height:140px;object-fit:contain;background:#0b1220;display:block'}),
-              h('div', {style: 'padding:6px 8px;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis', title: it.rel, text: it.name}));
-          })));
-      }
-      if (models.length) {
-        body.push(h('div', {class: 'small muted', style: 'margin:4px 0 6px', text: 'Экспортированные 3D-файлы (' + models.length + '):'}));
-        body.push(h('div', {class: 'mono-list'}, models.slice(0, 25).map(m => m.rel + '  (' + Math.max(1, Math.round(m.bytes / 1024)) + ' КБ)').join('\n')));
-      }
-    }
-    modal('Галерея 3D / Sculta', body);
-  } catch (e) { toast('Ошибка галереи Sculta: ' + e.message, true); }
+function openScultaGallery() {
+  if (window.SCULTA3D && typeof window.SCULTA3D.open === 'function') {
+    return window.SCULTA3D.open();
+  }
+  toast('Sculta 3D viewer not loaded', true);
 }
 // ── изменения ──
 function renderChanges() {
@@ -1025,17 +1013,17 @@ function renderChanges() {
   const _t = (k, v, fb) => window.I18N ? window.I18N.t(k, v, fb) : (fb || k);
   if (!list.length) { box.replaceChildren(h('div', {class: 'muted', text: _t('drawer.changes_empty')})); return; }
   box.replaceChildren(...list.map(e => {
-    let t = TOOL[e.tool] || ['🔧', e.tool];
+    let t = TOOL[e.tool] || ['wrench', e.tool];
     let label = _t('tool.' + e.tool, null, t[1]);
     const wItems = (e.items || []).filter(i => i.op === 'write');
     if (e.tool === 'write_file' && wItems.length) {
       const allNew = wItems.every(i => i.new || i.new_file);
-      t = allNew ? ['✍️', ''] : ['✏️', ''];
+      t = allNew ? ['file-plus', ''] : ['file-edit', ''];
       label = _t(allNew ? 'tool.write_file' : 'tool.edit_file');
     }
     const n = (e.items || []).filter(i => i.op !== 'mkdir').length;
     return h('div', {class: 'list-item' + (e.undone ? ' undone' : '')},
-      h('div', {style: 'width:20px;text-align:center', text: t[0]}),
+      h('div', {style: 'width:18px;display:flex;justify-content:center;color:var(--muted);padding-top:2px'}, window.IC ? window.IC(t[0], 14) : null),
       h('div', {class: 'grow'},
         h('div', {class: 'title', text: changeTitle(e), title: e.summary || ''}),
         h('div', {class: 'sub', text: when(isoTs(e.time)) + ' · ' + label.toLowerCase() +
@@ -1137,9 +1125,10 @@ function renderJobs() {
   const box = $('#jobs-list');
   if (!jobs.length) { box.replaceChildren(h('div', {class: 'muted', text: 'Фоновых задач нет.'})); return; }
   box.replaceChildren(...jobs.map(j => h('div', {class: 'list-item'},
-    h('div', {style: 'width:20px;text-align:center', text: j.running ? '⏳' : (j.rc === 0 ? '✅' : '⛔')}),
+    h('div', {style: 'width:18px;display:flex;justify-content:center;padding-top:2px;color:' + (j.running ? 'var(--accent)' : (j.rc === 0 ? 'var(--green)' : 'var(--red)'))},
+      j.running ? h('span', {class: 'spin'}) : (window.IC ? window.IC(j.rc === 0 ? 'check' : 'x', 14) : null)),
     h('div', {class: 'grow'}, h('div', {class: 'title mono', text: '$ ' + j.command, title: j.command}),
-      h('div', {class: 'sub', text: j.id + (j.kind === 'screen' ? ' · 🪟 на экране агента' : '') + ' · ' + (j.running ? 'работает' : 'завершилась, код ' + j.rc) + ' · ' +
+      h('div', {class: 'sub', text: j.id + (j.kind === 'screen' ? ' · screen' : '') + ' · ' + (j.running ? 'running' : 'exit ' + j.rc) + ' · ' +
         dur(Math.round(((j.ended || now()) - j.started) * 1000)) + ' · ' + j.cwd})),
     h('div', {class: 'btns'}, h('button', {class: 'btn xs', text: 'Вывод', onclick: () => showJob(j.id)}),
       j.running ? h('button', {class: 'btn xs danger', text: 'Остановить', onclick: () => killJob(j.id)}) : null))));
@@ -1396,7 +1385,20 @@ function keyCombo(e) {
 // ── журнал ──
 const logLine = l => h('div', null, h('span', {class: 't', text: hms(l.t)}), l.msg);
 function renderLogs() {
-  $('#logbox').replaceChildren(...S.logs.map(logLine));
+  const box = $('#logbox');
+  if (!box) return;
+  const prev = S.renderedLogCount || 0;
+  if (prev === 0 || box.childElementCount === 0 || prev > S.logs.length) {
+    const frag = document.createDocumentFragment();
+    for (const l of S.logs) frag.appendChild(logLine(l));
+    box.replaceChildren(frag);
+  } else if (S.logs.length > prev) {
+    const frag = document.createDocumentFragment();
+    for (let i = prev; i < S.logs.length; i++) frag.appendChild(logLine(S.logs[i]));
+    box.appendChild(frag);
+    while (box.childElementCount > 800) box.firstElementChild.remove();
+  }
+  S.renderedLogCount = S.logs.length;
   if (S.drawerTab === 'log' && $('#log-follow') && $('#log-follow').checked) {
     const pane = $('#dr-log');
     if (pane) pane.scrollTop = 1e9;
@@ -1406,8 +1408,27 @@ function renderLogs() {
 // ── вкладки, выдвижной Drawer, тема, старт ──
 function applyTheme() {
   const t = localStorage.getItem('ncodex-theme') || 'dark';
-  if (t === 'auto') delete document.documentElement.dataset.theme;
-  else document.documentElement.dataset.theme = t;
+  const pRaw = localStorage.getItem('ncodex-preset') || 'antigravity';
+  const p = (pRaw === 'codex' || pRaw === 'claude') ? pRaw : 'antigravity';
+  const root = document.documentElement;
+  if (t === 'auto') delete root.dataset.theme;
+  else root.dataset.theme = t;
+  root.dataset.preset = p;
+
+  const isLight = t === 'light' || (t === 'auto' && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+  const resolved = isLight ? 'light' : 'dark';
+  const bg2 = getComputedStyle(root).getPropertyValue('--bg2').trim() || (isLight ? '#ffffff' : '#151619');
+  if (window.ipc && typeof window.ipc.postMessage === 'function' && /^#[0-9a-f]{6}$/i.test(bg2)) {
+    try { window.ipc.postMessage('theme:' + resolved + ':' + bg2); } catch (_) {}
+  }
+  window.dispatchEvent(new CustomEvent('ncodex-theme-change', {detail: {theme: resolved, preset: p, bg: bg2}}));
+}
+if (window.matchMedia) {
+  try {
+    window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
+      if ((localStorage.getItem('ncodex-theme') || 'dark') === 'auto') applyTheme();
+    });
+  } catch (_) {}
 }
 
 function openDrawer(paneName) {
@@ -1451,8 +1472,12 @@ function setDrawerDock(dock) {
   localStorage.setItem('ncodex-drawer-dock', S.drawerDock);
   const sw = $('#stage-wrap');
   if (sw) sw.classList.toggle('dock-right', S.drawerDock === 'right');
-  const btn = $('#drawer-dock');
-  if (btn) btn.textContent = S.drawerDock === 'right' ? '⬓ Снизу' : '⬒ Справа';
+  const lbl = $('#drawer-dock-lbl');
+  const ic = $('#drawer-dock-ic');
+  const _t = (k, v, fb) => window.I18N ? window.I18N.t(k, v, fb) : (fb || k);
+  const txt = S.drawerDock === 'right' ? _t('drawer.dock_bottom', null, 'Bottom') : _t('drawer.dock_right', null, 'Right');
+  if (lbl) lbl.textContent = txt;
+  if (ic && window.IC) ic.replaceChildren(window.IC(S.drawerDock === 'right' ? 'dock-bottom' : 'dock-right', 13));
 }
 
 function showTab(name) {
@@ -1660,6 +1685,8 @@ document.addEventListener('DOMContentLoaded', () => {
     e.preventDefault();
     guiCall('open-external', {url: a.href}, 3000);
   });
+  const cmdkBtn = $('#cmdk-open');
+  if (cmdkBtn) cmdkBtn.addEventListener('click', () => { if (window.CMDK) window.CMDK.open(); });
   $('#copy-link').addEventListener('click', copyLink);
   $('#btn-pause').addEventListener('click', togglePause);
   const psel = $('#profile-select');
@@ -1741,7 +1768,11 @@ document.addEventListener('DOMContentLoaded', () => {
     if (S.settingsStale && S.tab === 'settings' && !$('#settings').contains(document.activeElement)) renderSettings();
   }, 200));
   $('#log-copy').addEventListener('click', () => copyText(S.logs.map(l => hms(l.t) + '  ' + l.msg).join('\n'), window.I18N ? window.I18N.t('drawer.log_copied') : 'Log copied'));
-  setInterval(() => { renderSessions(); if (window._w3d) window._w3d.sync(); }, 30000);
+  setInterval(() => {
+    if (document.hidden) return;
+    renderSessions();
+    if (window._w3d && S.tab === 'web3d') window._w3d.sync();
+  }, 30000);
 
   const savedTab = localStorage.getItem('ncodex-tab');
   const initTab = ['swarm', 'chat', 'web3d', 'screen', 'settings'].includes(savedTab) ? savedTab : 'swarm';

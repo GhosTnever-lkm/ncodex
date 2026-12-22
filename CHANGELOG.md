@@ -2,6 +2,24 @@
 
 All notable changes to Ncodex are documented here.
 
+## [2.2.0] - 2026-12-22
+
+### Added
+- **Antigravity / Codex / Claude minimalist UI redesign**: 3 switchable visual design presets (`antigravity` default, `codex`, `claude`) × `dark`/`light`/`auto` themes with instant zero-FOUC `<head>` bootstrap and a style preset swatch selector in Settings.
+- **Monochrome SVG Icon System (`app/ui/icons.js`)**: ~65 crisp Lucide-style stroke SVG icons replacing emojis across the control panel, Swarm Command Center, and all 12 locales.
+- **Command Palette (`Ctrl+K`, `app/ui/cmdk.js`)**: instant keyboard-navigable palette for Swarm actions, MCP tool profiles, visual presets, themes, navigation, and quick actions.
+- **Offline Sculta 3D Studio Viewer (`app/ui/sculta3d.js`)**: zero-CDN Canvas2D interactive 3D mesh inspector supporting binary/ASCII `.stl`, `.obj`, and `.glb` with orbit, zoom, persistent wireframe/grid toggles, bounding-box dimensions (`W×D×H`), triangle count, and 0% idle CPU.
+- **Panel HTTP performance (`app/ui_server/panel.py`)**: in-memory static asset cache (`_ASSET_CACHE`), `ETag` + `304 Not Modified`, automatic `gzip` compression for HTML/UI/large JSON, and proper CAD/3D MIME types on `/api/sculta/file`.
+- **Native Windows 11 DWM theme sync (`desktop/src/main.rs`)**: `theme:dark|light:#rrggbb` IPC with persistent `desktop_theme.json`, live titlebar/border/text color synchronization, and zero white-flash startup.
+
+### Changed
+- **3D Web & Swarm Canvas performance**: replaced costly `shadowBlur` with cached offscreen glow sprites (`glowCache`) and halo strokes, added `routeCache` for corridor-guided sub-agent tethers (no diagonal overlap across nodes or right rail), widened Commander spacing, adaptive RAF (`0%` idle CPU when `!autoOrbit`), incremental log rendering (`renderedLogCount`), and hidden-tab timer throttling.
+- **Skydive Overlay 2.0 (`overlay/src/main.rs`)**: refined minimalist graphite fills `(15,16,19)`/`(21,22,25)` and restrained accent palette.
+- **12-Language Locales (`app/ui/locales/*.json`)**: expanded to **554 keys × 12 locales** with 100% key/placeholder parity, clean ISO codes, and stripped legacy emojis / `(Tahoe)` labels.
+
+### Tests
+- Expanded `tests/test_ncodex_upgrades.py` with HTTP `gzip` / `ETag -> 304`, Sculta MIME types, new UI asset routes, and preset/icon/canvas cache checks.
+
 ## [2.1.0] - 2026-12-22
 
 ### Added

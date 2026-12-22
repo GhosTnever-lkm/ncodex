@@ -5,19 +5,19 @@
 (function () {
   const SUPPORTED = ['en', 'ru', 'uk', 'de', 'fr', 'es', 'pt-BR', 'pl', 'tr', 'zh-CN', 'ja', 'ko'];
   const LANG_META = {
-    'auto':  {native: 'Auto (System)', flag: '🌐', locale: ''},
-    'en':    {native: 'English', flag: '🇬🇧', locale: 'en-US'},
-    'ru':    {native: 'Русский', flag: '🇷🇺', locale: 'ru-RU'},
-    'uk':    {native: 'Українська', flag: '🇺🇦', locale: 'uk-UA'},
-    'de':    {native: 'Deutsch', flag: '🇩🇪', locale: 'de-DE'},
-    'fr':    {native: 'Français', flag: '🇫🇷', locale: 'fr-FR'},
-    'es':    {native: 'Español', flag: '🇪🇸', locale: 'es-ES'},
-    'pt-BR': {native: 'Português (BR)', flag: '🇧🇷', locale: 'pt-BR'},
-    'pl':    {native: 'Polski', flag: '🇵🇱', locale: 'pl-PL'},
-    'tr':    {native: 'Türkçe', flag: '🇹🇷', locale: 'tr-TR'},
-    'zh-CN': {native: '简体中文', flag: '🇨🇳', locale: 'zh-CN'},
-    'ja':    {native: '日本語', flag: '🇯🇵', locale: 'ja-JP'},
-    'ko':    {native: '한국어', flag: '🇰🇷', locale: 'ko-KR'},
+    'auto':  {native: 'Auto (System)', code: 'AUTO', locale: ''},
+    'en':    {native: 'English', code: 'EN', locale: 'en-US'},
+    'ru':    {native: 'Русский', code: 'RU', locale: 'ru-RU'},
+    'uk':    {native: 'Українська', code: 'UK', locale: 'uk-UA'},
+    'de':    {native: 'Deutsch', code: 'DE', locale: 'de-DE'},
+    'fr':    {native: 'Français', code: 'FR', locale: 'fr-FR'},
+    'es':    {native: 'Español', code: 'ES', locale: 'es-ES'},
+    'pt-BR': {native: 'Português (BR)', code: 'PT-BR', locale: 'pt-BR'},
+    'pl':    {native: 'Polski', code: 'PL', locale: 'pl-PL'},
+    'tr':    {native: 'Türkçe', code: 'TR', locale: 'tr-TR'},
+    'zh-CN': {native: '简体中文', code: 'ZH', locale: 'zh-CN'},
+    'ja':    {native: '日本語', code: 'JA', locale: 'ja-JP'},
+    'ko':    {native: '한국어', code: 'KO', locale: 'ko-KR'},
   };
 
   function normalize(raw) {
@@ -188,7 +188,7 @@
     options() {
       return ['auto', ...SUPPORTED].map(code => {
         const m = LANG_META[code];
-        const label = code === 'auto' ? `${m.flag} ${t('lang.auto', null, 'Auto (System)')}` : `${m.flag} ${m.native}`;
+        const label = code === 'auto' ? `${m.code} · ${t('lang.auto', null, 'Auto (System)')}` : `${m.code} · ${m.native}`;
         return [code, label];
       });
     },

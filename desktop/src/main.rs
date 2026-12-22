@@ -59,14 +59,37 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+const DWMWA_BORDER_COLOR: u32 = 34;
+const DWMWA_CAPTION_COLOR: u32 = 35;
+const DWMWA_TEXT_COLOR: u32 = 36;
 const MUTEX_NAME: &str = "Local\\NcodexDesktopAppSingleInstance";
 const SHOW_EVENT_NAME: &str = "Local\\NcodexDesktopAppShowEvent";
 const QUIT_EVENT_NAME: &str = "Local\\NcodexDesktopAppQuitEvent";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct ThemeState {
+    dark: bool,
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+impl Default for ThemeState {
+    fn default() -> Self {
+        Self {
+            dark: true,
+            r: 0x15,
+            g: 0x16,
+            b: 0x19,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
     Show,
     Quit,
+    SetTheme(ThemeState),
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -304,20 +327,90 @@ fn trim_process_tree_memory() {
     }
 }
 
-fn apply_dark_titlebar_and_icon(hwnd: HWND, icon_path: &Path) {
+fn theme_file_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("desktop_theme.json")
+}
+
+fn load_theme_state(state_dir: &Path) -> ThemeState {
+    fs::read_to_string(theme_file_path(state_dir))
+        .ok()
+        .and_then(|s| serde_json::from_str::<ThemeState>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_theme_state(state_dir: &Path, st: ThemeState) {
+    let _ = fs::create_dir_all(state_dir);
+    if let Ok(json) = serde_json::to_string(&st) {
+        let _ = fs::write(theme_file_path(state_dir), json);
+    }
+}
+
+fn parse_theme_ipc(msg: &str) -> Option<ThemeState> {
+    let rest = msg.strip_prefix("theme:")?;
+    let (mode, hex) = rest.split_once(':')?;
+    let dark = match mode {
+        "dark" => true,
+        "light" => false,
+        _ => return None,
+    };
+    let h = hex.trim().strip_prefix('#')?;
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some(ThemeState { dark, r, g, b })
+}
+
+fn rgb_colorref(r: u8, g: u8, b: u8) -> u32 {
+    ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+}
+
+fn apply_window_theme(hwnd: HWND, st: ThemeState) {
     unsafe {
-        let enabled: i32 = 1;
+        let dark_val: i32 = if st.dark { 1 } else { 0 };
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&enabled as *const i32).cast(),
+            (&dark_val as *const i32).cast(),
             std::mem::size_of::<i32>() as u32,
         );
-        // Dark #0c0d10 background brush (COLORREF = 0x00BBGGRR) so there is never a white flash
-        let brush = CreateSolidBrush(0x0010_0d0c);
+        let cap_col = rgb_colorref(st.r, st.g, st.b);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&cap_col as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let border_col = if st.dark {
+            rgb_colorref(st.r.saturating_add(24), st.g.saturating_add(24), st.b.saturating_add(24))
+        } else {
+            rgb_colorref(st.r.saturating_sub(28), st.g.saturating_sub(28), st.b.saturating_sub(28))
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border_col as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let text_col: u32 = if st.dark { 0x00F2_EEEC } else { 0x001B_1614 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            (&text_col as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let brush = CreateSolidBrush(cap_col);
         if !brush.is_null() {
             SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush as isize);
         }
+    }
+}
+
+fn apply_dark_titlebar_and_icon(hwnd: HWND, icon_path: &Path, theme: ThemeState) {
+    apply_window_theme(hwnd, theme);
+    unsafe {
         if icon_path.is_file() {
             if let Some(s) = icon_path.to_str() {
                 let w = to_wide(s);
@@ -616,6 +709,8 @@ fn main() {
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    let proxy_ipc = event_loop.create_proxy();
+    let init_theme = load_theme_state(&state_dir);
 
     // Create Win32 auto-reset events for instant IPC Show / Quit from tray or second launch
     let show_w = to_wide(SHOW_EVENT_NAME);
@@ -667,7 +762,7 @@ fn main() {
 
     let window = wb.build(&event_loop).expect("failed to build native window");
     let hwnd = window.hwnd() as HWND;
-    apply_dark_titlebar_and_icon(hwnd, &icon_path);
+    apply_dark_titlebar_and_icon(hwnd, &icon_path, init_theme);
     write_hwnd_file(&state_dir, hwnd);
     window.set_visible(true);
     focus_hwnd(hwnd);
@@ -693,10 +788,16 @@ fn main() {
             "--disable-features=msSmartScreenProtection,msWebOOUI,msPdfOOUI,Translate,OptimizationHints,MediaRouter,AutofillServerCommunication --disable-extensions --disable-background-networking --disable-component-update --disable-sync --disable-breakpad",
         )
         .with_url(&target_url)
-        .with_background_color((12, 13, 16, 255))
+        .with_background_color((init_theme.r, init_theme.g, init_theme.b, 255))
         .with_devtools(false)
         .with_ipc_handler(move |req| {
-            app_log(&state_dir_ipc, &format!("ipc {}", req.body()));
+            let body = req.body();
+            if let Some(ts) = parse_theme_ipc(body) {
+                save_theme_state(&state_dir_ipc, ts);
+                let _ = proxy_ipc.send_event(UserEvent::SetTheme(ts));
+                return;
+            }
+            app_log(&state_dir_ipc, &format!("ipc {}", body));
         })
         .with_new_window_req_handler(|req_url: String| {
             if req_url.starts_with("http://") || req_url.starts_with("https://") {
@@ -866,6 +967,9 @@ fn main() {
                     &state_dir_loop,
                     &format!("UserEvent::Show -> restored (max={} iconic_now={})", was_maximized, unsafe { IsIconic(hwnd_now) != 0 }),
                 );
+            }
+            Event::UserEvent(UserEvent::SetTheme(ts)) => {
+                apply_window_theme(window.hwnd() as HWND, ts);
             }
             Event::UserEvent(UserEvent::Quit) => {
                 if quitting.swap(true, Ordering::SeqCst) {
