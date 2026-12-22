@@ -1,9 +1,9 @@
-; Ncodex v2.0.0 — Single-File Windows Installer (Inno Setup 6)
+; Ncodex v2.1.0 — Single-File Windows Installer (Inno Setup 6)
 ; Per-user install (no admin required), bundled portable Python 3.12,
 ; native Rust WebView2 shell + Skydive Overlay 2.0, 12 languages, clean uninstall.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.0"
+  #define MyAppVersion "2.1.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\build\stage-win"

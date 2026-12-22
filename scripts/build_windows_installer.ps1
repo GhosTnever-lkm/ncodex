@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-  Builds single-file Windows installer dist\Ncodex-Setup-2.0.0-x64.exe
+  Builds single-file Windows installer dist\Ncodex-Setup-2.1.0-x64.exe
   bundling embedded Python 3.12 + clean Ncodex app + Rust binaries.
 #>
 param(
-  [string]$Version = "2.0.0",
+  [string]$Version = "2.1.0",
   [string]$PythonEmbedVersion = "3.12.9",
   [switch]$SkipRustBuild,
   [switch]$Offline,

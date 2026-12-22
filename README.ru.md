@@ -1,11 +1,11 @@
 <div align="center">
 
-# Ncodex v2.0.0
+# Ncodex v2.1.0
 
-**Подключай ChatGPT, Claude, Gemini, Notion AI или Cursor напрямую к своему ПК по MCP — с экономией до 70% токенов, командным центром Роя 2.0, встроенными туннелями и единым Windows-установщиком на 13.32 МБ (без ручной установки Python и Node).**
+**Подключай ChatGPT, Claude, Gemini, Notion AI или Cursor напрямую к своему ПК по MCP — с экономией до 70% токенов, командным центром Роя v3, встроенными туннелями и единым Windows-установщиком на 14.65 МБ (без ручной установки Python и Node).**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-2.0.0-34d399.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.1.0-34d399.svg)](CHANGELOG.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/GhosTnever-lkm/ncodex/ci.yml?label=CI)](https://github.com/GhosTnever-lkm/ncodex/actions/workflows/ci.yml)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-6366f1.svg)](docs/CROSS_PLATFORM.md)
 [![Python](https://img.shields.io/badge/python-3.10%2B%20stdlib-38bdf8.svg)](docs/ARCHITECTURE.md)
@@ -23,7 +23,7 @@
 - **Подключение любых облачных и локальных ИИ**: единый Streamable HTTP эндпоинт `/mcp` с 5 режимами туннеля (`cloudflared`, `ngrok`, свой WSS `relay`, именованный Cloudflare Tunnel или локально).
 - **До −70% меньше токенов на шаг**: переключаемые профили инструментов MCP (`code`, `swarm`, `desktop`, `cad`, `all`) + умное сжатие длинных логов сборок и тестов.
 - **Рой 2.0 между разными моделями**: координация ChatGPT, Gemini и Claude на одной DAG-доске задач с файловыми замками, ревью и пулом read-only суб-агентов.
-- **Ноль `pip`-зависимостей и компактный установщик**: ядро на чистой **стандартной библиотеке Python 3.10+**. На Windows один `.exe` (`13.32 МБ`) включает portable Python 3.12.9, оболочку **Rust/WebView2** (`594 КБ`) и опциональный оверлей (`291 КБ`).
+- **Ноль `pip`-зависимостей и компактный установщик**: ядро на чистой **стандартной библиотеке Python 3.10+**. На Windows один `.exe` (`14.65 МБ`) включает portable Python 3.12.9, оболочку **Rust/WebView2** (`594 КБ`) и опциональный оверлей (`291 КБ`).
 
 ---
 
@@ -33,10 +33,10 @@
 
 | Профиль | Инструментов | Оценка токенов/ход | Что входит |
 |---|---:|---:|---|
-| **`code`** | 21 | 2 177 (**−63%**) | Файлы (`read_file`, `edit_file`, `apply_patch`, `file_outline`, `search_text`, `find_files`), история и откат (`undo_change`, `undo_all`), терминал (`run_command`, `job_output`, `job_kill`), параллельный `batch_run`. |
-| **`swarm`** | 24 | 3 141 (**−47%**) | Всё из `code` + Рой 2.0 (`swarm`, `swarm_read`) и хаб внешних MCP-плагинов (`mcp_hub`). |
+| **`code`** | 21 | 2 177 (**−63%**) | Файлы (`read_file`, `edit_file`, `apply_patch`, `file_outline`, `search_text`, `find_files`), история и откат (`undo_change`, `undo_all`), терминал (`run_command`, `job_output`, `job_kill`), параллельный и последовательный `batch_run`. |
+| **`swarm`** | 24 | 3 141 (**−47%**) | Всё из `code` + Рой v3 (`swarm`, `swarm_read`: `rename`, дедуп `goal_ver`, мульти-адресаты, фильтры, экспорт `.md`) и хаб внешних MCP-плагинов (`mcp_hub`). |
 | **`desktop`** | 18 | 2 805 (**−53%**) | Окна и ввод (`win_look`, `win_act`), скрытый экран агента (`screen_open`, `screen_look`, `screen_act`), опциональный оверлей и `mcp_hub`. |
-| **`cad`** | 13 | 1 815 (**−70%**) | Файлы, терминал, `mcp_hub` и опциональный 3D/CAD-модуль **Sculta** (параметрическая геометрия, превью-рендеры, CAD-линт, экспорт GLB/STEP/STL/SVG). |
+| **`cad`** | 13 | 1 815 (**−70%**) | Файлы, терминал, `mcp_hub` и **Sculta 3D/CAD v2** (1-shot `eval` с историей сессии, мульти-камера, CAD-линт, экспорт GLB/STEP/STL/SVG). |
 | **`all`** | 40 | 5 961 (0%) | Полный набор (включая системные менеджеры Windows и опциональную почту для ИИ). |
 
 - **Что такое Skydive Overlay 2.0?** Опциональный click-through слой на Rust (`291 КБ`, только Windows): рисует отдельный неоновый курсор ИИ, подсветку кнопок, стрелки и перехват `2×Esc` / `Pause/Break` на 60–144 fps. Если выключить его в Настройках — процесс не запускается, а его инструкции полностью убираются из контекста ИИ (`0` токенов).
@@ -99,7 +99,7 @@ ncodex/
 ├── desktop/                      # Оболочка Rust + WebView2 (ncodex-app.exe)
 ├── overlay/                      # Оверлей Rust 60–144 fps (ncodex-overlay.exe)
 ├── installer/                    # Скрипт Inno Setup 6 и ChineseSimplified.isl
-├── packaging/winget/             # Проверенные манифесты winget (v2.0.0)
+├── packaging/winget/             # Проверенные манифесты winget (v2.1.0)
 ├── scripts/                      # Сборка Windows .exe и Unix .tar.gz
 ├── firefox_userscripts/          # Опциональный Swarm Autopilot и хелперы
 ├── docs/                         # Гайды (туннели, ИИ-клиенты, пресеты, Рой)
@@ -112,10 +112,10 @@ ncodex/
 
 ## Когда нужен Ncodex, а когда хватит обычного stdio MCP
 
-| Критерий | Обычный stdio MCP-сервер | Ncodex v2.0.0 |
+| Критерий | Обычный stdio MCP-сервер | Ncodex v2.1.0 |
 |---|---|---|
 | Облачные веб-чаты (**ChatGPT / Gemini / Notion AI**) | Нужны отдельный туннель и авторизация | Из коробки (5 режимов туннеля + auth gate) |
-| Установка **без Python / Node** на Windows | Обычно требует `npx` / `uv` / `pip` | Единый `.exe` (`13.32 МБ`) с встроенным Python 3.12 |
+| Установка **без Python / Node** на Windows | Обычно требует `npx` / `uv` / `pip` | Единый `.exe` (`14.65 МБ`) с встроенным Python 3.12 |
 | **Экономия токенов** при 30–40 инструментах | Полные схемы на каждом ходу | Профили (**−47…−70%**) + сжатие логов |
 | **Рой между разными ИИ** (DAG, замки, ревью) | Нет | Встроенный Рой 2.0 + пул суб-агентов |
 | Один простой локальный инструмент (напр. только SQLite) | **Проще взять его напрямую** | Избыточен, если не нужны туннели/UI/откат |
@@ -125,16 +125,16 @@ ncodex/
 ## Быстрый старт
 
 ### Windows 10 / 11 (рекомендуется)
-1. Скачай **`Ncodex-Setup-2.0.0-x64.exe`** со страницы [Releases](../../releases/latest).
+1. Скачай **`Ncodex-Setup-2.1.0-x64.exe`** со страницы [Releases](../../releases/latest).
 2. Пройди мастер (установка для текущего пользователя, без прав администратора, опционально: ярлык, автозапуск и `cloudflared`).
 3. Нажми **Ссылка MCP** в сайдбаре и вставь адрес в свой ИИ-клиент.
 
 ### Linux и macOS
-Скачай `ncodex-2.0.0-linux.tar.gz` или `ncodex-2.0.0-macos.tar.gz` из [Releases](../../releases/latest):
+Скачай `ncodex-2.1.0-linux.tar.gz` или `ncodex-2.1.0-macos.tar.gz` из [Releases](../../releases/latest):
 
 ```bash
-tar xzf ncodex-2.0.0-linux.tar.gz   # или macos
-cd ncodex-2.0.0-linux
+tar xzf ncodex-2.1.0-linux.tar.gz   # или macos
+cd ncodex-2.1.0-linux
 chmod +x install.sh uninstall.sh
 ./install.sh --enable
 ```
@@ -157,7 +157,7 @@ brew install ncodex
 
 **Windows (манифесты winget):** готовые манифесты лежат в [packaging/winget/](packaging/winget/) и прошли `winget validate`.
 
-> **Подпись `.exe` и SmartScreen:** `Ncodex-Setup-2.0.0-x64.exe` пока без сертификата Authenticode (подготовка к бесплатному open-source подписанию через SignPath Foundation описана в [Code Signing Policy](docs/CODE_SIGNING_POLICY.md)). Проверяй целостность через `SHA256SUMS.txt`. В скрипте [build_windows_installer.ps1](scripts/build_windows_installer.ps1) также встроен флаг `-SignCertThumbprint`.
+> **Подпись `.exe` и SmartScreen:** `Ncodex-Setup-2.1.0-x64.exe` пока без сертификата Authenticode (подготовка к бесплатному open-source подписанию через SignPath Foundation описана в [Code Signing Policy](docs/CODE_SIGNING_POLICY.md)). Проверяй целостность через `SHA256SUMS.txt`. В скрипте [build_windows_installer.ps1](scripts/build_windows_installer.ps1) также встроен флаг `-SignCertThumbprint`.
 
 ### Из исходников
 ```bash
@@ -209,7 +209,7 @@ python app/ncodex.py gui
 | `run_sync("echo bench-ok")` полный прогон | **563.0 мс** *(было ~11.4 с до кэша)* |
 | Нативная оболочка (`ncodex-app.exe`) | **594 КБ** (608 256 Б) |
 | Нативный Skydive Overlay (`ncodex-overlay.exe`) | **291 КБ** (297 984 Б) |
-| Единый установщик (`Ncodex-Setup-2.0.0-x64.exe`) | **13.32 МБ** *(внутри Python 3.12.9 + оба Rust-бинарника + 12 языков)* |
+| Единый установщик (`Ncodex-Setup-2.1.0-x64.exe`) | **14.65 МБ** *(внутри Python 3.12.9 + оба Rust-бинарника + 12 языков)* |
 
 ---
 

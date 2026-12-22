@@ -360,6 +360,36 @@ class _ScultaSession:
         self._idle_timer: threading.Timer | None = None
         self._stderr_buf: deque[str] = deque(maxlen=80)
         self._stderr_lock = threading.Lock()
+        self._script_history: list[str] = []
+        self._checkpoints: dict[str, int] = {}
+
+    def record_eval(self, code: str) -> None:
+        cleaned = (code or "").strip()
+        if not cleaned:
+            return
+        with self._lock:
+            self._script_history.append(cleaned)
+
+    def record_tx(self, tx_action: str, tag: str | None = None) -> None:
+        with self._lock:
+            if tx_action == "reset":
+                self._script_history.clear()
+                self._checkpoints.clear()
+            elif tx_action == "undo":
+                if self._script_history:
+                    self._script_history.pop()
+                n = len(self._script_history)
+                self._checkpoints = {k: v for k, v in self._checkpoints.items() if v <= n}
+            elif tx_action == "checkpoint" and tag:
+                self._checkpoints[str(tag)] = len(self._script_history)
+            elif tx_action == "rollback" and tag and str(tag) in self._checkpoints:
+                n = self._checkpoints[str(tag)]
+                self._script_history = self._script_history[:n]
+                self._checkpoints = {k: v for k, v in self._checkpoints.items() if v <= n}
+
+    def get_active_script(self) -> str:
+        with self._lock:
+            return "\n\n".join(self._script_history)
 
     def _start_stderr_drain(self, proc: subprocess.Popen[str]) -> None:
         """Вычитывает stderr sculta-mcp в фоне (предотвращает дедлок 4 КБ Windows-пайпа)."""
@@ -412,6 +442,8 @@ class _ScultaSession:
 
     def _close_unlocked(self) -> None:
         self._cancel_idle_unlocked()
+        self._script_history.clear()
+        self._checkpoints.clear()
         proc = self._proc
         self._proc = None
         if proc is None:
@@ -640,8 +672,21 @@ def _get_spec(topic: str | None = None, dialect: str | None = None) -> str:
     return out
 
 
-def _resolve_script_file(args: dict, cwd: str) -> tuple[Path, bool]:
-    """Return (script_path, should_unlink) from either `path` or inline `code`."""
+def _ensure_parent_dirs(paths: list[str], cwd: str) -> list[str]:
+    """Resolve output paths relative to cwd and ensure parent directories exist."""
+    resolved: list[str] = []
+    for raw in paths:
+        p = Path(os.path.expandvars(os.path.expanduser(str(raw))))
+        if not p.is_absolute():
+            p = Path(cwd) / p
+        p = p.resolve()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        resolved.append(str(p))
+    return resolved
+
+
+def _resolve_script_file(args: dict, cwd: str, allow_session: bool = False) -> tuple[Path, bool]:
+    """Return (script_path, should_unlink) from `path`, inline `code`, or active session history."""
     if args.get("path"):
         p = Path(os.path.expandvars(os.path.expanduser(str(args["path"]))))
         if not p.is_absolute():
@@ -652,7 +697,13 @@ def _resolve_script_file(args: dict, cwd: str) -> tuple[Path, bool]:
         return p, False
     code = args.get("code")
     if not isinstance(code, str) or not code.strip():
-        raise ValueError("Укажите параметр code (Sculta-Pipe скрипт) или path (путь к файлу)")
+        if allow_session:
+            code = _SESSION.get_active_script()
+        if not isinstance(code, str) or not code.strip():
+            raise ValueError(
+                "Нет активной сцены в сессии: передайте code (Sculta-Pipe скрипт), path (путь к .sculta) "
+                "или сначала выполните action='eval'."
+            )
     fd, tmp_name = tempfile.mkstemp(prefix="ncodex_sculta_", suffix=".sculta")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
@@ -664,6 +715,70 @@ def _resolve_script_file(args: dict, cwd: str) -> tuple[Path, bool]:
             pass
         raise
     return Path(tmp_name), True
+
+
+def _render_camera_single(
+    cam: dict,
+    script_path: Path,
+    cwd: str,
+    args: dict,
+    out_override: str | None = None,
+    idx: int = 0,
+) -> tuple[dict, tuple[str, bytes]]:
+    """Render one custom 3D camera PNG from script_path and return (meta, (mime, bytes))."""
+    if not isinstance(cam, dict):
+        raise ValueError(
+            "Объект camera должен быть словарем, например: "
+            '{"eye": [120, -120, 90], "target": [0, 0, 20], "fov_y_degrees": 40}'
+        )
+    if "eye" not in cam or "target" not in cam:
+        raise ValueError("Объект camera должен содержать поля 'eye' [x,y,z] и 'target' [x,y,z]")
+    cam_full = {
+        "eye": cam["eye"],
+        "target": cam["target"],
+        "up": cam.get("up") or [0.0, 0.0, 1.0],
+        "width": int(cam.get("width") or args.get("size") or 768),
+        "height": int(cam.get("height") or args.get("size") or 768),
+    }
+    if "ortho_height" in cam:
+        cam_full["ortho_height"] = float(cam["ortho_height"])
+    else:
+        cam_full["fov_y_degrees"] = float(cam.get("fov_y_degrees", 40.0))
+
+    pdir = _ensure_preview_dir()
+    raw_out = cam.get("out") or cam.get("path") or out_override
+    if raw_out:
+        out_png = Path(os.path.expandvars(os.path.expanduser(str(raw_out))))
+    else:
+        suffix = f"_{idx}" if idx > 0 else ""
+        out_png = pdir / f"camera_{int(time.time() * 1000)}{suffix}.png"
+    if not out_png.is_absolute():
+        out_png = Path(cwd) / out_png
+    out_png = out_png.resolve()
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+
+    fd_cam, cam_tmp = tempfile.mkstemp(prefix="ncodex_cam_", suffix=".json")
+    try:
+        with os.fdopen(fd_cam, "w", encoding="utf-8") as fh:
+            json.dump(cam_full, fh)
+        argv = ["render", "--camera", cam_tmp, "--out", str(out_png)]
+        if args.get("unit"):
+            argv += ["--unit", str(args["unit"])]
+        use_scene = bool(args["scene"]) if "scene" in args else True
+        if use_scene:
+            argv.append("--scene")
+        argv.append(str(script_path))
+        rc, out, err = _run_cli(argv, cwd=cwd, timeout=30)
+        if rc != 0 or not out_png.is_file():
+            raise RuntimeError(err or out or f"sculta render exit={rc}")
+        raw = out_png.read_bytes()
+        meta = {"rendered": str(out_png), "bytes": len(raw), "camera": cam_full}
+        return meta, ("image/png", raw)
+    finally:
+        try:
+            os.unlink(cam_tmp)
+        except OSError:
+            pass
 
 
 # ───────────────────────── Main Tool Entrypoint ─────────────────────────
@@ -733,12 +848,14 @@ def sculta_tool(args: dict, roots: list[str] | None = None):
             view = str(args.get("view") or "quad").strip().lower()
             out_list.append(str(pdir / f"preset_{name}_{view}.png"))
         if out_list:
-            payload["out"] = out_list
+            payload["out"] = _ensure_parent_dirs(out_list, cwd)
         payload["view"] = str(args.get("view") or "quad")
         payload["size"] = int(args.get("size") or 768)
         payload["scene"] = bool(args.get("scene", True))
 
         text, images, is_err = _SESSION.call_tool("eval", payload, cwd)
+        if not is_err:
+            _SESSION.record_eval(code)
         header = f"Preset '{name}' ({json.dumps(merged, ensure_ascii=False)}):\n"
         if is_err:
             header += f"--- Generated code ---\n{code}\n--- Error ---\n"
@@ -749,8 +866,22 @@ def sculta_tool(args: dict, roots: list[str] | None = None):
 
     if action == "eval":
         code = args.get("code")
+        if (not isinstance(code, str) or not code.strip()) and args.get("path"):
+            p = Path(os.path.expandvars(os.path.expanduser(str(args["path"]))))
+            if not p.is_absolute():
+                p = Path(cwd) / p
+            p = p.resolve()
+            if not p.is_file():
+                raise FileNotFoundError(f"Файл скрипта не найден: {p}")
+            code = p.read_text(encoding="utf-8")
         if not isinstance(code, str) or not code.strip():
-            raise ValueError("Для action='eval' требуется непустой параметр code (Sculta-Pipe скрипт)")
+            raise ValueError("Для action='eval' требуется непустой параметр code (Sculta-Pipe скрипт) или path (.sculta)")
+
+        if args.get("reset"):
+            _rtxt, _rimg, r_err = _SESSION.call_tool("tx", {"action": "reset"}, cwd)
+            if not r_err:
+                _SESSION.record_tx("reset")
+
         payload: dict = {"code": code}
         if "strict" in args:
             payload["strict"] = bool(args["strict"])
@@ -758,24 +889,70 @@ def sculta_tool(args: dict, roots: list[str] | None = None):
         if args.get("out") is not None:
             out_val = args["out"]
             out_list = [str(out_val)] if isinstance(out_val, str) else [str(x) for x in out_val]
+        if args.get("formats") or args.get("dir"):
+            base = _safe_slug(str(args.get("name") or "model"))
+            raw_dir = args.get("dir")
+            if raw_dir:
+                out_dir = Path(os.path.expandvars(os.path.expanduser(str(raw_dir))))
+                if not out_dir.is_absolute():
+                    out_dir = Path(cwd) / out_dir
+            else:
+                out_dir = _ensure_preview_dir() / f"bundle_{base}"
+            out_dir = out_dir.resolve()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            fmts = args.get("formats") or ["glb", "step", "stl", "svg", "png"]
+            if isinstance(fmts, str):
+                fmts = [x.strip() for x in fmts.split(",") if x.strip()]
+            v_slug = str(args.get("view") or "quad").strip().lower()
+            for fmt in fmts:
+                ext = str(fmt).strip().lower().lstrip(".")
+                if not ext:
+                    continue
+                fname = f"{base}_{v_slug}.png" if ext == "png" else f"{base}.{ext}"
+                cand = str(out_dir / fname)
+                if cand not in out_list:
+                    out_list.append(cand)
         if args.get("render") and not any(x.lower().endswith(".png") for x in out_list):
             pdir = _ensure_preview_dir()
             view = str(args.get("view") or "quad").strip().lower()
             out_list.append(str(pdir / f"eval_{view}.png"))
         if out_list:
-            payload["out"] = out_list
+            payload["out"] = _ensure_parent_dirs(out_list, cwd)
         for key in ("part", "view"):
             if args.get(key):
                 payload[key] = str(args[key])
         if "scene" in args:
             payload["scene"] = bool(args["scene"])
-        elif args.get("render") and not args.get("part"):
+        elif (args.get("render") or out_list) and not args.get("part"):
             payload["scene"] = True
         if args.get("size") is not None:
             payload["size"] = int(args["size"])
         text, images, is_err = _SESSION.call_tool("eval", payload, cwd)
         if is_err:
             return (text, images, True)
+        _SESSION.record_eval(code)
+
+        # Optional 1-shot custom camera renders right after eval
+        cam_list: list[dict] = []
+        if isinstance(args.get("cameras"), list):
+            cam_list.extend(args["cameras"])
+        if isinstance(args.get("camera"), dict):
+            cam_list.append(args["camera"])
+        if cam_list:
+            script_path, cleanup_script = _resolve_script_file({}, cwd, allow_session=True)
+            cam_metas: list[dict] = []
+            try:
+                for idx, cam_obj in enumerate(cam_list):
+                    meta, img_tuple = _render_camera_single(cam_obj, script_path, cwd, args, idx=idx)
+                    cam_metas.append(meta)
+                    images.append(img_tuple)
+            finally:
+                if cleanup_script:
+                    try:
+                        script_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            text = text + "\n--- Custom Cameras ---\n" + json.dumps(cam_metas, ensure_ascii=False, indent=2)
         return (text, images) if images else text
 
     if action == "preview":
@@ -831,7 +1008,7 @@ def sculta_tool(args: dict, roots: list[str] | None = None):
         return out or err
 
     if action == "lint_cli":
-        script_path, cleanup = _resolve_script_file(args, cwd)
+        script_path, cleanup = _resolve_script_file(args, cwd, allow_session=True)
         try:
             profile = str(args.get("profile") or "mechanical").strip().lower()
             argv = ["lint", "--critique", "--json", "--profile", profile]
@@ -858,59 +1035,40 @@ def sculta_tool(args: dict, roots: list[str] | None = None):
                     pass
 
     if action == "render_camera":
-        cam = args.get("camera")
-        if not isinstance(cam, dict):
+        cam_list: list[dict] = []
+        if isinstance(args.get("cameras"), list) and args["cameras"]:
+            cam_list.extend(args["cameras"])
+        elif isinstance(args.get("camera"), dict):
+            cam_list.append(args["camera"])
+        else:
             raise ValueError(
-                "Для action='render_camera' передайте объект camera, например: "
+                "Для action='render_camera' передайте camera={...} или cameras=[{...}, ...], например: "
                 '{"eye": [120, -120, 90], "target": [0, 0, 20], "fov_y_degrees": 40}'
             )
-        if "eye" not in cam or "target" not in cam:
-            raise ValueError("Объект camera должен содержать поля 'eye' [x,y,z] и 'target' [x,y,z]")
-        cam_full = {
-            "eye": cam["eye"],
-            "target": cam["target"],
-            "up": cam.get("up") or [0.0, 0.0, 1.0],
-            "width": int(cam.get("width") or args.get("size") or 768),
-            "height": int(cam.get("height") or args.get("size") or 768),
-        }
-        if "ortho_height" in cam:
-            cam_full["ortho_height"] = float(cam["ortho_height"])
-        else:
-            cam_full["fov_y_degrees"] = float(cam.get("fov_y_degrees", 40.0))
 
-        script_path, cleanup_script = _resolve_script_file(args, cwd)
-        fd_cam, cam_tmp = tempfile.mkstemp(prefix="ncodex_cam_", suffix=".json")
+        script_path, cleanup_script = _resolve_script_file(args, cwd, allow_session=True)
+        out_arg = args.get("out")
+        out_overrides: list[str | None] = []
+        if isinstance(out_arg, list):
+            out_overrides = [str(x) for x in out_arg]
+        elif isinstance(out_arg, str) and out_arg.strip():
+            out_overrides = [out_arg]
+
+        metas: list[dict] = []
+        imgs: list[tuple[str, bytes]] = []
         try:
-            with os.fdopen(fd_cam, "w", encoding="utf-8") as fh:
-                json.dump(cam_full, fh)
-            pdir = _ensure_preview_dir()
-            out_png = Path(args["out"][0] if isinstance(args.get("out"), list) and args["out"] else (
-                args.get("out") if isinstance(args.get("out"), str) else (pdir / f"camera_{int(time.time() * 1000)}.png")
-            ))
-            if not out_png.is_absolute():
-                out_png = Path(cwd) / out_png
-            out_png.parent.mkdir(parents=True, exist_ok=True)
-            argv = ["render", "--camera", cam_tmp, "--out", str(out_png)]
-            if args.get("unit"):
-                argv += ["--unit", str(args["unit"])]
-            if args.get("scene"):
-                argv.append("--scene")
-            argv.append(str(script_path))
-            rc, out, err = _run_cli(argv, cwd=cwd, timeout=30)
-            if rc != 0 or not out_png.is_file():
-                raise RuntimeError(err or out or f"sculta render exit={rc}")
-            raw = out_png.read_bytes()
+            for idx, cam_obj in enumerate(cam_list):
+                ov = out_overrides[idx] if idx < len(out_overrides) else None
+                meta, img_tuple = _render_camera_single(cam_obj, script_path, cwd, args, out_override=ov, idx=idx)
+                metas.append(meta)
+                imgs.append(img_tuple)
             summary = json.dumps(
-                {"rendered": str(out_png), "bytes": len(raw), "camera": cam_full},
+                metas[0] if len(metas) == 1 else {"rendered_count": len(metas), "renders": metas},
                 ensure_ascii=False,
                 indent=2,
             )
-            return summary, [("image/png", raw)]
+            return summary, imgs
         finally:
-            try:
-                os.unlink(cam_tmp)
-            except OSError:
-                pass
             if cleanup_script:
                 try:
                     script_path.unlink(missing_ok=True)
@@ -925,6 +1083,8 @@ def sculta_tool(args: dict, roots: list[str] | None = None):
         if args.get("tag"):
             payload["tag"] = str(args["tag"])
         text, images, is_err = _SESSION.call_tool("tx", payload, cwd)
+        if not is_err:
+            _SESSION.record_tx(tx_action, args.get("tag"))
         if is_err:
             return (text, images, True)
         return (text, images) if images else text
@@ -932,10 +1092,11 @@ def sculta_tool(args: dict, roots: list[str] | None = None):
     if action == "export":
         payload = {}
         if args.get("path"):
-            payload["path"] = str(args["path"])
+            payload["path"] = _ensure_parent_dirs([str(args["path"])], cwd)[0]
         if args.get("paths") is not None:
             p_val = args["paths"]
-            payload["paths"] = [str(p_val)] if isinstance(p_val, str) else [str(x) for x in p_val]
+            raw_list = [str(p_val)] if isinstance(p_val, str) else [str(x) for x in p_val]
+            payload["paths"] = _ensure_parent_dirs(raw_list, cwd)
         if not payload.get("path") and not payload.get("paths"):
             raise ValueError("Для action='export' укажите path или paths (например preview.png, model.glb, part.step)")
         for key in ("part", "view"):
@@ -943,6 +1104,8 @@ def sculta_tool(args: dict, roots: list[str] | None = None):
                 payload[key] = str(args[key])
         if "scene" in args:
             payload["scene"] = bool(args["scene"])
+        elif not args.get("part"):
+            payload["scene"] = True
         if args.get("size") is not None:
             payload["size"] = int(args["size"])
         text, images, is_err = _SESSION.call_tool("export", payload, cwd)

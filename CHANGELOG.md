@@ -2,6 +2,27 @@
 
 All notable changes to Ncodex are documented here.
 
+## [2.1.0] - 2026-12-22
+
+### Added
+- **Sculta 3D/CAD v2 (1-shot workflows)**: session script history (`eval` / `tx` `checkpoint`/`rollback`/`undo`/`reset`), `eval(path=..., reset=true, dir=..., name=..., formats=[...], camera=/cameras=[...])`, automatic parent directory creation, active-session fallback for `render_camera` and `lint_cli`, and multi-camera batch rendering.
+- **Sequential `batch_run`**: new `sequential=true` and `stop_on_error` options returning `mode`, `stopped_at`, and `skipped_count` for dependent `edit -> build -> test` chains in a single tool turn.
+- **Swarm v3 upgrades**:
+  - Raised hard limits across Swarm (`goal` and `details` up to `12,000` chars, `title` `300`, `acceptance` `2,000`, `check_cmd` `1,000`, `decisions` `1,000`, `say`/`report` `8,000`, `subagent_task` `4,000`, `subagent` summary `6,000`) with zero-loss `_split_title_and_details()` auto-splitting.
+  - Added `goal_ver` + server-side per-agent deduplication so large goals are delivered once on `join`/`resume`/change instead of repeating on every `status`/`board list`.
+  - Added `rename` action (`/api/swarm/rename`) and automatic short task-descriptive names for workers and sub-agents.
+  - Added multi-recipient targeting (`to: [...]`) in `/api/swarm/say`, longer `wait` polling (`28–35s`), and free sub-agent pool hints.
+- **Swarm UI & Layout improvements**:
+  - Draggable split resizers (`initSplitResizers`) for sidebar, Swarm 3D graph/panel, and Inspector drawer with `localStorage` persistence and double-click reset.
+  - Multi-line `<textarea>` inputs preserving newlines, full-text Goal editor modal (`⤢`) with live counter, clickable full-text Task modal (including archive), and clickable Agent node modal (`openAgentModal`) with rename/unlock/reply/release/dismiss actions.
+  - Multi-select recipient checkbox popover (`sw-to-wrap`), Swarm chat filters (`All` / `To me` / `Reports`) + search, inline Reply button, soft Web Audio notification chime toggle, and one-click Markdown session report export (`.md`).
+- **Userscript v2.1.0**: custom searchable/styled `agent_id` dropdown picker with role icons in `ncodex-swarm-autopilot.user.js`.
+
+### Fixed
+- Fixed `ReferenceError: _t is not defined` in `app/ui/swarm.js` (`updateToTriggerLabel`, `renderToMenu`, `formatMsgTo`) by hoisting `_t` to `SWARM_UI` scope.
+- Fixed Agent card modal buttons in `app/ui/swarm.js` querying non-existent `.modal-bg` instead of calling `closeModal()`.
+- Updated `test_chatgpt_swarm_schema_priority_annotations_and_diet` instructions length bound (`900` → `1100`) to match `build_instructions()`.
+
 ## [2.0.0] - 2026-12-20
 
 ### Added

@@ -16,10 +16,10 @@ import ncodex  # noqa: E402
 
 class TestCrossPlatformRelease(unittest.TestCase):
     def test_version_unified_across_repo(self) -> None:
-        self.assertEqual(ncodex.VERSION, "2.0.0")
+        self.assertEqual(ncodex.VERSION, "2.1.0")
         for cargo in (ROOT / "desktop" / "Cargo.toml", ROOT / "overlay" / "Cargo.toml"):
             txt = cargo.read_text(encoding="utf-8")
-            self.assertIn('version = "2.0.0"', txt, f"Version mismatch in {cargo}")
+            self.assertIn('version = "2.1.0"', txt, f"Version mismatch in {cargo}")
 
     def test_app_files_all_exist(self) -> None:
         missing = [rel for rel in ncodex.APP_FILES if not (APP_DIR / rel).is_file()]

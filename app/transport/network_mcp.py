@@ -618,28 +618,29 @@ Sculta-Pipe DSL:
 - Units: units("mm")
 - Primitives: box(sx,sy,sz), cyl(r,h,segs=32,axis=z), cone(r0,r1,h), sphere(r), torus(R,r), pipe(ro,ri,h), revolve([(r,z),...]), extrude2d([(x,y),...],z0,z1), loft(...), gear(z,m=,h=,bore=), thread(r0,r1,pitch,turns), text3d("T",height=,depth=)
 - Ops: add/cut/intersect, move/rot/scale, align_z0(z), on(base), radial(n,r=), array(n,step), mirror(x|y|z), shell(t), bevel(edges,w), mat(color=(r,g,b),metallic=,roughness=), smooth(35)
-Actions:
-- status | eval(code, render=true, strict=true) | preview(size=768, view=quad)
-- presets | preset(name=gear|enclosure|bracket|flange|standoff|vase, params={...}, render=true)
-- inspect(lint=true, topic=...) | inspect_file(path, unit=, yup=) | lint_cli(path/code, profile=general|mechanical|print)
-- render_camera(camera={eye,target,up,fov_y_degrees,width,height}) | tx(tx_action=checkpoint|rollback|undo|reset, tag=)
-- export(path/paths) | bundle(name, dir=, formats=['glb','step','stl','svg','png']) | spec(dialect, topic) | restart."""
+Actions (1-shot friendly to save tool steps!):
+- status | eval(code or path, reset=true, render=true, strict=true, out=[...], dir=, name=, formats=['glb','step','stl','svg','png'], camera=/cameras=[...]) -> builds, resets, creates dirs, exports all formats & renders previews in ONE call!
+- preview(size=768, view=quad) | presets | preset(name=gear|enclosure|bracket|flange|standoff|vase, params={...}, render=true)
+- inspect(lint=true, topic=...) | inspect_file(path, unit=, yup=) | lint_cli(path/code optional - uses active session, profile=general|mechanical|print)
+- render_camera(camera={eye,target,up,fov_y_degrees,width,height,out} or cameras=[...]; path/code optional - uses active session with --scene by default!)
+- tx(tx_action=checkpoint|rollback|undo|reset, tag=) | export(path/paths) | bundle(name, dir=, formats=['glb','step','stl','svg','png']) | spec(dialect, topic) | restart."""
 
 SWARM_HELP = """Ncodex Multi-Agent Swarm Protocol v3 (ChatGPT, Gemini & Claude compatible):
 1. Join once: swarm(action='join', role='leader'|'unassigned'|'subagent', specialty='general'|'scout'|'qa'|'reviewer'|'3d'|'ui'|'backend', name='...', focus='...') -> save your_agent_id and pass agent_id in EVERY call.
 2. Read & poll via read-only `swarm_read`:
    - swarm_read(action='status', agent_id='...', since_ver=N) -> returns tiny {"v":N,"unchanged":true} if nothing changed!
-   - swarm_read(action='wait', agent_id='...', timeout_sec=18, since_ver=N) -> waits up to 18-25s for new tasks/messages/subagent jobs and renews locks.
+   - swarm_read(action='wait', agent_id='...', timeout_sec=28, since_ver=N) -> waits up to 28-35s for new tasks/messages/subagent jobs and renews locks.
    - swarm_read(action='inbox'|'board_list'|'decisions_list'|'subagents'|'heartbeat', agent_id='...', since_ver=N).
 3. Coordinate via `swarm`:
    - resume(agent_id): 1-call checkpoint restoring role, active tasks, locks, unread messages, and decisions.
+   - rename(agent_id, name, focus?): set a crisp 1-3 word task-descriptive name (e.g. 'Оружие-3D', 'Поиск-Логов') for any agent or sub-agent right when starting a task!
    - decisions(op='list'|'add'|'remove'|'propose', text=...): shared project rules auto-delivered to every joiner.
-   - assign(target, role, title, instructions, files, priority, depends_on, acceptance, check_cmd, check_cwd): Commander-only atomic assignment.
-   - board(op='list'|'add'|'claim'|'review'|'reject'|'done'|'update'|'reopen'|'delete', ...): prefix titles with role tags like [QA]/[3D]/[UI] for smart auto_claim! Workers submit via op='review' (auto-claims next non-conflicting task), Commander approves via op='done' or returns via op='reject'.
-   - subagent(op='request'|'return'|'release'|'cancel'|'status'): pooled helper sub-agents parked in the right rail of the 3D graph.
-     - Request (leader/worker): swarm(action='subagent', op='request', agent_id='...', task='...', specialty='qa', priority='high'|'normal', allow_write_paths=[...], timeout_sec=240).
+   - assign(target, role, title, instructions, name?, files, priority, depends_on, acceptance, check_cmd, check_cwd): Commander-only atomic assignment.
+   - board(op='list'|'add'|'claim'|'review'|'reject'|'done'|'update'|'reopen'|'delete', ...): prefix titles with role tags like [QA]/[3D]/[UI] for smart auto_claim! Workers can pass name='...' in claim and submit via op='review' (auto-claims next non-conflicting task), Commander approves via op='done' or returns via op='reject'.
+   - subagent(op='request'|'return'|'release'|'cancel'|'status'): pooled helper sub-agents parked in the right rail of the 3D graph. BOTH Commander and Workers should actively use free sub-agents to offload noisy/fast subtasks (code search, reading big files/logs, running tests, quick audits) so the sub-agent burns its own context and returns a concise summary!
+     - Request (leader/worker): swarm(action='subagent', op='request', agent_id='...', task='...', name='Короткое-Имя', specialty='qa', priority='high'|'normal', allow_write_paths=[...], timeout_sec=240).
        Default is STRICT READ-ONLY (no conflicts!). Grant allow_write_paths ONLY when scoped edits are needed.
-     - Return (sub-agent): swarm(action='subagent', op='return', agent_id='...', request_id='SR1', summary='...', result_files=[...], ok=true) -> delivers summary to requester and auto-docks back in the right rail (or picks next queued request).
+     - Return (sub-agent): swarm(action='subagent', op='return', agent_id='...', request_id='SR1', summary='...', result_files=[...], ok=true) -> delivers concise summary to requester and auto-docks back in the right rail (or picks next queued request).
    - lock(paths, recursive, cwd, reason) / unlock(paths) | build_lock(op='acquire'|'release', label) | say(to, text) | report(text, level) | dismiss(target) | leave | shutdown.
 4. Keep-Alive: while enabled and not shut down, every active response includes `v`, `keep_alive: true`, and `next` directive. Follow `next` immediately until `dismiss` or `shutdown`."""
 
@@ -827,7 +828,7 @@ def tool_defs(include_all: bool = False) -> list[dict]:
         _obj({"action": {"type": "string", "enum": ["status", "wait", "inbox", "board_list", "decisions_list", "subagents", "heartbeat"]},
               "agent_id": _ps("From join"),
               "since_ver": _pi("Last v for delta"),
-              "timeout_sec": _pi("wait: 3-25s (def 18)"),
+              "timeout_sec": _pi("wait: 3-35s (def 28)"),
               "full": _pb()}),
         lambda a: SWARM.tool_swarm_read(
             a,
@@ -837,13 +838,13 @@ def tool_defs(include_all: bool = False) -> list[dict]:
     add("swarm", "Рой агентов (Swarm)", "coord", ANN_COORD,
         "Multi-agent coordinator: join/resume, DAG task board, subagent pool (request/return), decisions, file locks, build_lock, messages. Read/poll: prefer swarm_read. Guide: ncodex_help(topic='swarm').",
         _obj({"action": {"type": "string",
-                         "enum": ["join", "resume", "assign", "board", "lock", "unlock", "say", "report",
+                         "enum": ["join", "resume", "rename", "assign", "board", "lock", "unlock", "say", "report",
                                   "decisions", "build_lock", "subagent", "dismiss", "leave", "shutdown",
                                   "status", "wait", "heartbeat", "inbox"]},
               "agent_id": _ps("From join"),
               "role": _ps("leader|unassigned|subagent|Backend|UI|QA"),
               "specialty": {"type": "string", "enum": ["general", "scout", "qa", "reviewer", "3d", "ui", "backend", "refactor"]},
-              "name": _ps(), "focus": _ps(), "target": _ps("Agent name/id"),
+              "name": _ps("Short 1-3 word task name"), "focus": _ps(), "target": _ps("Agent name/id"),
               "op": _ps("board/decisions/build_lock/subagent sub-op"),
               "task_id": _ps("e.g. T1"), "request_id": _ps("e.g. SR1"), "task": _ps("Sub-agent task"),
               "summary": _ps("Sub-agent return report"), "ok": _pb(),
@@ -935,10 +936,12 @@ def tool_defs(include_all: bool = False) -> list[dict]:
               **({"user_desktop": _pb()} if screen else {})},
              ("command",)),
         tool_run_command)
-    add("batch_run", "Параллельный запуск", "cmd", ANN_CMD,
-        "Run 1-16 independent tools concurrently (same-path writes serialized).",
+    add("batch_run", "Пакетный запуск", "cmd", ANN_CMD,
+        "Run 1-16 tools in one call: parallel by default (same-path writes serialized), or sequential=true for dependent chains (edit -> build -> test; stop_on_error=true by default).",
         _obj({"calls": {"type": "array", "items": _obj({"tool": _ps(), "arguments": {"type": "object"}}, ("tool",))},
-              "max_workers": _pi("1-8 (def 4)")}, ("calls",)),
+              "sequential": _pb("run calls strictly in order (def false)"),
+              "stop_on_error": _pb("stop sequential chain on first error (def true when sequential=true)"),
+              "max_workers": _pi("1-8 (def 4, parallel mode)")}, ("calls",)),
         tool_batch_run)
     add("job_output", "Вывод фоновой задачи", "cmd", ANN_RO,
         "Read background job output (omit job_id to list all).",
@@ -965,7 +968,7 @@ def tool_defs(include_all: bool = False) -> list[dict]:
         _obj({"action": {"type": "string",
                          "enum": ["status", "eval", "preview", "presets", "preset", "inspect", "inspect_file",
                                   "lint_cli", "render_camera", "tx", "export", "bundle", "spec", "restart"]},
-              "code": _ps(), "strict": _pb(), "render": _pb(), "name": _ps(), "params": {"type": "object"},
+              "code": _ps(), "strict": _pb(), "reset": _pb("reset scene before eval"), "render": _pb(), "name": _ps(), "params": {"type": "object"},
               "out": {"type": "array", "items": {"type": "string"}},
               "path": _ps(), "paths": {"type": "array", "items": {"type": "string"}},
               "dir": _ps(), "formats": {"type": "array", "items": {"type": "string"}},
@@ -973,7 +976,8 @@ def tool_defs(include_all: bool = False) -> list[dict]:
               "view": {"type": "string", "enum": ["quad", "front", "back", "right", "left", "top", "iso"]},
               "unit": {"type": "string", "enum": ["m", "cm", "mm", "um", "in", "ft"]},
               "profile": {"type": "string", "enum": ["general", "mechanical", "print"]},
-              "contact_tolerance": _ps(), "report_disjoint": _pb(), "yup": _pb(), "camera": {"type": "object"},
+              "contact_tolerance": _ps(), "report_disjoint": _pb(), "yup": _pb(),
+              "camera": {"type": "object"}, "cameras": {"type": "array", "items": {"type": "object"}},
               "topic": {"type": "string", "enum": ["deform", "curves", "uv", "normals", "remesh", "scene"]},
               "dialect": {"type": "string", "enum": ["pipe", "compact"]}, "lint": _pb(),
               "tx_action": {"type": "string", "enum": ["checkpoint", "rollback", "undo", "reset"]}, "tag": _ps()}),
@@ -1276,8 +1280,23 @@ def tool_batch_run(args: dict):
             for lk in reversed(acquired):
                 lk.release()
 
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(normalized)), thread_name_prefix="ncodex-batch") as pool:
-        results = list(pool.map(_exec_one, normalized))
+    sequential = bool(args.get("sequential", False))
+    stop_on_error = bool(args["stop_on_error"]) if "stop_on_error" in args else sequential
+    stopped_at: int | None = None
+    skipped_count = 0
+
+    if sequential:
+        results = []
+        for entry in normalized:
+            res_item = _exec_one(entry)
+            results.append(res_item)
+            if stop_on_error and not res_item.get("ok"):
+                stopped_at = entry[0]
+                skipped_count = len(normalized) - len(results)
+                break
+    else:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(normalized)), thread_name_prefix="ncodex-batch") as pool:
+            results = list(pool.map(_exec_one, normalized))
 
     # Ограничиваем суммарный размер JSON-ответа batch_run, чтобы не раздувать контекст ИИ
     budget = min(max(24000, _out_limit()), 80000)
@@ -1304,6 +1323,11 @@ def tool_batch_run(args: dict):
         "speedup": round(sum_ms / max(total_ms, 1), 2),
         "results": results,
     }
+    if sequential:
+        payload["mode"] = "sequential"
+        if stopped_at is not None:
+            payload["stopped_at"] = stopped_at
+            payload["skipped_count"] = skipped_count
     if truncated_any:
         payload["budget_chars"] = budget
     out_json = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -1311,7 +1335,7 @@ def tool_batch_run(args: dict):
 
 
 def build_instructions() -> str:
-    """Компактная (<=900 симв.) динамическая инструкция по реально активным возможностям."""
+    """Компактная (<=1100 симв.) динамическая инструкция по реально активным возможностям."""
     prof = str(CFG.get("tool_profile") or "all").strip().lower()
     active = {t["name"] for t in tool_defs()}
     parts = [
@@ -1321,7 +1345,10 @@ def build_instructions() -> str:
     if "swarm_read" in active or "swarm" in active:
         parts.append("Swarm: use swarm_read (read-only status/wait/inbox with since_ver delta) + swarm (join/resume/assign/board/lock/say/report).")
     if "batch_run" in active:
-        parts.append("Parallelism: batch_run runs up to 16 independent tool calls concurrently.")
+        parts.append(
+            "Save tool steps: group independent reads/searches in batch_run (parallel), "
+            "dependent chains (edit->build->test) in batch_run(sequential=true), multi-file edits in apply_patch."
+        )
     if "mcp_hub" in active:
         try:
             srvs = [sid for sid, sp in (MCP_HUB.load_hub_config(CONFIG_DIR).get("servers") or {}).items() if sp.get("enabled")]
@@ -1330,12 +1357,12 @@ def build_instructions() -> str:
         except Exception:
             parts.append("MCP Hub plugins: mcp_hub(action='search_tools'|'list_servers').")
     if "sculta" in active:
-        parts.append("3D/CAD: sculta (watertight Rust CAD + inline PNG previews).")
+        parts.append("3D/CAD: sculta (1-shot eval supports reset, path, dir/formats, render, cameras; render_camera uses active scene).")
     parts.append(
         "Read before editing (file_outline -> read_file -> edit_file/apply_patch). "
         "If '[ncodex] URGENT LIVE MESSAGE FROM THE USER' appears at the top of a result, reply immediately via message_user(text=...) then continue."
     )
-    return "\n".join(parts)[:900]
+    return "\n".join(parts)[:1100]
 
 
 INSTRUCTIONS = (

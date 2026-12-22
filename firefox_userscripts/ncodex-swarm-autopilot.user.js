@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ncodex Swarm Autopilot (Always-Ready Keep-Alive)
 // @namespace    https://ncodex.local/swarm-autopilot
-// @version      2.0.0
+// @version      2.1.0
 // @description  Opt-in keep-alive assistant for Ncodex Swarm tabs (Gemini, ChatGPT, Claude). Gently wakes an idle tab ONLY when enabled, Swarm is active, and Ncodex requests a nudge.
 // @author       Ncodex
 // @match        https://gemini.google.com/*
@@ -194,46 +194,110 @@
   title.textContent = '🐝 Рой:';
   title.style.cssText = 'font-weight:600;color:#cbd5e1;';
 
-  const select = document.createElement('select');
-  select.title = 'Выбери agent_id для этой вкладки';
-  select.style.cssText = 'background:#1e222d;color:#e6e8ef;border:1px solid rgba(255,255,255,0.12);border-radius:6px;padding:2px 6px;font-size:11px;max-width:130px;';
+  const pickerWrap = document.createElement('div');
+  pickerWrap.style.cssText = 'position:relative;display:inline-flex;align-items:center;';
+
+  const selectBtn = document.createElement('button');
+  selectBtn.type = 'button';
+  selectBtn.title = 'Выбери agent_id для этой вкладки';
+  selectBtn.style.cssText = 'cursor:pointer;display:inline-flex;align-items:center;justify-content:space-between;gap:6px;background:#1e222d;color:#e6e8ef;border:1px solid rgba(255,255,255,0.16);border-radius:7px;padding:3px 8px;font-size:11px;min-width:128px;max-width:190px;white-space:nowrap;';
+
+  const selectLabel = document.createElement('span');
+  selectLabel.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;text-align:left;';
+  const selectCaret = document.createElement('span');
+  selectCaret.textContent = '▾';
+  selectCaret.style.cssText = 'font-size:10px;opacity:0.75;flex:none;';
+  selectBtn.append(selectLabel, selectCaret);
+
+  const selectMenu = document.createElement('div');
+  selectMenu.style.cssText = [
+    'display:none', 'position:absolute', 'left:0', 'bottom:calc(100% + 8px)',
+    'min-width:230px', 'max-width:300px', 'max-height:260px', 'overflow-y:auto',
+    'background:rgba(18,21,29,0.97)', 'color:#e6e8ef',
+    'border:1px solid rgba(255,255,255,0.18)', 'border-radius:10px', 'padding:5px',
+    'box-shadow:0 12px 30px rgba(0,0,0,0.58)', 'z-index:2147483645',
+    'flex-direction:column', 'gap:2px',
+  ].join(';');
+  pickerWrap.append(selectBtn, selectMenu);
 
   const toggleBtn = document.createElement('button');
-  toggleBtn.style.cssText = 'cursor:pointer;border:1px solid rgba(255,255,255,0.14);border-radius:999px;padding:3px 9px;font-size:11px;font-weight:600;background:#1e222d;color:#cbd5e1;';
+  toggleBtn.style.cssText = 'cursor:pointer;border:1px solid rgba(255,255,255,0.14);border-radius:999px;padding:3px 9px;font-size:11px;font-weight:600;background:#1e222d;color:#cbd5e1;white-space:nowrap;';
 
   const keyBtn = document.createElement('button');
   keyBtn.textContent = '🔑';
   keyBtn.title = 'Вставить ключ Автопилота (кнопка «Ключ Автопилота» в Ncodex -> Рой)';
-  keyBtn.style.cssText = 'cursor:pointer;border:none;background:transparent;color:#94a3b8;font-size:13px;padding:0 2px;';
+  keyBtn.style.cssText = 'cursor:pointer;border:none;background:transparent;color:#94a3b8;font-size:13px;padding:0 2px;flex:none;';
 
   const infoSpan = document.createElement('span');
-  infoSpan.style.cssText = 'font-size:11px;color:#94a3b8;max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+  infoSpan.style.cssText = 'font-size:11px;color:#94a3b8;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
 
-  root.append(dot, title, select, toggleBtn, keyBtn, infoSpan);
+  root.append(dot, title, pickerWrap, toggleBtn, keyBtn, infoSpan);
   document.body.appendChild(root);
 
+  let menuOpen = false;
+  function closeMenu() {
+    menuOpen = false;
+    selectMenu.style.display = 'none';
+  }
+
   function renderSelect() {
-    const prev = agentId;
-    select.innerHTML = '';
-    const optEmpty = document.createElement('option');
-    optEmpty.value = '';
-    optEmpty.textContent = 'агент…';
-    select.appendChild(optEmpty);
-    const seen = new Set(['']);
+    const curObj = lastAgents.find((a) => a.id === agentId);
+    if (curObj) {
+      selectLabel.textContent = `${curObj.is_leader ? '👑 ' : ''}${curObj.name} (${curObj.id})`;
+    } else if (agentId) {
+      selectLabel.textContent = agentId;
+    } else {
+      selectLabel.textContent = lastAgents.length ? 'выбрать агента…' : 'нет агентов…';
+    }
+
+    selectMenu.innerHTML = '';
+    const mkItem = (val, text, sub, active) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.style.cssText = [
+        'cursor:pointer', 'display:flex', 'align-items:center', 'justify-content:space-between', 'gap:8px',
+        'width:100%', 'text-align:left', 'border:none', 'border-radius:7px', 'padding:6px 8px',
+        'font:11.5px/1.25 system-ui,-apple-system,Segoe UI,sans-serif',
+        `background:${active ? 'rgba(59,130,246,0.28)' : 'transparent'}`,
+        `color:${active ? '#bfdbfe' : '#e6e8ef'}`,
+      ].join(';');
+      const left = document.createElement('span');
+      left.textContent = text;
+      left.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;';
+      btn.appendChild(left);
+      if (sub) {
+        const right = document.createElement('span');
+        right.textContent = sub;
+        right.style.cssText = 'font-size:10px;color:#94a3b8;flex:none;';
+        btn.appendChild(right);
+      }
+      btn.addEventListener('mouseenter', () => { if (!active) btn.style.background = 'rgba(255,255,255,0.08)'; });
+      btn.addEventListener('mouseleave', () => { if (!active) btn.style.background = 'transparent'; });
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        agentId = val;
+        sessionStorage.setItem('ncodex_ap_agent', agentId);
+        consecutiveNudges = 0;
+        closeMenu();
+        renderSelect();
+        tick();
+      });
+      return btn;
+    };
+
+    if (!lastAgents.length) {
+      const empty = document.createElement('div');
+      empty.textContent = 'Активных агентов нет. Проверь ключ 🔑 и что Рой включён в Ncodex.';
+      empty.style.cssText = 'padding:8px;font-size:11px;color:#94a3b8;line-height:1.35;white-space:normal;';
+      selectMenu.appendChild(empty);
+      return;
+    }
+
+    selectMenu.appendChild(mkItem('', '— не выбран —', '', !agentId));
     for (const a of lastAgents) {
-      const opt = document.createElement('option');
-      opt.value = a.id;
-      opt.textContent = `${a.is_leader ? '👑 ' : ''}${a.name} (${a.id})`;
-      select.appendChild(opt);
-      seen.add(a.id);
+      const icon = a.is_leader ? '👑 ' : (a.role === 'subagent' ? '🧩 ' : '');
+      selectMenu.appendChild(mkItem(a.id, `${icon}${a.name}`, a.id, agentId === a.id));
     }
-    if (prev && !seen.has(prev)) {
-      const opt = document.createElement('option');
-      opt.value = prev;
-      opt.textContent = prev;
-      select.appendChild(opt);
-    }
-    select.value = prev;
   }
 
   function renderPill() {
@@ -245,10 +309,20 @@
     infoSpan.textContent = statusText;
   }
 
-  select.addEventListener('change', () => {
-    agentId = select.value.trim();
-    sessionStorage.setItem('ncodex_ap_agent', agentId);
-    consecutiveNudges = 0;
+  selectBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    menuOpen = !menuOpen;
+    selectMenu.style.display = menuOpen ? 'flex' : 'none';
+    if (menuOpen) {
+      renderSelect();
+      if (getKey()) tick();
+    }
+  });
+  document.addEventListener('click', (e) => {
+    if (menuOpen && !pickerWrap.contains(e.target)) closeMenu();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (menuOpen && e.key === 'Escape') closeMenu();
   });
 
   toggleBtn.addEventListener('click', () => {
@@ -277,15 +351,6 @@
 
   async function tick() {
     const now = Date.now();
-    if (isGenerating()) {
-      lastBusyAt = now;
-      if (enabled) {
-        statusText = 'пишет…';
-        renderPill();
-      }
-      return;
-    }
-
     const res = await fetchAutopilotStatus();
     if (Array.isArray(res.agents)) {
       const sigOld = lastAgents.map((a) => `${a.id}:${a.name}`).join('|');
@@ -294,6 +359,15 @@
         lastAgents = res.agents;
         renderSelect();
       }
+    }
+
+    if (isGenerating()) {
+      lastBusyAt = now;
+      if (enabled) {
+        statusText = 'пишет…';
+        renderPill();
+      }
+      return;
     }
 
     if (!enabled) {

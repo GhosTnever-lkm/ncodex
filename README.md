@@ -1,11 +1,11 @@
 <div align="center">
 
-# Ncodex v2.0.0
+# Ncodex v2.1.0
 
-**Give ChatGPT, Claude, Gemini, Notion AI, or Cursor safe, token-efficient access to your PC over MCP — with a multi-model Swarm 2.0 Command Center, built-in tunnels, and a 13.32 MB Windows installer that needs no pre-installed Python or Node.**
+**Give ChatGPT, Claude, Gemini, Notion AI, or Cursor safe, token-efficient access to your PC over MCP — with a multi-model Swarm v3 Command Center, built-in tunnels, and a 14.65 MB Windows installer that needs no pre-installed Python or Node.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-2.0.0-34d399.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.1.0-34d399.svg)](CHANGELOG.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/GhosTnever-lkm/ncodex/ci.yml?label=CI)](https://github.com/GhosTnever-lkm/ncodex/actions/workflows/ci.yml)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-6366f1.svg)](docs/CROSS_PLATFORM.md)
 [![Python](https://img.shields.io/badge/python-3.10%2B%20stdlib-38bdf8.svg)](docs/ARCHITECTURE.md)
@@ -23,7 +23,7 @@
 - **Works with any cloud or local AI client**: Exposes a single Streamable HTTP `/mcp` endpoint with 5 built-in tunnel options (`cloudflared`, `ngrok`, custom WSS `relay`, named Cloudflare Tunnel, or local-only).
 - **Up to 70% fewer tokens per turn**: Switchable MCP tool profiles (`code`, `swarm`, `desktop`, `cad`, `all`) plus automatic build/test log compaction keep prompts fast and cheap.
 - **Multi-model Swarm 2.0**: Coordinate ChatGPT, Gemini, and Claude together on one shared DAG task board with file locks, code review states, and a docked read-only sub-agent pool.
-- **Zero-dependency core & tiny installer**: Pure **Python 3.10+ stdlib** backend (0 `pip` packages). On Windows, a single `13.32 MB` `.exe` bundles portable Python 3.12.9, a `594 KB` Rust/WebView2 desktop app, and an optional `291 KB` Rust visual overlay.
+- **Zero-dependency core & tiny installer**: Pure **Python 3.10+ stdlib** backend (0 `pip` packages). On Windows, a single `14.65 MB` `.exe` bundles portable Python 3.12.9, a `594 KB` Rust/WebView2 desktop app, and an optional `291 KB` Rust visual overlay.
 
 ---
 
@@ -33,10 +33,10 @@ Each profile exposes only the tools you need for that workflow — keeping unrel
 
 | Profile | Tools | Est. Tokens / Turn | What's Included |
 |---|---:|---:|---|
-| **`code`** | 21 | 2,177 (**−63%**) | Files (`read_file`, `edit_file`, `apply_patch`, `file_outline`, `search_text`, `find_files`), change history & undo (`undo_change`, `undo_all`), shell (`run_command`, `job_output`, `job_kill`), parallel `batch_run`. |
-| **`swarm`** | 24 | 3,141 (**−47%**) | Everything in `code` + Swarm 2.0 (`swarm`, `swarm_read`) and external stdio plugin hub (`mcp_hub`). |
+| **`code`** | 21 | 2,177 (**−63%**) | Files (`read_file`, `edit_file`, `apply_patch`, `file_outline`, `search_text`, `find_files`), change history & undo (`undo_change`, `undo_all`), shell (`run_command`, `job_output`, `job_kill`), parallel & sequential `batch_run`. |
+| **`swarm`** | 24 | 3,141 (**−47%**) | Everything in `code` + Swarm v3 (`swarm`, `swarm_read`: `rename`, `goal_ver` dedup, multi-recipient chat, filters, `.md` export) and external stdio plugin hub (`mcp_hub`). |
 | **`desktop`** | 18 | 2,805 (**−53%**) | Window inspection & input (`win_look`, `win_act`), hidden agent desktop (`screen_open`, `screen_look`, `screen_act`), optional visual overlay, and `mcp_hub`. |
-| **`cad`** | 13 | 1,815 (**−70%**) | Files, shell, `mcp_hub`, and the optional **Sculta** 3D/CAD module (parametric geometry, preview renders, lint, GLB/STEP/STL/SVG export). |
+| **`cad`** | 13 | 1,815 (**−70%**) | Files, shell, `mcp_hub`, and **Sculta 3D/CAD v2** (1-shot `eval` with session history, multi-camera renders, lint, GLB/STEP/STL/SVG export). |
 | **`all`** | 40 | 5,961 (0%) | Full toolset (including Windows system/software/network managers and opt-in AI email helper). |
 
 - **What is Skydive Overlay 2.0?** An optional Windows-only `291 KB` Rust click-through layer that renders a separate neon AI cursor, active button highlights, arrows, and a `2×Esc` / `Pause/Break` emergency stop at 60–144 fps. Turn it off in Settings to unload the process and drop its docs/params from AI context (`0` extra tokens).
@@ -99,7 +99,7 @@ ncodex/
 ├── desktop/                      # Rust + WebView2 desktop shell (ncodex-app.exe)
 ├── overlay/                      # Rust 60–144 fps overlay (ncodex-overlay.exe)
 ├── installer/                    # Inno Setup 6 script + Simplified Chinese .isl
-├── packaging/winget/             # Validated winget manifests (v2.0.0)
+├── packaging/winget/             # Validated winget manifests (v2.1.0)
 ├── scripts/                      # Windows .exe & Unix .tar.gz build scripts
 ├── firefox_userscripts/          # Optional Swarm Autopilot & browser helpers
 ├── docs/                         # Guides (tunnels, AI clients, settings, swarm)
@@ -112,10 +112,10 @@ ncodex/
 
 ## When Ncodex Makes Sense vs Standard stdio MCP
 
-| Scenario | Standard stdio MCP server | Ncodex v2.0.0 |
+| Scenario | Standard stdio MCP server | Ncodex v2.1.0 |
 |---|---|---|
 | Connecting **cloud web chats** (ChatGPT / Gemini / Notion AI) | Usually needs separate tunnel + auth proxy | Built-in (5 tunnel modes + auth gate) |
-| **No Python/Node** installed on target Windows PC | Often requires `npx` / `uv` / `pip` | Single `13.32 MB` `.exe` with embedded Python 3.12 |
+| **No Python/Node** installed on target Windows PC | Often requires `npx` / `uv` / `pip` | Single `14.65 MB` `.exe` with embedded Python 3.12 |
 | **Token budget** across 30–40 tools | Sends full schemas every turn | Profiles cut schema tokens by **47–70%** + log compaction |
 | **Multi-model coordination** (DAG, locks, reviews) | Not included | Built-in Swarm 2.0 + Sub-agent pool |
 | Single minimal local tool (e.g. only SQLite in Claude Desktop) | **Simpler — use that directly** | Overkill unless you want remote/UI/undo |
@@ -125,16 +125,16 @@ ncodex/
 ## Quick Start
 
 ### Windows 10 / 11 (Recommended)
-1. Download **`Ncodex-Setup-2.0.0-x64.exe`** from [Releases](../../releases/latest).
+1. Download **`Ncodex-Setup-2.1.0-x64.exe`** from [Releases](../../releases/latest).
 2. Run the wizard (per-user install, no admin required, optional shortcut/autostart/`cloudflared`).
 3. Click **MCP Link** in the sidebar and paste the URL into your AI client.
 
 ### Linux & macOS
-Download `ncodex-2.0.0-linux.tar.gz` or `ncodex-2.0.0-macos.tar.gz` from [Releases](../../releases/latest):
+Download `ncodex-2.1.0-linux.tar.gz` or `ncodex-2.1.0-macos.tar.gz` from [Releases](../../releases/latest):
 
 ```bash
-tar xzf ncodex-2.0.0-linux.tar.gz   # or macos
-cd ncodex-2.0.0-linux
+tar xzf ncodex-2.1.0-linux.tar.gz   # or macos
+cd ncodex-2.1.0-linux
 chmod +x install.sh uninstall.sh
 ./install.sh --enable
 ```
@@ -157,7 +157,7 @@ brew install ncodex
 
 **Windows (winget manifests):** ready-to-submit manifests live in [packaging/winget/](packaging/winget/) and pass `winget validate`.
 
-> **SmartScreen / Code Signing note:** `Ncodex-Setup-2.0.0-x64.exe` is currently unsigned (Authenticode certificates require paid OV/EV verification or free OSS approval via SignPath Foundation — see [Code Signing Policy](docs/CODE_SIGNING_POLICY.md)). Verify integrity via `SHA256SUMS.txt`. Maintainers can also sign locally with `scripts/build_windows_installer.ps1 -SignCertThumbprint <THUMBPRINT>`.
+> **SmartScreen / Code Signing note:** `Ncodex-Setup-2.1.0-x64.exe` is currently unsigned (Authenticode certificates require paid OV/EV verification or free OSS approval via SignPath Foundation — see [Code Signing Policy](docs/CODE_SIGNING_POLICY.md)). Verify integrity via `SHA256SUMS.txt`. Maintainers can also sign locally with `scripts/build_windows_installer.ps1 -SignCertThumbprint <THUMBPRINT>`.
 
 ### From Source
 ```bash
@@ -209,7 +209,7 @@ Measured directly on Windows 11 (Python 3.12, Rust 1.100 MSVC release):
 | `run_sync("echo bench-ok")` end-to-end | **563.0 ms** *(was ~11.4 s before parallel cache)* |
 | Native desktop shell (`ncodex-app.exe`) | **594 KB** (608,256 B) |
 | Native Skydive Overlay (`ncodex-overlay.exe`) | **291 KB** (297,984 B) |
-| Single-file Windows installer (`Ncodex-Setup-2.0.0-x64.exe`) | **13.32 MB** *(incl. Python 3.12.9 + both Rust exes + 12 langs)* |
+| Single-file Windows installer (`Ncodex-Setup-2.1.0-x64.exe`) | **14.65 MB** *(incl. Python 3.12.9 + both Rust exes + 12 langs)* |
 
 ---
 

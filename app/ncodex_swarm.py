@@ -29,6 +29,19 @@ SAVE_DEBOUNCE_SEC = 1.0         # Отложенная запись не чащ�
 DIGEST_WINDOW_SEC = 2.5         # Окно накопления дайджеста для Командира
 MAX_ACTIVE_DONE_TASKS = 15      # Оставляем в основном списке последние N готовых задач, остальные в архив
 MAX_DECISIONS = 20              # Максимум активных решений на доске
+MAX_GOAL_LEN = 12000            # Полная цель/ТЗ роя
+MAX_TASK_TITLE_LEN = 300        # Заголовок карточки задачи (длинное/многострочное целиком сохраняется в details)
+MAX_TASK_DETAILS_LEN = 12000    # Полное описание/ТЗ задачи
+MAX_ACCEPTANCE_LEN = 2000       # Критерии приёмки
+MAX_CHECK_CMD_LEN = 1000        # Команда проверки check_cmd / check_cwd
+MAX_REVIEW_NOTE_LEN = 4000      # Комментарий review / reject / done / update
+MAX_DECISION_LEN = 1000         # Правило на доске решений
+MAX_MESSAGE_LEN = 8000          # Сообщения чата, доклады и инструкции
+MAX_SUBAGENT_TASK_LEN = 4000    # ТЗ для суб-агента
+MAX_SUBAGENT_SUMMARY_LEN = 6000 # Ответ суб-агента
+MAX_FOCUS_LEN = 240             # Текущий фокус агента (короткая строка в статусе)
+MAX_REASON_LEN = 1000           # Причина dismiss / shutdown
+MAX_STATUS_MSG_PREVIEW = 800    # Превью сообщения в компактном status
 _COMPLETION_RE = re.compile(r"\b(done|готово|завершен[аоы]?|закрыт[аоы]?|правки\s+внесены|исправлено|сделал[аи]?)\b", re.I)
 
 _WRITE_TOOLS = {"write_file", "edit_file", "apply_patch", "delete_path", "move_path"}
@@ -96,6 +109,68 @@ def _norm_specialty(val: str | None) -> str:
     return s if s in _SUBAGENT_SPECIALTIES else "general"
 
 
+_SUBAGENT_SPEC_NAMES = {
+    "general": "Помощник",
+    "scout": "Разведка",
+    "qa": "QA-Тест",
+    "reviewer": "Ревьюер",
+    "3d": "3D-Помощник",
+    "ui": "UI-Помощник",
+    "backend": "Бэк-Помощник",
+    "refactor": "Рефактор",
+}
+_GENERIC_AGENT_NAME_RE = re.compile(
+    r"^(агент|agent|суб|sub|worker|исполнитель|свободный|помощник|разведка|qa-тест|ревьюер|3d-помощник|ui-помощник|бэк-помощник|рефактор|ag|helper)"
+    r"([\s\-_#]*\d+)?$",
+    re.I,
+)
+_IGNORED_CLIENT_NAMES = {"gemini", "claude", "chatgpt", "mcp", "assistant", "ai"}
+_NAME_STOP_WORDS = {"и", "в", "на", "по", "для", "с", "к", "о", "из", "от", "до", "the", "a", "an", "to", "for", "of", "in", "on", "with"}
+
+
+def _clean_short_name(raw: str | None, max_len: int = 28) -> str:
+    s = re.sub(r"[\r\n\t]+", " ", str(raw or "")).strip().strip("[](){}\"'`")
+    s = re.sub(r"\s{2,}", " ", s)
+    if not s or s.lower() in _IGNORED_CLIENT_NAMES:
+        return ""
+    return s[:max_len].strip()
+
+
+def _is_generic_agent_name(name: str | None) -> bool:
+    s = str(name or "").strip()
+    if not s:
+        return True
+    return bool(_GENERIC_AGENT_NAME_RE.match(s))
+
+
+def _derive_short_task_name(title: str = "", role: str = "", is_sub: bool = False) -> str:
+    t = str(title or "").strip()
+    if t.startswith("[") and "]" in t:
+        tag = _clean_short_name(t[1:t.index("]")], 24)
+        if tag and not _is_generic_agent_name(tag):
+            return tag
+    r = _clean_short_name(role, 24)
+    if r and r.lower() not in ("unassigned", "worker", "subagent", "agent", "general", "leader") and not _is_generic_agent_name(r):
+        return r
+    t_clean = re.sub(r"^\[[^\]]+\]\s*", "", t)
+    words = [w.strip(".,:;!?()[]{}\"'`") for w in re.split(r"[\s/\\]+", t_clean) if w.strip(".,:;!?()[]{}\"'`")]
+    picked: list[str] = []
+    for w in words:
+        if len(picked) >= 2:
+            break
+        if w.lower() in _NAME_STOP_WORDS and picked:
+            continue
+        picked.append(w)
+    if picked:
+        cand = " ".join(picked)
+        if len(cand) > 22:
+            cand = picked[0][:22]
+        cand = _clean_short_name(cand, 24)
+        if cand:
+            return cand
+    return _SUBAGENT_SPEC_NAMES.get(_norm_specialty(role), "Помощник") if is_sub else ""
+
+
 def _extract_task_tags(title: str) -> set[str]:
     tags: set[str] = set()
     for m in _TASK_TAG_RE.finditer(str(title or "")):
@@ -133,6 +208,31 @@ def _norm_depends(val) -> list[str]:
     return out[:20]
 
 
+def _split_title_and_details(raw_title: str, raw_details: str = "") -> tuple[str, str]:
+    """Сохраняет длинный/многострочный текст задачи целиком в details без обрезки на полуслове."""
+    full_t = str(raw_title or "").strip()
+    det = str(raw_details or "").strip()
+    if not full_t:
+        return "", det[:MAX_TASK_DETAILS_LEN]
+    has_nl = "\n" in full_t or "\r" in full_t
+    if not has_nl and len(full_t) <= MAX_TASK_TITLE_LEN:
+        return full_t, det[:MAX_TASK_DETAILS_LEN]
+    first_line = next((ln.strip() for ln in full_t.splitlines() if ln.strip()), full_t)
+    if len(first_line) > MAX_TASK_TITLE_LEN:
+        cut = first_line[: MAX_TASK_TITLE_LEN - 1]
+        sp = cut.rfind(" ")
+        if sp >= MAX_TASK_TITLE_LEN // 2:
+            cut = cut[:sp]
+        title = cut.rstrip(" ,;:-—") + "…"
+    else:
+        title = first_line
+    if not det:
+        det = full_t
+    elif full_t not in det:
+        det = full_t + "\n\n" + det
+    return title, det[:MAX_TASK_DETAILS_LEN]
+
+
 def _jdump(obj) -> str:
     """Компактная JSON-сериализация для экономии ~30% токенов на ответах Роя."""
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
@@ -159,6 +259,8 @@ class SwarmManager:
         self._autopilot_enabled = False
         self._state_ver = 1
         self._goal = ""
+        self._goal_ver = 1
+        self._goal_seen_by: dict[str, int] = {}
         self._leader_sid: str | None = None
         self._shutdown_requested = False
         self._shutdown_info: dict | None = None
@@ -460,13 +562,20 @@ class SwarmManager:
         sub["assigned_to"] = req_id
         sub["assigned_to_name"] = req_name
         sub["active_request_id"] = rid
-        sub["subagent_task"] = str(req.get("task") or "")[:500]
+        sub["subagent_task"] = str(req.get("task") or "")[:MAX_SUBAGENT_TASK_LEN]
         sub["subagent_deadline"] = now + timeout_sec
         sub["allow_write_paths"] = allow_raw
         sub["allow_write_norm"] = [_norm_path(p) for p in allow_raw]
-        sub["focus"] = f"→ {req_name}: {sub['subagent_task'][:90]}"
+        sub["focus"] = f"→ {req_name}: {sub['subagent_task'][:120]}"
         sub["state"] = "working"
         sub["idle_cycles"] = 0
+        req_sub_name = _clean_short_name(req.get("subagent_name"), 26)
+        if req_sub_name:
+            self._apply_agent_rename_locked(sub["id"], req_sub_name, now, auto=True, push_ev=False)
+        elif sub.get("auto_named", True) or _is_generic_agent_name(sub.get("name")):
+            auto_sub = _derive_short_task_name(sub["subagent_task"], req.get("specialty") or "", is_sub=True)
+            if auto_sub:
+                self._apply_agent_rename_locked(sub["id"], auto_sub, now, auto=True, push_ev=False)
         self._push_event("subagent_dispatch", sub["id"], req_id, f"🧩 {sub.get('name')} → {req_name} ({rid})")
         self._notify_agent(sub["id"], {
             "wake": "subagent_task",
@@ -481,8 +590,9 @@ class SwarmManager:
             "timeout_sec": int(timeout_sec),
             "note": (
                 f"You were dispatched from the right rail to help '{req_name}' ({req_id}). "
+                + f"Your current display name is '{sub.get('name')}'; if a clearer 1-3 word task name fits better, call swarm(action='rename', agent_id='{sub['id']}', name='...'). "
                 + (f"Scoped write allowed ONLY in: {allow_raw}. Lock before editing." if allow_raw else "STRICT READ-ONLY mode: do not edit files.")
-                + f" When done, call swarm(action='subagent', op='return', agent_id='{sub['id']}', request_id='{rid}', summary='...', ok=true)."
+                + f" Burn your own context on reading/searching/testing and return a concise, fact-dense summary via swarm(action='subagent', op='return', agent_id='{sub['id']}', request_id='{rid}', summary='...', ok=true)."
             ),
         })
 
@@ -513,7 +623,11 @@ class SwarmManager:
         sub["last_return_ts"] = now
         if sub.get("state") not in ("offline", "dismissed"):
             sub["state"] = "standby"
-            sub["focus"] = f"В пуле ({sub.get('specialty') or 'general'})"
+            spec = sub.get("specialty") or "general"
+            sub["focus"] = f"В пуле ({spec})"
+            if sub.get("auto_named", False):
+                base_pool = _SUBAGENT_SPEC_NAMES.get(spec, "Помощник")
+                self._apply_agent_rename_locked(sub_id, base_pool, now, auto=True, push_ev=False)
         self._push_event("subagent_return", sub_id, "pool", f"↩ {sub.get('name')} вернулся в столбик")
         if notify_requester and requester_id and requester_id in self._agents:
             r_ag = self._agents[requester_id]
@@ -526,7 +640,7 @@ class SwarmManager:
                     "specialty": sub.get("specialty") or "general",
                     "ok": bool(ok),
                     "reason": reason,
-                    "summary": str(summary or "")[:1800],
+                    "summary": str(summary or "")[:MAX_SUBAGENT_SUMMARY_LEN],
                     "result_files": list(result_files or [])[:20],
                     "freed_locks": len(freed_locks),
                 })
@@ -585,9 +699,14 @@ class SwarmManager:
         nxt["owner"] = agent_id
         nxt["owner_name"] = ag.get("name") or agent_id
         nxt["updated"] = now
-        ag["focus"] = str(nxt.get("title") or "")[:160]
+        ag["focus"] = str(nxt.get("title") or "")[:MAX_FOCUS_LEN]
         ag["state"] = "working"
         ag["idle_cycles"] = 0
+        if ag.get("auto_named", False) or _is_generic_agent_name(ag.get("name")):
+            auto_nm = _derive_short_task_name(str(nxt.get("title") or ""), str(ag.get("role") or ""), is_sub=False)
+            if auto_nm:
+                self._apply_agent_rename_locked(agent_id, auto_nm, now, auto=True, push_ev=False)
+                nxt["owner_name"] = ag.get("name") or agent_id
         self._push_event("task_claim", agent_id, f"task:{nxt['id']}", f"⚡ auto {ag.get('name')} -> {nxt['id']}")
         return nxt
 
@@ -673,6 +792,7 @@ class SwarmManager:
                     self._agents.pop(sid, None)
                     self._wake_queues.pop(sid, None)
                     self._unread_by_sid.pop(sid, None)
+                    self._goal_seen_by.pop(sid, None)
                     changed = True
                 continue
             ttl = AGENT_STANDBY_TTL_SEC if st == "standby" else AGENT_DEAD_TTL_SEC
@@ -779,7 +899,7 @@ class SwarmManager:
             "tool": "swarm_read",
             "action": "wait",
             "agent_id": caller_id,
-            "timeout_sec": 18,
+            "timeout_sec": 28,
             "since_ver": self._state_ver,
         }
 
@@ -806,6 +926,7 @@ class SwarmManager:
                 "autopilot_enabled": self._autopilot_enabled,
                 "state_ver": self._state_ver,
                 "goal": self._goal,
+                "goal_ver": self._goal_ver,
                 "leader_sid": self._leader_sid,
                 "shutdown_requested": self._shutdown_requested,
                 "shutdown_info": self._shutdown_info,
@@ -907,6 +1028,7 @@ class SwarmManager:
             self._autopilot_enabled = bool(data.get("autopilot_enabled", False))
             self._state_ver = max(1, int(data.get("state_ver") or 1))
             self._goal = str(data.get("goal") or "")
+            self._goal_ver = max(1, int(data.get("goal_ver") or 1))
             self._leader_sid = data.get("leader_sid") or None
             self._shutdown_requested = bool(data.get("shutdown_requested", False))
             self._shutdown_info = data.get("shutdown_info") or None
@@ -1004,6 +1126,7 @@ class SwarmManager:
                 "autopilot_enabled": self._autopilot_enabled,
                 "state_ver": self._state_ver,
                 "goal": self._goal,
+                "goal_ver": self._goal_ver,
                 "leader_sid": self._leader_sid,
                 "shutdown_requested": self._shutdown_requested,
                 "shutdown_info": self._shutdown_info,
@@ -1021,6 +1144,43 @@ class SwarmManager:
                 "events": list(self._events[-40:]),
             }
 
+    def _set_goal_locked(self, goal: str) -> None:
+        new_goal = str(goal or "").strip()[:MAX_GOAL_LEN]
+        if new_goal != self._goal:
+            self._goal = new_goal
+            self._goal_ver += 1
+            self._goal_seen_by.clear()
+
+    def _goal_payload_locked(
+        self, caller_id: str | None, force_full: bool = False, since_goal_ver: int | None = None
+    ) -> dict:
+        g = self._goal
+        gv = self._goal_ver
+        if not g:
+            return {"goal": "", "goal_ver": gv}
+        if since_goal_ver is not None and since_goal_ver < gv:
+            force_full = True
+        if force_full or len(g) <= 400:
+            if caller_id and caller_id in self._agents:
+                self._goal_seen_by[caller_id] = gv
+            return {"goal": g, "goal_ver": gv}
+        already_seen = (
+            (since_goal_ver is not None and since_goal_ver >= gv)
+            or (bool(caller_id) and caller_id in self._agents and self._goal_seen_by.get(caller_id) == gv)
+        )
+        if already_seen:
+            first_line = next((ln.strip() for ln in g.splitlines() if ln.strip()), g)
+            prev = first_line[:160].rstrip() + ("…" if (len(first_line) > 160 or "\n" in g) else "")
+            return {
+                "goal_ver": gv,
+                "goal_unchanged": True,
+                "goal_preview": prev,
+                "goal_hint": f"Goal v{gv} already delivered ({len(g)} chars). Pass full=true to re-read.",
+            }
+        if caller_id and caller_id in self._agents:
+            self._goal_seen_by[caller_id] = gv
+        return {"goal": g, "goal_ver": gv}
+
     def workspace_hint(self, session_key: str | None = None) -> str:
         with self._lock:
             self._prune()
@@ -1033,7 +1193,13 @@ class SwarmManager:
                 f"- SWARM MODE IS ACTIVE ({len(live_agents)} active agent(s), commander: {leader_name} [{self._leader_sid or 'none'}], {open_tasks} open task(s), {len(self._locks)} locked file(s), decisions v{self._decisions_version})."
             ]
             if self._goal:
-                parts.append(f"  Swarm goal: {self._goal}")
+                if len(self._goal) > 400:
+                    parts.append(
+                        f"  Swarm goal: {self._goal[:400].rstrip()}… "
+                        f"[+{len(self._goal) - 400} chars; read full goal via swarm_read(action='status')]"
+                    )
+                else:
+                    parts.append(f"  Swarm goal: {self._goal}")
             parts.append(
                 f"  Pass your unique `agent_id` (from `swarm(action='join')`) in every call. State version v={self._state_ver}. "
                 "Use read-only `swarm_read` (status/wait/inbox/board_list/decisions_list with since_ver) for polling and `swarm(action='resume')` to restore checkpoint."
@@ -1102,6 +1268,87 @@ class SwarmManager:
         more = f" +{len(workers) - 6}" if len(workers) > 6 else ""
         return f"FREE AGENT(S) WAITING FOR ORDERS: {names}{more}. Assign tasks via assign() or add pending tasks to board()."
 
+    def _unique_name_locked(self, base: str, exclude_sid: str | None = None) -> str:
+        clean = _clean_short_name(base, 26) or "Агент"
+        used = {
+            str(a.get("name") or "").strip().lower()
+            for sid, a in self._agents.items()
+            if sid != exclude_sid and a.get("state") not in ("offline", "dismissed")
+        }
+        if clean.lower() not in used:
+            return clean
+        for i in range(2, 50):
+            cand = f"{clean} #{i}"
+            if cand.lower() not in used:
+                return cand
+        return clean
+
+    def _apply_agent_rename_locked(
+        self,
+        sid: str,
+        raw_name: str,
+        now: float,
+        *,
+        auto: bool = False,
+        focus: str | None = None,
+        push_ev: bool = True,
+    ) -> tuple[str, str]:
+        ag = self._agents.get(sid)
+        if not ag:
+            return "", ""
+        old_name = str(ag.get("name") or sid)
+        clean = _clean_short_name(raw_name, 28)
+        if not clean:
+            return old_name, old_name
+        new_name = self._unique_name_locked(clean, exclude_sid=sid)
+        ag["name"] = new_name
+        ag["auto_named"] = bool(auto)
+        if focus is not None and str(focus).strip():
+            ag["focus"] = str(focus).strip()[:MAX_FOCUS_LEN]
+        for t in self._tasks:
+            if t.get("owner") == sid and t.get("status") in ("in_progress", "review"):
+                t["owner_name"] = new_name
+        for lk in self._locks.values():
+            if lk.get("owner") == sid:
+                lk["owner_name"] = new_name
+        if self._build_lock and self._build_lock.get("owner") == sid:
+            self._build_lock["owner_name"] = new_name
+        for other in self._agents.values():
+            if other.get("assigned_to") == sid:
+                other["assigned_to_name"] = new_name
+        if push_ev and new_name != old_name:
+            self._push_event("rename", sid, "core", f"🏷 {old_name} → {new_name}")
+        return old_name, new_name
+
+    def _free_subagents_hint_locked(self, caller_id: str | None) -> dict | None:
+        if caller_id:
+            ag = self._agents.get(caller_id)
+            if ag and self._is_subagent_locked(ag):
+                return None
+        docked = [
+            {
+                "id": sid,
+                "name": a.get("name") or sid,
+                "specialty": a.get("specialty") or "general",
+            }
+            for sid, a in self._agents.items()
+            if self._is_subagent_locked(a)
+            and a.get("state") not in ("offline", "dismissed")
+            and a.get("subagent_state", "docked") == "docked"
+        ]
+        if not docked:
+            return None
+        labels = ", ".join(f"{s['name']} [{s['specialty']}]" for s in docked[:5])
+        more = f" +{len(docked) - 5}" if len(docked) > 5 else ""
+        return {
+            "available_subagents": docked,
+            "subagent_tip": (
+                f"{len(docked)} free sub-agent(s) waiting in pool: {labels}{more}. "
+                "Use them to save your own context! Offload noisy/fast subtasks (codebase search, reading big files/logs, running tests, quick checks/audits) "
+                "via swarm(action='subagent', op='request', agent_id=..., task='...', name='Короткое-Имя') so they burn their own context and return a concise summary."
+            ),
+        }
+
     def notify_user_message(self, target_sid: str | None, text: str) -> None:
         with self._lock:
             if not self._agents:
@@ -1109,7 +1356,7 @@ class SwarmManager:
             payload = {
                 "wake": "user_message",
                 "from": "user",
-                "text": str(text or "")[:1000],
+                "text": str(text or "")[:MAX_MESSAGE_LEN],
                 "note": "The human sent a live message in Ncodex chat. Read it, respond, and act on it.",
             }
             if target_sid and target_sid in self._agents:
@@ -1389,8 +1636,8 @@ class SwarmManager:
             sub["op"] = "list"
             return self.tool_swarm(sub, session_key, session_label)
         if action == "wait":
-            raw_t = float(sub.get("timeout_sec") or 18)
-            sub["timeout_sec"] = max(2.0, min(25.0, raw_t))
+            raw_t = float(sub.get("timeout_sec") or 28)
+            sub["timeout_sec"] = max(2.0, min(35.0, raw_t))
             sub["_read_only_wait"] = True
             return self.tool_swarm(sub, session_key, session_label)
         if action == "subagents":
@@ -1415,8 +1662,8 @@ class SwarmManager:
         # ── Event-driven standby long-poll (releases lock while sleeping on Condition) ──
         if action == "wait":
             is_ro_wait = bool(args.get("_read_only_wait"))
-            max_wait = 25.0 if is_ro_wait else 45.0
-            default_wait = 18.0 if is_ro_wait else 20.0
+            max_wait = 35.0 if is_ro_wait else 45.0
+            default_wait = 28.0 if is_ro_wait else 28.0
             timeout_sec = float(args.get("timeout_sec") or default_wait)
             timeout_sec = max(2.0, min(max_wait, timeout_sec))
             deadline = time.time() + timeout_sec
@@ -1636,7 +1883,7 @@ class SwarmManager:
                         "focus": a.get("focus"),
                     },
                     "is_leader": session_key == self._leader_sid,
-                    "goal": self._goal,
+                    **self._goal_payload_locked(session_key, force_full=True),
                     "shutdown_requested": self._shutdown_requested,
                     "active_tasks": my_tasks,
                     "locks": my_locks,
@@ -1672,7 +1919,7 @@ class SwarmManager:
                     self._attach_keep_alive_locked(d_out, session_key if session_key in self._agents else None)
                     return _jdump(d_out)
                 if op == "propose":
-                    dtext = str(args.get("text") or "").strip()[:200]
+                    dtext = str(args.get("text") or "").strip()[:MAX_DECISION_LEN]
                     if not dtext:
                         raise ValueError("decisions op='propose' requires text")
                     me = self._agent_label(session_key, session_label)
@@ -1687,7 +1934,7 @@ class SwarmManager:
                     return _jdump(dp)
                 self._require_leader(session_key, f"decisions:{op}")
                 if op == "add":
-                    dtext = str(args.get("text") or "").strip()[:200]
+                    dtext = str(args.get("text") or "").strip()[:MAX_DECISION_LEN]
                     if not dtext:
                         raise ValueError("decisions op='add' requires text")
                     self._counters["dec"] = int(self._counters.get("dec") or 0) + 1
@@ -1759,14 +2006,27 @@ class SwarmManager:
                         if is_bc or who_id in sids:
                             rel_msgs.append(m)
                     out_msgs = [
-                        {"from": m["from_name"], "to": m["to"], "text": str(m["text"])[:240]}
+                        {
+                            "from": m["from_name"],
+                            "to": m["to"],
+                            "text": (
+                                str(m["text"])[:MAX_STATUS_MSG_PREVIEW] + "…"
+                                if len(str(m["text"])) > MAX_STATUS_MSG_PREVIEW
+                                else str(m["text"])
+                            ),
+                        }
                         for m in rel_msgs[-6:]
                     ]
                     out_reps = snap["reports"][-3:]
 
+                raw_sgv = args.get("since_goal_ver")
+                try:
+                    sgv = int(raw_sgv) if raw_sgv is not None and raw_sgv != "" else None
+                except (TypeError, ValueError):
+                    sgv = None
                 out_status = {
                     "enabled": snap["enabled"],
-                    "goal": snap["goal"],
+                    **self._goal_payload_locked(who_id, force_full=full, since_goal_ver=sgv),
                     "leader_sid": snap["leader_sid"],
                     "shutdown_requested": snap["shutdown_requested"],
                     "you": who_id,
@@ -1799,6 +2059,9 @@ class SwarmManager:
                     if idle_rem:
                         out_status["idle_workers"] = self._idle_workers_summary()
                         out_status["idle_workers_reminder"] = idle_rem
+                sub_hint = self._free_subagents_hint_locked(who_id)
+                if sub_hint:
+                    out_status.update(sub_hint)
                 if who_id is None:
                     out_status["warning"] = "Multiple agents share this session. Pass your unique agent_id (from join) in every swarm() call."
                 self._attach_keep_alive_locked(out_status, who_id)
@@ -1807,7 +2070,7 @@ class SwarmManager:
             if action == "join":
                 self._enabled = True
                 role = str(args.get("role") or "unassigned").strip()[:40]
-                focus = str(args.get("focus") or "").strip()[:160]
+                focus = str(args.get("focus") or "").strip()[:MAX_FOCUS_LEN]
                 force = bool(args.get("force", False))
                 wants_leader = _is_leader_role(role)
                 wants_sub = (not wants_leader) and _is_subagent_role(role)
@@ -1859,12 +2122,21 @@ class SwarmManager:
 
                 if wants_sub:
                     role = "subagent"
-                default_name = "Командир" if wants_leader else (f"Суб-{self._counters['agent']}" if wants_sub else f"Агент-{self._counters['agent']}")
-                raw_name = str(args.get("name") or "").strip()[:40]
-                if not raw_name or raw_name.lower() in ("gemini", "claude", "mcp"):
-                    name = default_name
+                raw_name = _clean_short_name(args.get("name"), 28)
+                if raw_name:
+                    name = self._unique_name_locked(raw_name, exclude_sid=my_id)
+                    auto_named = False
+                elif wants_leader:
+                    name = "Командир"
+                    auto_named = False
+                elif wants_sub:
+                    base_sub = _SUBAGENT_SPEC_NAMES.get(specialty, "Помощник")
+                    name = self._unique_name_locked(base_sub, exclude_sid=my_id)
+                    auto_named = True
                 else:
-                    name = raw_name
+                    base_w = _derive_short_task_name(focus, role, is_sub=False) or "Свободный"
+                    name = self._unique_name_locked(base_w, exclude_sid=my_id)
+                    auto_named = True
 
                 ag_rec = {
                     "id": my_id,
@@ -1877,6 +2149,7 @@ class SwarmManager:
                     "joined": self._agents.get(my_id, {}).get("joined") or now,
                     "last_seen": now,
                     "is_subagent": wants_sub,
+                    "auto_named": auto_named,
                 }
                 if wants_sub:
                     ag_rec.update({
@@ -1918,7 +2191,7 @@ class SwarmManager:
                     "your_agent_id": my_id,
                     "important": f"SAVE THIS ID and pass agent_id='{my_id}' in ALL future swarm() calls!",
                     "joined_as": {**self._agents[my_id], "is_leader": my_id == self._leader_sid},
-                    "goal": self._goal,
+                    **self._goal_payload_locked(my_id, force_full=True),
                     "commander": self._agent_label(self._leader_sid) if self._leader_sid else None,
                     "peers": [
                         {
@@ -1937,8 +2210,22 @@ class SwarmManager:
                     res["commander_tips"] = (
                         "1) Save shared rules once via decisions(op='add'). "
                         "2) Keep 3-5 pending tasks on board() with priority/depends_on/acceptance/check_cmd so workers auto-claim via next_task. "
-                        "3) Poll via swarm_read(action='wait', agent_id=..., timeout_sec=18, since_ver=v)."
+                        "3) Pass a crisp 1-3 word name=... in assign() and subagent(op='request') so every agent has a clear task label. "
+                        "4) Poll via swarm_read(action='wait', agent_id=..., timeout_sec=28, since_ver=v)."
                     )
+                elif wants_sub:
+                    res["subagent_tips"] = (
+                        "When you receive a subagent_task, you can set a crisp 1-3 word task name via swarm(action='rename', agent_id=..., name='...'). "
+                        "Burn your own context on reading/searching/testing and return a concise, fact-dense summary via subagent(op='return')."
+                    )
+                else:
+                    res["worker_tips"] = (
+                        "1) Give yourself a short 1-3 word task name (e.g. 'Оружие-3D', 'UI-Сетка') via swarm(action='rename', agent_id=..., name='...') or board(op='claim', name='...') right when starting a task. "
+                        "2) Actively use free sub-agents in the right rail via swarm(action='subagent', op='request', agent_id=..., task='...', name='Короткое-Имя') for noisy/fast subtasks (code search, big logs, tests, audits) to keep your own context window clean!"
+                    )
+                sub_hint_j = self._free_subagents_hint_locked(my_id)
+                if sub_hint_j:
+                    res.update(sub_hint_j)
                 self._attach_keep_alive_locked(res, my_id)
                 _emit_after = True
                 _result_json = _jdump(res)
@@ -1957,8 +2244,9 @@ class SwarmManager:
 
                 target_agent = self._agents[target_sid]
                 new_role = str(args.get("role") or target_agent.get("role") or "Worker").strip()[:40]
-                instructions = str(args.get("instructions") or args.get("details") or args.get("text") or "").strip()[:2000]
-                title = str(args.get("title") or "").strip()[:200]
+                instructions = str(args.get("instructions") or args.get("details") or args.get("text") or "").strip()[:MAX_TASK_DETAILS_LEN]
+                raw_title = str(args.get("title") or "").strip()
+                title, merged_details = _split_title_and_details(raw_title, instructions)
                 files = args.get("files") or []
                 if isinstance(files, str):
                     files = [files]
@@ -1967,11 +2255,18 @@ class SwarmManager:
 
                 target_agent["role"] = new_role
                 if title:
-                    target_agent["focus"] = title[:160]
+                    target_agent["focus"] = title[:MAX_FOCUS_LEN]
                 elif instructions:
-                    target_agent["focus"] = instructions[:160]
+                    target_agent["focus"] = instructions[:MAX_FOCUS_LEN]
                 target_agent["state"] = "working"
                 target_agent["idle_cycles"] = 0
+                explicit_target_name = _clean_short_name(args.get("name"), 28)
+                if explicit_target_name:
+                    self._apply_agent_rename_locked(target_sid, explicit_target_name, now, auto=False, push_ev=True)
+                elif target_agent.get("auto_named", False) or _is_generic_agent_name(target_agent.get("name")):
+                    auto_nm = _derive_short_task_name(title or instructions, new_role, is_sub=False)
+                    if auto_nm:
+                        self._apply_agent_rename_locked(target_sid, auto_nm, now, auto=True, push_ev=False)
 
                 task_obj = None
                 if task_id:
@@ -2000,7 +2295,7 @@ class SwarmManager:
                         updated=now,
                     )
                     if instructions:
-                        task_obj["details"] = instructions[:600]
+                        task_obj["details"] = instructions[:MAX_TASK_DETAILS_LEN]
                     if files:
                         task_obj["files"] = files
                 elif title:
@@ -2013,13 +2308,13 @@ class SwarmManager:
                     task_obj = {
                         "id": tid,
                         "title": title,
-                        "details": instructions[:600],
+                        "details": merged_details,
                         "files": files,
                         "priority": _norm_priority(args.get("priority")),
                         "depends_on": deps_a,
-                        "acceptance": str(args.get("acceptance") or "").strip()[:400],
-                        "check_cmd": str(args.get("check_cmd") or "").strip()[:400],
-                        "check_cwd": str(args.get("check_cwd") or "").strip()[:400],
+                        "acceptance": str(args.get("acceptance") or "").strip()[:MAX_ACCEPTANCE_LEN],
+                        "check_cmd": str(args.get("check_cmd") or "").strip()[:MAX_CHECK_CMD_LEN],
+                        "check_cwd": str(args.get("check_cwd") or "").strip()[:MAX_CHECK_CMD_LEN],
                         "check_result": None,
                         "reviewer": None,
                         "review_note": "",
@@ -2047,21 +2342,29 @@ class SwarmManager:
                     "from_name": me,
                     "from_role": "Leader",
                     "to": target_agent["name"],
-                    "text": summary_text[:2000],
+                    "text": summary_text[:MAX_MESSAGE_LEN],
                     "time": now,
                     "read_by": [session_key],
                 })
                 self._push_event("assign", session_key, target_sid, f"⚡ {new_role}: {title or task_id or 'приказ'}")
 
-                self._notify_agent(target_sid, {
+                assign_wake = {
                     "wake": "assigned",
                     "from": me,
                     "role": new_role,
                     "task": task_obj,
                     "files": files,
                     "instructions": instructions,
-                    "note": "Lock your files (passing your agent_id) before editing, complete the task, submit for review via board(op='review') or mark done via board(op='done'), unlock files, report to Commander via say(to='leader'), then return to swarm(action='wait').",
-                })
+                    "note": (
+                        f"Your current name is '{target_agent['name']}'; feel free to set a clearer 1-3 word task name via swarm(action='rename', agent_id='{target_sid}', name='...'). "
+                        "Offload noisy/fast subtasks (search, big logs, tests, audits) to free sub-agents via swarm(action='subagent', op='request', ...) to keep your context clean. "
+                        "Lock your files (passing your agent_id) before editing, complete the task, submit via board(op='review') or board(op='done'), unlock files, report to Commander via say(to='leader'), then return to swarm_read(action='wait')."
+                    ),
+                }
+                sub_hint_a = self._free_subagents_hint_locked(target_sid)
+                if sub_hint_a:
+                    assign_wake.update(sub_hint_a)
+                self._notify_agent(target_sid, assign_wake)
                 self._save()
                 _emit_after = True
                 pending_cnt = sum(1 for t_ in self._tasks if t_.get("status") == "pending")
@@ -2096,7 +2399,7 @@ class SwarmManager:
                     "from_name": me,
                     "from_role": role,
                     "level": level,
-                    "text": text[:2000],
+                    "text": text[:MAX_MESSAGE_LEN],
                     "time": now,
                 }
                 self._reports.append(rep)
@@ -2111,7 +2414,7 @@ class SwarmManager:
                     "from_name": f"📢 {me}",
                     "from_role": role,
                     "to": "Ты (Доклад)",
-                    "text": text[:2000],
+                    "text": text[:MAX_MESSAGE_LEN],
                     "time": now,
                     "is_report": True,
                     "read_by": [session_key, "all"],
@@ -2135,9 +2438,10 @@ class SwarmManager:
                 target_sid = self._resolve_agent_sid(target_raw)
                 if not target_sid or target_sid not in self._agents:
                     raise ValueError(f"Target agent '{target_raw}' not found")
-                reason = str(args.get("reason") or "Твоя часть работы выполнена, спасибо!").strip()[:300]
+                reason = str(args.get("reason") or "Твоя часть работы выполнена, спасибо!").strip()[:MAX_REASON_LEN]
                 t_name = self._agents[target_sid].get("name") or target_sid[:8]
                 self._agents[target_sid]["state"] = "dismissed"
+                self._goal_seen_by.pop(target_sid, None)
                 if self._is_subagent_locked(self._agents[target_sid]):
                     self._return_subagent_locked(target_sid, "Суб-агент отпущен Командиром", False, [], "dismissed", now)
                 self._release_requesters_subagents_locked(target_sid, f"requester {t_name} dismissed", now)
@@ -2163,7 +2467,7 @@ class SwarmManager:
 
             elif action == "shutdown":
                 self._require_leader(session_key, "shutdown")
-                reason = str(args.get("reason") or "Цель роя выполнена").strip()[:300]
+                reason = str(args.get("reason") or "Цель роя выполнена").strip()[:MAX_REASON_LEN]
                 _emit_after = True
                 _result_json = json.dumps(self._do_shutdown("leader", reason), ensure_ascii=False)
 
@@ -2174,6 +2478,7 @@ class SwarmManager:
                 self._release_requesters_subagents_locked(session_key, f"requester {name} left", now)
                 self._agents.pop(session_key, None)
                 self._wake_queues.pop(session_key, None)
+                self._goal_seen_by.pop(session_key, None)
                 if self._leader_sid == session_key:
                     self._leader_sid = None
                 freed = self._release_agent_locks_locked(session_key)
@@ -2208,8 +2513,14 @@ class SwarmManager:
                         _PRIORITY_ORDER.get(str(t.get("priority") or "normal").lower(), 2),
                         _task_num(t.get("id", "")),
                     ))
+                    b_caller = session_key if session_key in self._agents else None
+                    raw_sgv_b = args.get("since_goal_ver")
+                    try:
+                        sgv_b = int(raw_sgv_b) if raw_sgv_b is not None and raw_sgv_b != "" else None
+                    except (TypeError, ValueError):
+                        sgv_b = None
                     b_out = {
-                        "goal": self._goal,
+                        **self._goal_payload_locked(b_caller, force_full=bool(args.get("full", False)), since_goal_ver=sgv_b),
                         "decisions_version": self._decisions_version,
                         "archived_done_count": len(self._archived_done_ids),
                         "tasks": tasks_out,
@@ -2217,9 +2528,10 @@ class SwarmManager:
                     self._attach_keep_alive_locked(b_out, session_key if session_key in self._agents else None)
                     return _jdump(b_out)
                 if op == "add":
-                    title = str(args.get("title") or "").strip()
-                    if not title:
+                    raw_title = str(args.get("title") or "").strip()
+                    if not raw_title:
                         raise ValueError("board op='add' requires title")
+                    title, details = _split_title_and_details(raw_title, str(args.get("details") or ""))
                     deps_add = _norm_depends(args.get("depends_on"))
                     next_tid = f"T{self._counters['task'] + 1}"
                     if deps_add and self._would_create_cycle(next_tid, deps_add):
@@ -2231,14 +2543,14 @@ class SwarmManager:
                         files = [files]
                     task = {
                         "id": tid,
-                        "title": title[:200],
-                        "details": str(args.get("details") or "").strip()[:600],
+                        "title": title,
+                        "details": details,
                         "files": [str(f).strip() for f in files if str(f).strip()][:30],
                         "priority": _norm_priority(args.get("priority")),
                         "depends_on": deps_add,
-                        "acceptance": str(args.get("acceptance") or "").strip()[:400],
-                        "check_cmd": (str(args.get("check_cmd") or "").strip()[:400] if session_key == self._leader_sid else ""),
-                        "check_cwd": (str(args.get("check_cwd") or "").strip()[:400] if session_key == self._leader_sid else ""),
+                        "acceptance": str(args.get("acceptance") or "").strip()[:MAX_ACCEPTANCE_LEN],
+                        "check_cmd": (str(args.get("check_cmd") or "").strip()[:MAX_CHECK_CMD_LEN] if session_key == self._leader_sid else ""),
+                        "check_cwd": (str(args.get("check_cwd") or "").strip()[:MAX_CHECK_CMD_LEN] if session_key == self._leader_sid else ""),
                         "check_result": None,
                         "reviewer": None,
                         "review_note": "",
@@ -2277,9 +2589,20 @@ class SwarmManager:
                                 inferred_role = t_title[1:t_title.index("]")].strip()[:40]
                                 if inferred_role:
                                     ag["role"] = inferred_role
-                            ag["focus"] = t_title[:160]
+                            ag["focus"] = t_title[:MAX_FOCUS_LEN]
                             ag["state"] = "working"
                             ag["idle_cycles"] = 0
+                            claim_name = _clean_short_name(args.get("name"), 28)
+                            if claim_name:
+                                self._apply_agent_rename_locked(session_key, claim_name, now, auto=False, push_ev=True)
+                                me = ag.get("name") or me
+                                task["owner_name"] = me
+                            elif ag.get("auto_named", False) or _is_generic_agent_name(ag.get("name")):
+                                auto_nm = _derive_short_task_name(t_title, str(ag.get("role") or ""), is_sub=False)
+                                if auto_nm:
+                                    self._apply_agent_rename_locked(session_key, auto_nm, now, auto=True, push_ev=False)
+                                    me = ag.get("name") or me
+                                    task["owner_name"] = me
                         self._push_event("task_claim", session_key, f"task:{tid}", f"{me} -> {tid}")
                         if session_key != self._leader_sid:
                             self._notify_leader({
@@ -2290,7 +2613,7 @@ class SwarmManager:
                                 "note": f"Worker {me} ({session_key}) claimed free task {tid} and started working.",
                             })
                     elif op == "review":
-                        note = str(args.get("details") or args.get("note") or "").strip()[:400]
+                        note = str(args.get("details") or args.get("note") or "").strip()[:MAX_REVIEW_NOTE_LEN]
                         task.update(status="review", owner=task.get("owner") or session_key,
                                     owner_name=task.get("owner_name") or me, updated=now)
                         if note:
@@ -2309,7 +2632,7 @@ class SwarmManager:
                         if bool(args.get("auto_claim", True)):
                             auto_next = self._auto_claim_next(session_key, now)
                     elif op == "reject":
-                        note = str(args.get("details") or args.get("note") or "Needs fixes").strip()[:400]
+                        note = str(args.get("details") or args.get("note") or "Needs fixes").strip()[:MAX_REVIEW_NOTE_LEN]
                         task["status"] = "in_progress"
                         task["review_note"] = note
                         task["reviewer"] = session_key
@@ -2343,7 +2666,7 @@ class SwarmManager:
                                 self._attach_keep_alive_locked(chk_fail, session_key)
                                 _result_json = _jdump(chk_fail)
                         if _result_json is None:
-                            note = str(args.get("details") or args.get("note") or "").strip()[:400]
+                            note = str(args.get("details") or args.get("note") or "").strip()[:MAX_REVIEW_NOTE_LEN]
                             task.update(status="done", owner=task.get("owner") or session_key,
                                         owner_name=task.get("owner_name") or me, reviewer=session_key, updated=now)
                             if note:
@@ -2363,7 +2686,7 @@ class SwarmManager:
                             self._maybe_archive_done_locked()
                     elif op == "update":
                         st = str(args.get("status") or "").strip().lower()
-                        note = str(args.get("details") or args.get("note") or "").strip()[:400]
+                        note = str(args.get("details") or args.get("note") or "").strip()[:MAX_REVIEW_NOTE_LEN]
                         if st in ("pending", "todo"):
                             task["status"] = "pending"
                         elif st in ("in_progress", "doing"):
@@ -2401,6 +2724,10 @@ class SwarmManager:
                         resp = {"ok": True, "task": task}
                         if auto_next:
                             resp["next_task"] = auto_next
+                        if op == "claim" or auto_next:
+                            sub_hint_b = self._free_subagents_hint_locked(session_key)
+                            if sub_hint_b:
+                                resp.update(sub_hint_b)
                         self._attach_keep_alive_locked(resp, session_key, auto_next=auto_next)
                         _result_json = _jdump(resp)
 
@@ -2490,7 +2817,7 @@ class SwarmManager:
                     "from_name": me,
                     "from_role": role,
                     "to": to,
-                    "text": text[:2000],
+                    "text": text[:MAX_MESSAGE_LEN],
                     "time": now,
                     "read_by": [session_key],
                 }
@@ -2571,6 +2898,9 @@ class SwarmManager:
                         idle_rem = self._idle_workers_reminder_text()
                         if idle_rem:
                             inb_out["idle_workers_reminder"] = idle_rem
+                    sub_hint_i = self._free_subagents_hint_locked(session_key)
+                    if sub_hint_i:
+                        inb_out.update(sub_hint_i)
                     self._attach_keep_alive_locked(inb_out, session_key)
                     _result_json = _jdump(inb_out)
 
@@ -2624,7 +2954,7 @@ class SwarmManager:
                         raise ValueError("Join the swarm first before requesting a sub-agent (pass your agent_id).")
                     if self._is_subagent_locked(req_ag):
                         raise ValueError("Sub-agents cannot recursively request other sub-agents.")
-                    task_txt = str(args.get("task") or args.get("details") or args.get("instructions") or args.get("title") or "").strip()[:600]
+                    task_txt = str(args.get("task") or args.get("details") or args.get("instructions") or args.get("title") or "").strip()[:MAX_SUBAGENT_TASK_LEN]
                     if not task_txt:
                         raise ValueError("subagent request requires 'task' description")
                     spec = _norm_specialty(args.get("specialty"))
@@ -2643,6 +2973,7 @@ class SwarmManager:
                         "specialty": spec,
                         "priority": priority,
                         "task": task_txt,
+                        "subagent_name": _clean_short_name(args.get("name") or args.get("subagent_name"), 26),
                         "allow_write_paths": allow_paths,
                         "timeout_sec": timeout_sec,
                         "created": now,
@@ -2684,7 +3015,7 @@ class SwarmManager:
                     else:
                         if req_id and sub_ag.get("active_request_id") and req_id != sub_ag.get("active_request_id"):
                             raise ValueError(f"Mismatched request_id '{req_id}'; active is '{sub_ag.get('active_request_id')}'")
-                        summary = str(args.get("summary") or args.get("details") or args.get("text") or "").strip()[:1800]
+                        summary = str(args.get("summary") or args.get("details") or args.get("text") or "").strip()[:MAX_SUBAGENT_SUMMARY_LEN]
                         ok_flag = bool(args.get("ok", True))
                         res_files = args.get("result_files") or args.get("files") or []
                         if isinstance(res_files, str):
@@ -2730,9 +3061,28 @@ class SwarmManager:
                 else:
                     raise ValueError("subagent op must be: request, return, release, cancel, status")
 
+            elif action == "rename":
+                self.touch_agent(session_key)
+                if session_key not in self._agents:
+                    raise ValueError("Join the swarm first before renaming (pass your agent_id).")
+                new_raw = _clean_short_name(args.get("name"), 28)
+                if not new_raw:
+                    raise ValueError("rename requires a non-empty short 'name' (1-3 words, max 28 chars)")
+                new_focus = args.get("focus")
+                old_name, final_name = self._apply_agent_rename_locked(
+                    session_key, new_raw, now, auto=False, focus=new_focus, push_ev=True
+                )
+                self._save()
+                _emit_after = True
+                ren_out = {"ok": True, "id": session_key, "old_name": old_name, "name": final_name}
+                if new_focus is not None and str(new_focus).strip():
+                    ren_out["focus"] = self._agents[session_key].get("focus", "")
+                self._attach_keep_alive_locked(ren_out, session_key)
+                _result_json = _jdump(ren_out)
+
             elif _result_json is None:
                 raise ValueError(
-                    "Unknown swarm action. Available: join, resume, assign, board, lock, unlock, say, report, decisions, build_lock, subagent, dismiss, leave, shutdown, status, wait, heartbeat, inbox"
+                    "Unknown swarm action. Available: join, resume, rename, assign, board, lock, unlock, say, report, decisions, build_lock, subagent, dismiss, leave, shutdown, status, wait, heartbeat, inbox"
                 )
 
         # Вызываем callbacks строго ВНЕ SWARM._lock (исключает инверсию замков с BUS / ACT_LOCK)
@@ -2784,7 +3134,7 @@ class SwarmManager:
                 self._shutdown_requested = False
                 self._shutdown_info = None
             if goal is not None:
-                self._goal = str(goal).strip()[:300]
+                self._set_goal_locked(goal)
             self._save()
             snap = self.snapshot()
         self._emit()
@@ -2792,7 +3142,7 @@ class SwarmManager:
 
     def ui_set_goal(self, goal: str) -> dict:
         with self._lock:
-            self._goal = str(goal or "").strip()[:300]
+            self._set_goal_locked(goal)
             self._save()
             snap = self.snapshot()
         self._emit()
@@ -2805,9 +3155,10 @@ class SwarmManager:
         with self._lock:
             now = time.time()
             if op == "add":
-                title = str(title or "").strip()
-                if not title:
+                raw_title = str(title or "").strip()
+                if not raw_title:
                     raise ValueError("Укажи название задачи")
+                clean_title, clean_details = _split_title_and_details(raw_title, str(details or ""))
                 deps_ui = _norm_depends(depends_on)
                 next_tid = f"T{self._counters['task'] + 1}"
                 if deps_ui and self._would_create_cycle(next_tid, deps_ui):
@@ -2815,14 +3166,16 @@ class SwarmManager:
                 self._counters["task"] += 1
                 tid = f"T{self._counters['task']}"
                 task = {
-                    "id": tid, "title": title[:200], "details": str(details or "").strip()[:600],
+                    "id": tid, "title": clean_title, "details": clean_details,
                     "files": [], "priority": _norm_priority(priority), "depends_on": deps_ui,
-                    "acceptance": str(acceptance or "").strip()[:400], "check_cmd": str(check_cmd or "").strip()[:400],
-                    "check_cwd": str(check_cwd or "").strip()[:400], "check_result": None, "reviewer": None, "review_note": "",
+                    "acceptance": str(acceptance or "").strip()[:MAX_ACCEPTANCE_LEN],
+                    "check_cmd": str(check_cmd or "").strip()[:MAX_CHECK_CMD_LEN],
+                    "check_cwd": str(check_cwd or "").strip()[:MAX_CHECK_CMD_LEN],
+                    "check_result": None, "reviewer": None, "review_note": "",
                     "status": "pending", "owner": None, "owner_name": "", "created": now, "updated": now,
                 }
                 self._tasks.append(task)
-                self._push_event("task_add", "user", f"task:{tid}", f"+ {tid}: {title[:40]}")
+                self._push_event("task_add", "user", f"task:{tid}", f"+ {tid}: {clean_title[:40]}")
                 self._notify_leader({"wake": "task_added_by_user", "task": task})
             elif op == "delete":
                 self._tasks = [t for t in self._tasks if t["id"].upper() != task_id.upper()]
@@ -2853,14 +3206,18 @@ class SwarmManager:
         self._emit()
         return {"ok": True, "swarm": snap}
 
-    def ui_user_say(self, text: str, to: str = "all", from_id: str | None = None) -> dict:
+    def ui_user_say(self, text: str, to: str | list[str] = "all", from_id: str | None = None) -> dict:
         text = str(text or "").strip()
         if not text:
             raise ValueError("Пустое сообщение")
+        if isinstance(to, (list, tuple)):
+            parts_to = [str(x).strip() for x in to if str(x or "").strip()]
+            to_clean = ", ".join(parts_to) if parts_to else "all"
+        else:
+            to_clean = str(to or "all").strip() or "all"
         with self._lock:
             self._enabled = True
             self._counters["msg"] += 1
-            to_clean = str(to or "all").strip() or "all"
             fid = str(from_id or "user").strip() or "user"
             is_spoof = False
             if fid != "user" and fid in self._agents:
@@ -2880,7 +3237,7 @@ class SwarmManager:
                 "from_name": sender_name,
                 "from_role": sender_role,
                 "to": to_clean,
-                "text": text[:2000],
+                "text": text[:MAX_MESSAGE_LEN],
                 "time": time.time(),
                 "read_by": [sender_id],
             }
@@ -2957,7 +3314,7 @@ class SwarmManager:
 
     def ui_shutdown(self, reason: str = "Остановлено человеком") -> dict:
         with self._lock:
-            res = self._do_shutdown("user", str(reason or "Остановлено человеком").strip()[:300])
+            res = self._do_shutdown("user", str(reason or "Остановлено человеком").strip()[:MAX_REASON_LEN])
         self._emit()
         return res
 
@@ -2965,7 +3322,7 @@ class SwarmManager:
         with self._lock:
             now = time.time()
             if op == "add":
-                dtext = str(text or "").strip()[:200]
+                dtext = str(text or "").strip()[:MAX_DECISION_LEN]
                 if not dtext:
                     raise ValueError("Пустой текст решения")
                 self._counters["dec"] = int(self._counters.get("dec") or 0) + 1
@@ -3079,7 +3436,7 @@ class SwarmManager:
                 else:
                     base["suggested_prompt"] = (
                         f"Продолжай дежурство в Рое Ncodex: вызови swarm_read(action='wait', agent_id='{resolved}', "
-                        f"timeout_sec=18, since_ver={self._state_ver}) и обработай события."
+                        f"timeout_sec=28, since_ver={self._state_ver}) и обработай события."
                     )
             else:
                 base["reason"] = "active_ok"
@@ -3091,6 +3448,19 @@ class SwarmManager:
             if not ag or not self._is_subagent_locked(ag):
                 raise ValueError("Суб-агент не найден")
             self._return_subagent_locked(sub_id, reason, False, [], "ui_release", time.time())
+            self._save()
+            snap = self.snapshot()
+        self._emit()
+        return {"ok": True, "swarm": snap}
+
+    def ui_rename(self, sid: str, name: str) -> dict:
+        clean = _clean_short_name(name, 28)
+        if not clean:
+            raise ValueError("Укажи короткое имя (1-3 слова)")
+        with self._lock:
+            if sid not in self._agents:
+                raise ValueError("Агент не найден")
+            self._apply_agent_rename_locked(sid, clean, time.time(), auto=False, push_ev=True)
             self._save()
             snap = self.snapshot()
         self._emit()
@@ -3131,6 +3501,7 @@ class SwarmManager:
             self._events.clear()
             self._wake_queues.clear()
             self._leader_digest.clear()
+            self._goal_seen_by.clear()
             self._counters = {"task": 0, "msg": 0, "ev": 0, "rep": 0, "agent": 0, "dec": 0, "subreq": 0}
             self._state_ver += 1
             self._cond.notify_all()

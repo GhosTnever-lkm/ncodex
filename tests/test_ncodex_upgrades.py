@@ -327,7 +327,7 @@ class TestNcodex20Features(unittest.TestCase):
         mcp = ncodex.McpServer()
         init_res = mcp.initialize({"protocolVersion": "2025-11-25", "clientInfo": {"name": "openai-mcp"}}, {"ip": "127.0.0.1", "internal": True})
         self.assertTrue(init_res["capabilities"]["tools"]["listChanged"])
-        self.assertLessEqual(len(init_res["instructions"]), 900)
+        self.assertLessEqual(len(init_res["instructions"]), 1100)
 
     def test_workspace_info_capabilities_map_and_ncodex_help(self) -> None:
         cfg = ncodex.load_config()
@@ -569,6 +569,174 @@ class TestSwarmSubagentsAndCoordination(unittest.TestCase):
         hlp = ncodex.tool_ncodex_help({"topic": "swarm"})
         self.assertIn("subagent", hlp)
         self.assertIn("allow_write_paths", hlp)
+
+    def test_swarm_large_goal_tasks_and_notes_not_truncated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sm = self._make_swarm(tmp)
+            # 1. Multi-line long goal (>300 chars) kept in full, workspace_hint stays compact
+            long_goal = "ЗАДАЧА: AEGIS BREACH\n" + ("План этапа разработки ядра и рендера. " * 70)
+            self.assertGreater(len(long_goal), 2000)
+            res_g = sm.ui_set_goal(long_goal)
+            self.assertEqual(res_g["swarm"]["goal"], long_goal.strip())
+            gv1 = res_g["swarm"]["goal_ver"]
+            # Re-saving identical goal must NOT bump goal_ver
+            res_g_same = sm.ui_set_goal(long_goal)
+            self.assertEqual(res_g_same["swarm"]["goal_ver"], gv1)
+
+            join_l = json.loads(sm.tool_swarm({"action": "join", "role": "leader", "name": "Cmd"}, "s1"))
+            self.assertEqual(join_l["goal"], long_goal.strip())
+            self.assertEqual(join_l["goal_ver"], gv1)
+            lid = join_l["your_agent_id"]
+
+            # After join delivered goal v1, compact status and board list must NOT resend full multi-KB goal
+            ver_before_read = sm._state_ver
+            st1 = json.loads(sm.tool_swarm({"action": "status", "agent_id": lid}, "s1"))
+            self.assertTrue(st1["goal_unchanged"])
+            self.assertNotIn("goal", st1)
+            self.assertEqual(st1["goal_ver"], gv1)
+            self.assertIn("AEGIS BREACH", st1["goal_preview"])
+            self.assertEqual(sm._state_ver, ver_before_read)  # read must NOT bump state_ver
+
+            bl1 = json.loads(sm.tool_swarm({"action": "board", "op": "list", "agent_id": lid}, "s1"))
+            self.assertTrue(bl1["goal_unchanged"])
+            self.assertNotIn("goal", bl1)
+            self.assertEqual(sm._state_ver, ver_before_read)
+
+            # full=true or resume ALWAYS returns full goal
+            st_full = json.loads(sm.tool_swarm({"action": "status", "agent_id": lid, "full": True}, "s1"))
+            self.assertEqual(st_full["goal"], long_goal.strip())
+            rs_full = json.loads(sm.tool_swarm({"action": "resume", "agent_id": lid}, "s1"))
+            self.assertEqual(rs_full["goal"], long_goal.strip())
+
+            # Updating goal bumps goal_ver -> next compact status automatically delivers NEW full goal once
+            long_goal_v2 = "ЗАДАЧА: AEGIS BREACH v2\n" + ("Обновлённое ТЗ проекта. " * 60)
+            res_g2 = sm.ui_set_goal(long_goal_v2)
+            gv2 = res_g2["swarm"]["goal_ver"]
+            self.assertGreater(gv2, gv1)
+            st2 = json.loads(sm.tool_swarm({"action": "status", "agent_id": lid}, "s1"))
+            self.assertEqual(st2["goal"], long_goal_v2.strip())
+            self.assertEqual(st2["goal_ver"], gv2)
+            st3 = json.loads(sm.tool_swarm({"action": "status", "agent_id": lid}, "s1"))
+            self.assertTrue(st3["goal_unchanged"])
+            self.assertNotIn("goal", st3)
+
+            # Explicit since_goal_ver older than current forces full goal delivery
+            st_old = json.loads(sm.tool_swarm({"action": "status", "agent_id": lid, "since_goal_ver": gv1}, "s1"))
+            self.assertEqual(st_old["goal"], long_goal_v2.strip())
+
+            # Anonymous/unjoined caller also receives full goal
+            st_anon = json.loads(sm.tool_swarm({"action": "status"}, "anon_sess"))
+            self.assertEqual(st_anon["goal"], long_goal_v2.strip())
+
+            # Restore v1 length check for workspace_hint
+            hint = sm.workspace_hint("s1")
+            self.assertIn("read full goal", hint)
+            self.assertLess(len(hint), 1000)
+            self.assertLess(len(hint), len(long_goal_v2))
+            wid = json.loads(sm.tool_swarm({"action": "join", "role": "Backend", "name": "W1"}, "s2"))["your_agent_id"]
+            sid = json.loads(sm.tool_swarm({"action": "join", "role": "subagent", "specialty": "qa", "name": "SubQA"}, "s3"))["your_agent_id"]
+
+            # 2. Long multi-line UI task auto-splits into clean title + full details (zero loss)
+            long_ui_task = "ЗАДАЧА ДЛЯ РОЯ: AEGIS BREACH\n" + ("Подробное описание подсистемы ИИ и физики. " * 40)
+            r_ut = sm.ui_task("add", title=long_ui_task)
+            t_ut = r_ut["swarm"]["tasks"][-1]
+            self.assertEqual(t_ut["title"], "ЗАДАЧА ДЛЯ РОЯ: AEGIS BREACH")
+            self.assertEqual(t_ut["details"], long_ui_task.strip())
+
+            # 3. Single-line >300 chars task cuts on word boundary and preserves full text in details
+            long_single = ("word " * 100).strip()
+            t_b = json.loads(sm.tool_swarm({"action": "board", "op": "add", "agent_id": lid, "title": long_single}, "s1"))["task"]
+            self.assertLessEqual(len(t_b["title"]), ncodex_swarm.MAX_TASK_TITLE_LEN)
+            self.assertTrue(t_b["title"].endswith("…"))
+            self.assertEqual(t_b["details"], long_single)
+
+            # 4. assign instructions >600 chars preserved in full inside task["details"]
+            long_instr = "SPEC:\n" + ("Детальные инструкции для исполнителя. " * 60)
+            a_out = json.loads(sm.tool_swarm({
+                "action": "assign", "agent_id": lid, "target": wid,
+                "role": "Backend", "title": "Core Loop", "instructions": long_instr,
+            }, "s1"))
+            self.assertEqual(a_out["task"]["details"], long_instr.strip())
+
+            # 5. review note >400 chars, decision >200 chars, say >2000 chars, subagent task/summary >500/1800
+            long_note = "ИТОГ: " + ("проверен модуль " * 80)
+            rv = json.loads(sm.tool_swarm({"action": "board", "op": "review", "agent_id": wid, "task_id": a_out["task"]["id"], "details": long_note}, "s2"))
+            self.assertEqual(rv["task"]["result"], long_note.strip())
+
+            long_dec = "ПРАВИЛО: " + ("не менять публичный API " * 25)
+            dc = sm.ui_decision("add", text=long_dec)
+            self.assertEqual(dc["swarm"]["decisions"][-1]["text"], long_dec.strip())
+
+            long_msg = "ОТЧЁТ: " + ("строка лога проверки " * 180)
+            sm.ui_user_say(long_msg, to="all")
+            self.assertEqual(sm.snapshot()["messages"][-1]["text"], long_msg.strip())
+
+            long_sub_task = "ПРОВЕРЬ: " + ("сценарий нагрузочного теста " * 50)
+            sr = json.loads(sm.tool_swarm({"action": "subagent", "op": "request", "agent_id": wid, "task": long_sub_task}, "s2"))
+            self.assertEqual(sm.snapshot()["agents"][-1]["subagent_task"], long_sub_task.strip())
+            long_sub_sum = "ВЫВОД: " + ("результат проверки строки " * 120)
+            sm.tool_swarm({"action": "subagent", "op": "return", "agent_id": sid, "request_id": sr["request_id"], "summary": long_sub_sum}, "s3")
+            # Confirm wake event delivered full summary
+            w_ev = json.loads(sm.tool_swarm({"action": "inbox", "agent_id": wid}, "s2"))
+            sub_res_ev = next(e for e in w_ev["events"] if e.get("wake") == "subagent_result")
+            self.assertEqual(sub_res_ev["summary"], long_sub_sum.strip())
+
+    def test_swarm_v3_rename_multito_batch_seq_sculta_and_js_sanity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sm = self._make_swarm(tmp)
+            lid = json.loads(sm.tool_swarm({"action": "join", "role": "leader", "name": "Cmd"}, "s1"))["your_agent_id"]
+            w1 = json.loads(sm.tool_swarm({"action": "join", "role": "Backend", "name": "W1"}, "s2"))["your_agent_id"]
+            w2 = json.loads(sm.tool_swarm({"action": "join", "role": "UI", "name": "W2"}, "s3"))["your_agent_id"]
+
+            # Rename via MCP and UI
+            r1 = json.loads(sm.tool_swarm({"action": "rename", "agent_id": w1, "name": "Физика-Ядра", "focus": "collisions"}, "s2"))
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["name"], "Физика-Ядра")
+            r2 = sm.ui_rename(w2, "UI-Сетка")
+            self.assertTrue(r2["ok"])
+            names_by_id = {a["id"]: a["name"] for a in r2["swarm"]["agents"]}
+            self.assertEqual(names_by_id[w2], "UI-Сетка")
+
+            # Multi-recipient say via list
+            sm.ui_user_say("Sync check", to=[w1, w2])
+            self.assertEqual(sm.snapshot()["messages"][-1]["to"], f"{w1}, {w2}")
+
+        # Sequential batch_run stops on error
+        cfg = ncodex.load_config()
+        ncodex.init_runtime(cfg)
+        b_res = json.loads(ncodex.tool_batch_run({
+            "sequential": True,
+            "stop_on_error": True,
+            "calls": [
+                {"tool": "workspace_info", "args": {}},
+                {"tool": "read_file", "args": {"path": str(APP_DIR / "__nonexistent_ncodex_file__.txt")}},
+                {"tool": "workspace_info", "args": {}},
+            ],
+        }))
+        self.assertEqual(b_res["mode"], "sequential")
+        self.assertEqual(b_res["skipped_count"], 1)
+        self.assertEqual(len(b_res["results"]), 2)
+        self.assertFalse(b_res["results"][1]["ok"])
+
+        # Sculta session history & transactions
+        sess = ncodex_sculta._ScultaSession()
+        sess.record_eval("box(1,1,1)")
+        sess.record_tx("checkpoint", "cp1")
+        sess.record_eval("sphere(2)")
+        self.assertIn("sphere(2)", sess.get_active_script())
+        sess.record_tx("rollback", "cp1")
+        self.assertNotIn("sphere(2)", sess.get_active_script())
+        self.assertIn("box(1,1,1)", sess.get_active_script())
+        sess.record_tx("undo")
+        self.assertEqual(sess.get_active_script(), "")
+        sess.record_eval("cyl(1,2)")
+        sess.record_tx("reset")
+        self.assertEqual(sess.get_active_script(), "")
+
+        # Swarm JS regression check: no stale .modal-bg selector and _t is hoisted before first use
+        swarm_js = (APP_DIR / "ui" / "swarm.js").read_text(encoding="utf-8")
+        self.assertNotIn(".modal-bg", swarm_js)
+        self.assertLess(swarm_js.index("const _t ="), swarm_js.index("_t('swarm.say_to_all')"))
 
 
 if __name__ == "__main__":

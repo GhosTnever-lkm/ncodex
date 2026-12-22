@@ -1414,6 +1414,8 @@ function openDrawer(paneName) {
   S.drawerTab = paneName;
   const dr = $('#drawer');
   if (dr) dr.classList.remove('hidden');
+  const drRes = $('#drawer-resizer');
+  if (drRes) drRes.classList.remove('hidden');
   for (const b of $$('.dr-tab')) b.classList.toggle('active', b.dataset.drtab === paneName);
   for (const p of $$('.dr-pane')) p.classList.toggle('active', p.id === 'dr-' + paneName);
   for (const b of $$('[data-drawer]')) b.classList.toggle('active', b.dataset.drawer === paneName);
@@ -1434,6 +1436,8 @@ function closeDrawer() {
   S.drawerTab = null;
   const dr = $('#drawer');
   if (dr) dr.classList.add('hidden');
+  const drRes = $('#drawer-resizer');
+  if (drRes) drRes.classList.add('hidden');
   for (const b of $$('[data-drawer]')) b.classList.remove('active');
 }
 
@@ -1474,10 +1478,149 @@ function showTab(name) {
   scrLoop();
 }
 
+function initSplitResizers() {
+  const root = document.documentElement;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, Math.round(v)));
+
+  const applySwSide = px => {
+    const ws = document.querySelector('.swarm-workspace');
+    if (!ws) return;
+    const total = ws.clientWidth;
+    if (total > 520) {
+      const clamped = clamp(px, 260, total - 240);
+      root.style.setProperty('--sw-side-w', clamped + 'px');
+      return clamped;
+    }
+    root.style.setProperty('--sw-side-w', clamp(px, 260, 1200) + 'px');
+    return px;
+  };
+  const savedSw = parseInt(localStorage.getItem('ncodex-sw-side-w') || '', 10);
+  if (savedSw >= 260) applySwSide(savedSw);
+
+  const savedSb = parseInt(localStorage.getItem('ncodex-sb-w') || '', 10);
+  if (savedSb >= 160 && savedSb <= 360) root.style.setProperty('--sb-w', savedSb + 'px');
+
+  const savedDrW = parseInt(localStorage.getItem('ncodex-dr-w') || '', 10);
+  if (savedDrW >= 260) root.style.setProperty('--dr-w', savedDrW + 'px');
+
+  const savedDrH = parseInt(localStorage.getItem('ncodex-dr-h') || '', 10);
+  if (savedDrH >= 140) root.style.setProperty('--dr-h', savedDrH + 'px');
+
+  function bindHandle(el, opts) {
+    if (!el) return;
+    el.addEventListener('dblclick', () => {
+      opts.onReset();
+    });
+    el.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const axis = opts.getAxis ? opts.getAxis() : 'x';
+      el.classList.add('dragging');
+      document.body.classList.add('is-resizing', axis === 'y' ? 'is-resizing-y' : 'is-resizing-x');
+      el.setPointerCapture(e.pointerId);
+      const startPos = axis === 'y' ? e.clientY : e.clientX;
+      const startVal = opts.getStart(axis);
+      let lastVal = startVal;
+
+      const onMove = ev => {
+        const curPos = axis === 'y' ? ev.clientY : ev.clientX;
+        const delta = curPos - startPos;
+        lastVal = opts.onDrag(startVal, delta, axis);
+      };
+      const onUp = () => {
+        el.classList.remove('dragging');
+        document.body.classList.remove('is-resizing', 'is-resizing-x', 'is-resizing-y');
+        el.removeEventListener('pointermove', onMove);
+        el.removeEventListener('pointerup', onUp);
+        el.removeEventListener('pointercancel', onUp);
+        if (opts.onEnd) opts.onEnd(lastVal, axis);
+      };
+      el.addEventListener('pointermove', onMove);
+      el.addEventListener('pointerup', onUp);
+      el.addEventListener('pointercancel', onUp);
+    });
+  }
+
+  // 1. Swarm 3D Graph <-> Chat/Tasks/Team/Decisions
+  bindHandle($('#sw-resizer'), {
+    getStart: () => {
+      const side = document.querySelector('.sw-side');
+      return side ? side.getBoundingClientRect().width : 420;
+    },
+    onDrag: (startW, dx) => applySwSide(startW - dx),
+    onEnd: v => { if (v >= 260) localStorage.setItem('ncodex-sw-side-w', String(Math.round(v))); },
+    onReset: () => {
+      root.style.removeProperty('--sw-side-w');
+      localStorage.removeItem('ncodex-sw-side-w');
+    },
+  });
+
+  // 2. Left Sidebar
+  bindHandle($('#sb-resizer'), {
+    getStart: () => {
+      const sb = $('#sidebar');
+      return sb ? sb.getBoundingClientRect().width : 212;
+    },
+    onDrag: (startW, dx) => {
+      const w = clamp(startW + dx, 160, 360);
+      root.style.setProperty('--sb-w', w + 'px');
+      return w;
+    },
+    onEnd: v => { if (v >= 160) localStorage.setItem('ncodex-sb-w', String(Math.round(v))); },
+    onReset: () => {
+      root.style.removeProperty('--sb-w');
+      localStorage.removeItem('ncodex-sb-w');
+    },
+  });
+
+  // 3. Inspector Drawer (bottom or right)
+  bindHandle($('#drawer-resizer'), {
+    getAxis: () => (S.drawerDock === 'right' ? 'x' : 'y'),
+    getStart: axis => {
+      const dr = $('#drawer');
+      if (!dr) return axis === 'x' ? 430 : 260;
+      const r = dr.getBoundingClientRect();
+      return axis === 'x' ? r.width : r.height;
+    },
+    onDrag: (startV, d, axis) => {
+      const sw = $('#stage-wrap');
+      if (axis === 'x') {
+        const maxW = sw ? Math.max(320, Math.round(sw.clientWidth * 0.78)) : 900;
+        const w = clamp(startV - d, 260, maxW);
+        root.style.setProperty('--dr-w', w + 'px');
+        return w;
+      }
+      const maxH = sw ? Math.max(220, Math.round(sw.clientHeight * 0.82)) : 600;
+      const h = clamp(startV - d, 140, maxH);
+      root.style.setProperty('--dr-h', h + 'px');
+      return h;
+    },
+    onEnd: (v, axis) => {
+      if (axis === 'x' && v >= 260) localStorage.setItem('ncodex-dr-w', String(Math.round(v)));
+      if (axis === 'y' && v >= 140) localStorage.setItem('ncodex-dr-h', String(Math.round(v)));
+    },
+    onReset: () => {
+      if (S.drawerDock === 'right') {
+        root.style.removeProperty('--dr-w');
+        localStorage.removeItem('ncodex-dr-w');
+      } else {
+        root.style.removeProperty('--dr-h');
+        localStorage.removeItem('ncodex-dr-h');
+      }
+    },
+  });
+
+  window.addEventListener('resize', () => {
+    const cur = parseInt(localStorage.getItem('ncodex-sw-side-w') || '', 10);
+    if (cur >= 260) applySwSide(cur);
+  });
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   applyTheme();
   if (localStorage.getItem('ncodex-sb-mini') === '1') $('#shell').classList.add('sb-mini');
   setDrawerDock(localStorage.getItem('ncodex-drawer-dock') || 'bottom');
+  initSplitResizers();
 
   const sbBtn = $('#sb-collapse');
   if (sbBtn) sbBtn.addEventListener('click', () => {

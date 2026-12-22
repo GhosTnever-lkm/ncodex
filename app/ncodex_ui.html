@@ -75,6 +75,7 @@
       <button class="btn pause-btn" id="btn-pause" type="button" title="Stop active commands and pause AI calls" data-i18n="nav.pause" data-i18n-title="nav.pause_title">⏸ Stop / Pause</button>
     </div>
   </aside>
+  <div class="split-handle split-v sb-resizer" id="sb-resizer" role="separator" aria-orientation="vertical" title="Потяни, чтобы изменить ширину меню (двойной клик - сбросить)"></div>
 
   <div id="workspace">
     <div id="conn-banner" class="hidden"></div>
@@ -98,6 +99,9 @@
                 <button class="pop-item" id="s3d-reset" type="button" data-i18n="swarm.reset_view">Reset view</button>
                 <button class="pop-item" id="s3d-demo" type="button" data-i18n="swarm.demo">Demo Swarm</button>
                 <div class="pop-sep"></div>
+                <button class="pop-item on" id="sw-sound-toggle" type="button" title="Мягкий звуковой сигнал при need_human или завершении Роя">🔔 Звук уведомлений</button>
+                <button class="pop-item" id="sw-export-md" type="button" title="Скачать итог сессии Роя в Markdown">📄 Экспорт отчёта (.md)</button>
+                <div class="pop-sep"></div>
                 <button class="pop-item danger" id="sw-reset" type="button" data-i18n="swarm.clear_all">Clear Swarm</button>
               </div>
             </div>
@@ -106,7 +110,8 @@
           <div class="swarm-workspace">
             <div class="sw-main">
               <div class="sw-goal-bar">
-                <input id="sw-goal" type="text" placeholder="🎯 Swarm goal…" title="Shared Swarm goal" data-i18n-placeholder="swarm.goal_ph" data-i18n-title="swarm.goal_title">
+                <textarea id="sw-goal" rows="1" placeholder="🎯 Swarm goal…" title="Shared Swarm goal (Shift+Enter — новая строка, ⤢ — полный текст)" data-i18n-placeholder="swarm.goal_ph" data-i18n-title="swarm.goal_title"></textarea>
+                <button class="btn sm icon-only ghost-b" id="sw-goal-expand" type="button" title="Открыть / редактировать полную цель роя" aria-label="Full goal">⤢</button>
                 <button class="btn sm" id="sw-goal-save" type="button" data-i18n="common.save">Save</button>
                 <span class="sw-bar-sep"></span>
                 <button class="btn sm primary" id="sw-copy-leader" type="button" title="Copy Commander prompt" data-i18n="swarm.copy_leader" data-i18n-title="swarm.copy_leader_title">👑 Commander</button>
@@ -127,6 +132,8 @@
               </div>
             </div>
 
+            <div class="split-handle split-v sw-resizer" id="sw-resizer" role="separator" aria-orientation="vertical" title="Потяни, чтобы изменить ширину панели (двойной клик - сбросить)"></div>
+
             <div class="sw-side">
               <div class="sw-side-tabs" role="tablist">
                 <button class="sw-stab active" type="button" data-swtab="chat"><span data-i18n="swarm.tab_chat">💬 Chat</span> <span class="sw-tcnt" id="sw-msgs-cnt">0</span></button>
@@ -136,14 +143,28 @@
               </div>
 
               <div class="sw-side-pane" data-swpane="chat">
+                <div class="sw-chat-bar">
+                  <div class="sw-cf-pills" id="sw-chat-filters">
+                    <button class="sw-cf-pill active" type="button" data-cfilter="all">Все</button>
+                    <button class="sw-cf-pill" type="button" data-cfilter="me">Мне</button>
+                    <button class="sw-cf-pill" type="button" data-cfilter="reports">Доклады</button>
+                  </div>
+                  <input id="sw-chat-search" type="search" placeholder="Поиск…" autocomplete="off" title="Фильтр сообщений чата Роя">
+                </div>
                 <div class="swarm-chat" id="sw-chat"></div>
                 <div class="sw-chat-foot">
                   <div class="swarm-row sw-chat-sel">
                     <select id="sw-say-as" title="Send message as" data-i18n-title="swarm.say_from_title"><option value="user" data-i18n="swarm.say_from_user">From: You</option></select>
-                    <select id="sw-say-to" title="Recipient in Swarm" data-i18n-title="swarm.say_to_title"><option value="all" data-i18n="swarm.say_to_all">Everyone</option></select>
+                    <div class="sw-to-wrap" id="sw-to-wrap">
+                      <button class="sw-to-btn" id="sw-to-btn" type="button" title="Получатели в Рое (можно выбрать нескольких галочками)" aria-haspopup="listbox" aria-expanded="false">
+                        <span class="sw-to-label" id="sw-to-label" data-i18n="swarm.say_to_all">Everyone</span>
+                        <span class="sw-to-caret">▾</span>
+                      </button>
+                      <div class="sw-to-menu hidden" id="sw-to-menu" role="listbox" aria-multiselectable="true"></div>
+                    </div>
                   </div>
                   <div class="swarm-row">
-                    <input id="sw-say-in" type="text" placeholder="Command or message for the Swarm…" style="flex:1;min-width:120px" data-i18n-placeholder="swarm.say_ph">
+                    <textarea id="sw-say-in" class="sw-inline-ta" rows="1" placeholder="Command or message for the Swarm…" style="flex:1;min-width:120px" data-i18n-placeholder="swarm.say_ph"></textarea>
                     <button class="btn sm primary" id="sw-say-btn" type="button" data-i18n="swarm.say_send">Send</button>
                   </div>
                 </div>
@@ -161,11 +182,12 @@
                     <option value="critical" data-i18n="swarm.pri_critical">Critical</option>
                     <option value="low" data-i18n="swarm.pri_low">Low</option>
                   </select>
-                  <input id="sw-task-in" type="text" placeholder="New task (e.g. [QA] Verify…)" style="flex:1;min-width:90px" data-i18n-placeholder="swarm.task_in_ph">
+                  <textarea id="sw-task-in" class="sw-inline-ta" rows="1" placeholder="New task (e.g. [QA] Verify…)" style="flex:1;min-width:90px" data-i18n-placeholder="swarm.task_in_ph"></textarea>
                   <button class="btn sm primary" id="sw-task-add" type="button">+</button>
                 </div>
                 <details class="sw-extra-opts">
                   <summary data-i18n="swarm.task_extra">Dependencies &amp; check_cmd</summary>
+                  <textarea id="sw-task-details" rows="3" placeholder="Подробное ТЗ / описание (до 12 000 символов; длинный текст из поля выше переносится сюда автоматически)" style="width:100%;margin-top:6px"></textarea>
                   <div class="swarm-row" style="margin-top:6px">
                     <input id="sw-task-deps" type="text" placeholder="depends_on (T1, T2)" style="width:135px" data-i18n-placeholder="swarm.task_deps_ph">
                     <input id="sw-task-chk" type="text" placeholder="check_cmd (optional)" style="flex:1;min-width:110px" data-i18n-placeholder="swarm.task_chk_ph">
@@ -185,7 +207,7 @@
 
               <div class="sw-side-pane hidden" data-swpane="decisions">
                 <div class="swarm-row">
-                  <input id="sw-dec-in" type="text" placeholder="Shared rule for all agents…" style="flex:1" data-i18n-placeholder="swarm.dec_ph">
+                  <textarea id="sw-dec-in" class="sw-inline-ta" rows="1" placeholder="Shared rule for all agents…" style="flex:1" data-i18n-placeholder="swarm.dec_ph"></textarea>
                   <button class="btn sm primary" id="sw-dec-add" type="button">+</button>
                 </div>
                 <div class="swarm-list stretch-list" id="sw-decisions"></div>
@@ -286,6 +308,7 @@
       </main>
 
       <!-- COLLAPSIBLE DRAWER (Changes / Jobs / Log) -->
+      <div class="split-handle drawer-resizer hidden" id="drawer-resizer" role="separator" title="Потяни, чтобы изменить размер панели (двойной клик - сбросить)"></div>
       <aside id="drawer" class="hidden dock-bottom" aria-label="Inspector" data-i18n-aria="drawer.aria">
         <div class="drawer-head">
           <div class="drawer-tabs">

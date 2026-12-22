@@ -2,6 +2,7 @@
 
 // ── Рой агентов (Swarm UI + отдельная 3D-паутина роя) ──
 const SWARM_UI = (() => {
+  const _t = (k, v, fb) => window.I18N ? window.I18N.t(k, v, fb) : (fb || k);
   let state = {enabled: false, goal: '', agents: [], tasks: [], locks: [], build_lock: null, messages: [], reports: [], events: []};
   let demoMode = false;
   let lastEvId = 0;
@@ -21,6 +22,255 @@ const SWARM_UI = (() => {
   if (!['chat', 'tasks', 'members', 'decisions'].includes(sideTab)) sideTab = 'chat';
   let demoTimer = 0;
   let demoPhase = 0;
+  let selectedTo = new Set(['all']);
+  let lastAgentOpts = [];
+  let chatFilter = 'all';
+  let chatSearch = '';
+  let soundEnabled = localStorage.getItem('ncodex-sw-sound') !== '0';
+  let seenInit = false;
+  let lastNotifReportId = 0;
+  let lastShutdownSeen = false;
+  let downX = 0, downY = 0;
+
+  function playSoftChime() {
+    if (!soundEnabled) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      const ctx = new AC();
+      const now = ctx.currentTime;
+      const tone = (freq, start, dur, gain) => {
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, start);
+        g.gain.setValueAtTime(0.0001, start);
+        g.gain.exponentialRampToValueAtTime(gain, start + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+        osc.connect(g); g.connect(ctx.destination);
+        osc.start(start); osc.stop(start + dur + 0.02);
+      };
+      tone(587.33, now, 0.16, 0.07);
+      tone(880.0, now + 0.13, 0.26, 0.08);
+      setTimeout(() => { try { ctx.close(); } catch (_) {} }, 600);
+    } catch (_) {}
+  }
+
+  function notifyHuman(title, body) {
+    playSoftChime();
+    toast(title + (body ? ': ' + body.slice(0, 90) : ''));
+    try {
+      if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
+        new Notification(title, {body: String(body || '').slice(0, 180)});
+      }
+    } catch (_) {}
+  }
+
+  function replyToAgent(agentId) {
+    if (!agentId || agentId === 'user') return;
+    selectedTo = new Set([agentId]);
+    renderToMenu();
+    updateToTriggerLabel();
+    applySideTab('chat');
+    const inp = $('#sw-say-in');
+    if (inp) { inp.focus(); }
+  }
+
+  function openAgentModal(agentId) {
+    const a = (state.agents || []).find(x => x.id === agentId);
+    if (!a) return;
+    const isSub = !!(a.is_subagent || String(a.role || '').toLowerCase() === 'subagent');
+    const isLeader = !!a.is_leader || a.id === state.leader_sid;
+    const busySub = isSub && a.subagent_state === 'assigned';
+    const agLocks = (state.locks || []).filter(lk => lk.owner === a.id || lk.owner_name === a.name);
+    const agTasks = (state.tasks || []).filter(t => t.owner === a.id && t.status !== 'done');
+
+    const nameIn = h('input', {type: 'text', value: a.name || a.id, maxlength: 28, placeholder: 'Короткое имя (1-3 слова)'});
+    const saveRename = () => {
+      const nv = (nameIn.value || '').trim();
+      if (!nv || demoMode) return;
+      api('/api/swarm/rename', {sid: a.id, name: nv}).then(r => {
+        sync(r.swarm);
+        toast(`Имя обновлено: ${nv}`);
+      }).catch(e => toast(e.message, true));
+    };
+    nameIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); saveRename(); } });
+
+    const body = h('div', {class: 'sw-node-card'},
+      h('div', {class: 'sw-node-meta'},
+        h('div', {}, h('b', {text: 'Роль: '}), h('span', {text: isLeader ? '👑 Командир' : (isSub ? `🧩 Суб-агент (${a.specialty || 'general'})` : (a.role || 'Исполнитель'))})),
+        h('div', {}, h('b', {text: 'Статус: '}), h('span', {text: isSub ? (busySub ? `помогает ${a.assigned_to_name || a.assigned_to}` : 'свободен в пуле') : (a.state || 'working')})),
+        (a.subagent_task || a.focus) ? h('div', {}, h('b', {text: 'Текущая работа: '}), h('span', {text: a.subagent_task || a.focus})) : null,
+        agTasks.length ? h('div', {}, h('b', {text: 'Активные задачи: '}), h('span', {text: agTasks.map(t => `${t.id} (${t.title})`).join('; ')})) : null
+      ),
+      !demoMode ? h('div', {class: 'sw-node-row'},
+        nameIn,
+        h('button', {class: 'btn sm primary', type: 'button', text: 'Переименовать', onclick: saveRename})
+      ) : null,
+      agLocks.length ? h('div', {},
+        h('div', {class: 'small muted', style: 'margin-bottom:4px;font-weight:600', text: `🔒 Заблокировано файлов: ${agLocks.length}`}),
+        h('div', {class: 'sw-node-locks'}, ...agLocks.map(lk =>
+          h('div', {class: 'swarm-item'},
+            h('code', {style: 'overflow:hidden;text-overflow:ellipsis', text: lk.path}),
+            !demoMode ? h('button', {class: 'btn xs ghost', text: 'Снять', onclick: () => api('/api/swarm/unlock', {path: lk.path}).then(r => { sync(r.swarm); toast('Замок снят'); }).catch(e => toast(e.message, true))}) : null
+          )
+        ))
+      ) : null,
+      h('div', {class: 'sw-node-row', style: 'justify-content:flex-end;margin-top:4px'},
+        h('button', {class: 'btn sm primary', type: 'button', text: '💬 Написать', onclick: () => {
+          closeModal();
+          replyToAgent(a.id);
+        }}),
+        (!demoMode && busySub) ? h('button', {class: 'btn sm', type: 'button', text: '↩ Вернуть в пул', onclick: () => {
+          api('/api/swarm/subagent_release', {sid: a.id}).then(r => {
+            sync(r.swarm); toast('Суб-агент возвращён в пул');
+            closeModal();
+          }).catch(e => toast(e.message, true));
+        }}) : null,
+        (!demoMode && !isLeader && !isSub) ? h('button', {class: 'btn sm', type: 'button', text: '👑 Сделать Командиром', onclick: () => {
+          api('/api/swarm/leader', {sid: a.id}).then(r => {
+            sync(r.swarm); toast('Назначен Командиром');
+            closeModal();
+          }).catch(e => toast(e.message, true));
+        }}) : null,
+        !demoMode ? h('button', {class: 'btn sm danger', type: 'button', text: 'Остановить', onclick: () => {
+          api('/api/swarm/dismiss', {sid: a.id}).then(r => {
+            sync(r.swarm); toast('Агент остановлен');
+            closeModal();
+          }).catch(e => toast(e.message, true));
+        }}) : null
+      )
+    );
+    modal((isLeader ? '👑 ' : (isSub ? '🧩 ' : '🤖 ')) + (a.name || a.id), body);
+  }
+
+  function exportSwarmMarkdown() {
+    const d = state || {};
+    const now = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+    const lines = [
+      `# Отчёт сессии Роя Ncodex (${stamp})`,
+      '',
+      '## Цель',
+      (d.goal || '(не задана)').trim(),
+      '',
+      '## Команда',
+    ];
+    for (const a of (d.agents || [])) {
+      const icon = a.is_leader ? '👑' : (a.is_subagent ? '🧩' : '🤖');
+      const role = a.is_subagent ? `subagent:${a.specialty || 'general'}` : (a.role || 'Agent');
+      lines.push(`- ${icon} **${a.name || a.id}** (${role}, статус: ${a.state || 'working'})${a.focus ? ' - ' + a.focus : ''}`);
+    }
+    if (!(d.agents || []).length) lines.push('- (участников нет)');
+    lines.push('', '## Решения (Decisions)');
+    for (const dec of (d.decisions || [])) {
+      lines.push(`- **${dec.id || 'D'}**: ${dec.text}`);
+    }
+    if (!(d.decisions || []).length) lines.push('- (нет)');
+    lines.push('', '## Задачи');
+    for (const t of (d.tasks || [])) {
+      const mark = t.status === 'done' ? '[x]' : '[ ]';
+      lines.push(`- ${mark} **${t.id}** (${t.status || 'pending'}${t.owner_name ? ', ' + t.owner_name : ''}): ${t.title}`);
+      if (t.result) lines.push(`  - Итог: ${String(t.result).replace(/\n/g, ' ')}`);
+    }
+    if (!(d.tasks || []).length) lines.push('- (нет)');
+    if ((d.reports || []).length) {
+      lines.push('', '## Ключевые доклады');
+      for (const r of d.reports.slice(-20)) {
+        lines.push(`- **[${r.level || 'info'}] ${r.from_name || r.from_id || 'Agent'}**: ${r.text}`);
+      }
+    }
+    const blob = new Blob([lines.join('\n') + '\n'], {type: 'text/markdown;charset=utf-8'});
+    const url = URL.createObjectURL(blob);
+    const aEl = document.createElement('a');
+    aEl.href = url;
+    aEl.download = `ncodex-swarm-report-${stamp}.md`;
+    document.body.appendChild(aEl);
+    aEl.click();
+    aEl.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('Отчёт Роя сохранён в .md');
+  }
+
+  function updateToTriggerLabel() {
+    const lbl = $('#sw-to-label');
+    const btn = $('#sw-to-btn');
+    if (!lbl || !btn) return;
+    if (!selectedTo.size || selectedTo.has('all')) {
+      const allTxt = _t('swarm.say_to_all');
+      lbl.textContent = allTxt;
+      btn.title = 'Кому: ' + allTxt + ' (нажми, чтобы выбрать конкретных агентов галочками)';
+      return;
+    }
+    const optMap = new Map(lastAgentOpts.map(o => [o.id, o.label]));
+    const names = [...selectedTo].map(id => optMap.get(id) || id);
+    if (names.length <= 2) {
+      lbl.textContent = names.join(', ');
+    } else {
+      lbl.textContent = `Выбрано: ${names.length}`;
+    }
+    btn.title = 'Кому: ' + names.join(', ');
+  }
+
+  function renderToMenu() {
+    const menu = $('#sw-to-menu');
+    if (!menu) return;
+    const isAll = !selectedTo.size || selectedTo.has('all');
+    const mkRow = (id, label, roleHint, checked, onChange) => {
+      const cb = h('input', {type: 'checkbox'});
+      cb.checked = !!checked;
+      cb.addEventListener('change', () => onChange(cb.checked));
+      return h('label', {class: 'sw-to-opt' + (checked ? ' checked' : '')},
+        cb,
+        h('span', {class: 'sw-to-opt-name', text: label}),
+        roleHint ? h('span', {class: 'sw-to-opt-role', text: roleHint}) : null
+      );
+    };
+    const rows = [
+      mkRow('all', _t('swarm.say_to_all'), '@all', isAll, checked => {
+        if (checked) {
+          selectedTo = new Set(['all']);
+        } else if (lastAgentOpts.length) {
+          selectedTo = new Set([lastAgentOpts[0].id]);
+        } else {
+          selectedTo = new Set(['all']);
+        }
+        renderToMenu();
+        updateToTriggerLabel();
+      }),
+    ];
+    if (lastAgentOpts.length) {
+      rows.push(h('div', {class: 'sw-to-sep'}));
+      for (const o of lastAgentOpts) {
+        const isChk = !isAll && selectedTo.has(o.id);
+        rows.push(mkRow(o.id, o.label, o.roleHint, isChk, checked => {
+          if (checked) {
+            selectedTo.delete('all');
+            selectedTo.add(o.id);
+          } else {
+            selectedTo.delete(o.id);
+            if (!selectedTo.size) selectedTo = new Set(['all']);
+          }
+          renderToMenu();
+          updateToTriggerLabel();
+        }));
+      }
+    }
+    menu.replaceChildren(...rows);
+  }
+
+  function formatMsgTo(toStr) {
+    const raw = String(toStr || 'all').trim();
+    if (!raw || raw.toLowerCase() === 'all') return _t('swarm.say_to_all');
+    const byId = new Map((state.agents || []).map(a => [String(a.id || '').toLowerCase(), a.name || a.id]));
+    const parts = raw.split(/[;,]+/).map(s => s.trim()).filter(Boolean);
+    return parts.map(p => {
+      const low = p.replace(/^@/, '').toLowerCase();
+      if (low === 'all' || low === '*') return _t('swarm.say_to_all');
+      return byId.get(low) || p;
+    }).join(', ');
+  }
 
   function roleColor(role, name) {
     const r = (String(role || '') + ' ' + String(name || '')).toLowerCase();
@@ -1206,7 +1456,6 @@ const SWARM_UI = (() => {
       b.textContent = state.enabled ? (cnt || 'ON') : '';
       b.classList.toggle('hot', state.enabled);
     }
-    const _t = (k, v, fb) => window.I18N ? window.I18N.t(k, v, fb) : (fb || k);
     const dot = $('#s3d-dot'), stEl = $('#s3d-status'), tog = $('#sw-toggle'), apBtn = $('#sw-autopilot');
     if (dot) dot.className = 'pdot ' + (d.enabled ? 'on' : '');
     if (stEl) stEl.textContent = d.enabled
@@ -1274,13 +1523,17 @@ const SWARM_UI = (() => {
       agBox.replaceChildren(...(rows.length ? rows : [h('div', {class: 'small muted', text: _t('swarm.members_empty')})]));
     }
 
-    // Отправитель и получатели в чате роя (только активные, Командир сверху, без дублей имён)
-    const sel = $('#sw-say-to');
+    // Отправитель и получатели в чате роя (только активные, Командир сверху, суб-агенты внизу, мультивыбор галочками)
+    const toMenu = $('#sw-to-menu');
     const selAs = $('#sw-say-as');
-    if (sel || selAs) {
+    if (toMenu || selAs) {
       const liveSel = (state.agents || [])
         .filter(a => (a.state !== 'offline' && a.state !== 'dismissed') || a.id === state.leader_sid)
-        .sort((a, b) => (b.is_leader ? 1 : 0) - (a.is_leader ? 1 : 0) || String(a.id).localeCompare(String(b.id), undefined, {numeric: true}));
+        .sort((a, b) => {
+          const aLead = a.is_leader ? 2 : (a.is_subagent ? 0 : 1);
+          const bLead = b.is_leader ? 2 : (b.is_subagent ? 0 : 1);
+          return (bLead - aLead) || String(a.id).localeCompare(String(b.id), undefined, {numeric: true});
+        });
       const nameCounts = new Map();
       for (const a of liveSel) {
         const n = a.name || a.id;
@@ -1288,14 +1541,22 @@ const SWARM_UI = (() => {
       }
       const agentOpts = liveSel.map(a => {
         const base = a.name || a.id;
-        const label = (a.is_leader ? '👑 ' : '') + (nameCounts.get(base) > 1 ? `${base} (${a.id})` : base);
-        return {id: a.id, label};
+        const icon = a.is_leader ? '👑 ' : (a.is_subagent ? '🧩 ' : '');
+        const label = icon + (nameCounts.get(base) > 1 ? `${base} (${a.id})` : base);
+        const roleHint = a.is_leader ? 'Leader' : (a.is_subagent ? (a.specialty || 'sub') : (a.role && a.role !== 'unassigned' ? a.role : ''));
+        return {id: a.id, label, roleHint};
       });
-      if (sel) {
-        const cur = sel.value;
-        sel.replaceChildren(h('option', {value: 'all', text: _t('swarm.say_to_all')}),
-          ...agentOpts.map(o => h('option', {value: o.id, text: o.label})));
-        if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
+      lastAgentOpts = agentOpts;
+      const validIds = new Set(agentOpts.map(o => o.id));
+      if (!selectedTo.has('all')) {
+        for (const id of [...selectedTo]) {
+          if (!validIds.has(id)) selectedTo.delete(id);
+        }
+        if (!selectedTo.size) selectedTo = new Set(['all']);
+      }
+      if (toMenu) {
+        renderToMenu();
+        updateToTriggerLabel();
       }
       if (selAs) {
         const curAs = selAs.value || 'user';
@@ -1310,8 +1571,8 @@ const SWARM_UI = (() => {
     const decs = d.decisions || [];
     if ($('#sw-dec-ver')) $('#sw-dec-ver').textContent = 'v' + String(d.decisions_version || 0) + (decs.length ? ' · ' + decs.length : '');
     if (dBox) {
-      dBox.replaceChildren(...(decs.length ? decs.map(dec => h('div', {class: 'swarm-item'},
-        h('div', {style: 'flex:1'},
+      dBox.replaceChildren(...(decs.length ? decs.map(dec => h('div', {class: 'swarm-item', style: 'align-items:flex-start'},
+        h('div', {style: 'flex:1;min-width:0;overflow-wrap:anywhere;word-break:break-word;white-space:pre-wrap'},
           h('b', {text: (dec.id || 'D') + ' '}), h('span', {text: dec.text})),
         !demoMode ? h('button', {class: 'btn xs ghost', text: '×', title: 'Удалить правило', onclick: () => api('/api/swarm/decision', {op: 'delete', decision_id: dec.id}).then(r => sync(r.swarm)).catch(e => toast(e.message, true))}) : null
       )) : [h('div', {class: 'small muted', text: 'Пока пусто. Решения отсюда автоматически получают все новые агенты при join.'})]));
@@ -1331,13 +1592,20 @@ const SWARM_UI = (() => {
         const deps = (t.depends_on || []).length ? ' · ждёт: ' + t.depends_on.join(', ') : '';
         const chk = t.check_result ? ` · cmd rc=${t.check_result.rc}` : '';
         const meta = (t.owner_name ? ' · ' + t.owner_name : '') + deps + chk;
-        return h('div', {class: 'swarm-item'},
-          h('div', {style: 'flex:1'},
+        const detStr = String(t.details || '').trim();
+        const accStr = String(t.acceptance || '').trim();
+        const accPreview = accStr.length > 140 ? accStr.slice(0, 139) + '…' : accStr;
+        const hasMore = !!(detStr || t.result || t.review_note || t.check_cmd || (t.files && t.files.length) || accStr.length > 140);
+        const detPreview = detStr ? (detStr.length > 110 ? detStr.slice(0, 109).replace(/\s+/g, ' ') + '…' : detStr.replace(/\s+/g, ' ')) : '';
+        return h('div', {class: 'swarm-item sw-task-item'},
+          h('div', {class: 'sw-task-body', title: 'Нажми, чтобы открыть полный текст задачи', onclick: () => openTaskModal(t)},
             h('b', {text: t.id + ' '}),
             pri ? h('span', {class: 'swarm-pill ' + (t.priority === 'critical' ? 'in_progress' : 'pending'), text: pri, style: 'margin-right:4px'}) : null,
-            h('span', {text: t.title}),
+            h('span', {class: 'sw-task-title', text: t.title}),
             meta ? h('span', {class: 'small muted', text: meta}) : null,
-            t.acceptance ? h('div', {class: 'small muted', text: '✓ ' + t.acceptance}) : null),
+            detPreview ? h('div', {class: 'small muted', style: 'margin-top:3px', text: detPreview}) : null,
+            accPreview ? h('div', {class: 'small muted', style: 'margin-top:2px', text: '✓ ' + accPreview}) : null,
+            hasMore ? h('div', {class: 'sw-task-more', text: detStr ? `⤢ Подробнее (${detStr.length} симв.)` : '⤢ Подробнее'}) : null),
           h('span', {class: 'swarm-pill ' + (t.status || 'pending'), text: tStatusLabel(t.status)}),
           !demoMode ? h('button', {class: 'btn xs ghost', text: '✓', title: 'Переключить статус', onclick: () => api('/api/swarm/task', {op: 'toggle', task_id: t.id}).catch(e => toast(e.message, true))}) : null,
           !demoMode ? h('button', {class: 'btn xs ghost', text: '×', title: 'Удалить', onclick: () => api('/api/swarm/task', {op: 'delete', task_id: t.id}).catch(e => toast(e.message, true))}) : null
@@ -1370,9 +1638,10 @@ const SWARM_UI = (() => {
     const msgs = d.messages || [];
     if ($('#sw-msgs-cnt')) $('#sw-msgs-cnt').textContent = String(msgs.length);
     if (cBox) {
-      const msgSig = msgs.length
+      const qStr = chatSearch.trim().toLowerCase();
+      const msgSig = (msgs.length
         ? `${msgs.length}:${msgs[0].id || msgs[0].time}:${msgs[msgs.length - 1].id || msgs[msgs.length - 1].time}`
-        : '0';
+        : '0') + `|${chatFilter}|${qStr}`;
       if (cBox.dataset.msgSig !== msgSig) {
         const wasInited = cBox.dataset.inited === '1';
         const nearBottom = !wasInited || (cBox.scrollHeight - cBox.scrollTop - cBox.clientHeight) <= 60;
@@ -1384,10 +1653,10 @@ const SWARM_UI = (() => {
           if (/(^|[\s,(])(ты|user|owner|владелец|доклад)([\s,)]|$)/.test(toL)) return true;
           // Если сообщение явно адресовано лидеру или другому агенту — это НЕ ответ тебе
           if (toL && toL !== 'all') return false;
-          // Если ты только что написал конкретному агенту/лидеру и именно он ответил следующим сообщением в @all
+          // Если ты только что написал конкретному агенту/лидеру (или группе агентов) и он ответил следующим сообщением в @all
           if (idx > 0 && msgs[idx - 1] && msgs[idx - 1].from_id === 'user') {
-            const prevTo = String(msgs[idx - 1].to || '').trim().toLowerCase();
-            if (prevTo && prevTo !== 'all' && m.from_id && String(m.from_id).toLowerCase() === prevTo) return true;
+            const prevParts = String(msgs[idx - 1].to || '').toLowerCase().split(/[;,]+/).map(s => s.trim()).filter(Boolean);
+            if (prevParts.length && !prevParts.includes('all') && m.from_id && prevParts.includes(String(m.from_id).toLowerCase())) return true;
           }
           return false;
         };
@@ -1400,8 +1669,8 @@ const SWARM_UI = (() => {
             if (pm.from_id === 'user') {
               const dt = (m.time || 0) - (pm.time || 0);
               if (dt > 180) return false;
-              const pTo = String(pm.to || '').trim().toLowerCase();
-              if (!pTo || pTo === 'all' || pTo === fromL || (pTo === 'leader' && fromL.startsWith('leader'))) {
+              const pParts = String(pm.to || '').toLowerCase().split(/[;,]+/).map(s => s.trim()).filter(Boolean);
+              if (!pParts.length || pParts.includes('all') || pParts.includes(fromL) || (pParts.includes('leader') && fromL.startsWith('leader'))) {
                 return true;
               }
               return false;
@@ -1413,19 +1682,34 @@ const SWARM_UI = (() => {
           }
           return false;
         };
-        cBox.replaceChildren(...(msgs.length ? msgs.map((m, idx) => {
+        const cards = [];
+        for (let idx = 0; idx < msgs.length; idx++) {
+          const m = msgs[idx];
           const isOwner = m.from_id === 'user';
           const isReply = isReplyToUser(m, idx);
           const isReportCard = isReply && !!m.is_report && !isDirectAnswerToUser(m, idx);
+          if (chatFilter === 'me' && !isReply && !isOwner) continue;
+          if (chatFilter === 'reports' && !isReportCard) continue;
+          if (qStr) {
+            const hay = `${m.from_name || ''} ${m.from_role || ''} ${formatMsgTo(m.to)} ${m.text || ''}`.toLowerCase();
+            if (!hay.includes(qStr)) continue;
+          }
           const cls = 'swarm-msg' + (isOwner ? ' owner' : (isReply ? (' to-owner' + (isReportCard ? ' is-report' : '')) : ''));
           const headLeft = h('span', {},
             isReply ? h('span', {class: 'swarm-reply-badge', text: isReportCard ? 'ДОКЛАД ТЕБЕ' : 'ОТВЕТ ТЕБЕ'}) : null,
-            (m.from_name || '') + (m.from_role ? ' (' + m.from_role + ')' : '') + ' → ' + (m.to || 'all'));
-          return h('div', {class: cls},
-            h('div', {class: 'meta'}, headLeft, h('span', {text: hm(m.time)})),
-            h('div', {text: m.text})
+            (m.from_name || '') + (m.from_role ? ' (' + m.from_role + ')' : '') + ' → ' + formatMsgTo(m.to));
+          const canReply = !isOwner && m.from_id && m.from_id !== 'user';
+          const headRight = h('span', {class: 'sw-msg-right'},
+            canReply ? h('button', {class: 'sw-reply-btn', type: 'button', text: '↩', title: `Ответить ${m.from_name || m.from_id}`, onclick: () => replyToAgent(m.from_id)}) : null,
+            h('span', {text: hm(m.time)})
           );
-        }) : [h('div', {class: 'small muted', text: 'Здесь появится живая переписка агентов между собой и твои команды рою.'})]));
+          cards.push(h('div', {class: cls},
+            h('div', {class: 'meta'}, headLeft, headRight),
+            h('div', {text: m.text})
+          ));
+        }
+        const emptyTxt = msgs.length ? 'По фильтру сообщений не найдено.' : 'Здесь появится живая переписка агентов между собой и твои команды рою.';
+        cBox.replaceChildren(...(cards.length ? cards : [h('div', {class: 'small muted', text: emptyTxt})]));
         cBox.dataset.msgSig = msgSig;
         cBox.dataset.inited = '1';
         if (nearBottom) {
@@ -1450,6 +1734,28 @@ const SWARM_UI = (() => {
     if (next) state = next;
     if ((state.agents || []).length > 0) demoMode = false;
     updateBadgeOnly();
+    const reps = state.reports || [];
+    if (!seenInit) {
+      seenInit = true;
+      lastNotifReportId = reps.length ? Number(reps[reps.length - 1].id || reps.length) : 0;
+      lastShutdownSeen = !!state.shutdown;
+    } else {
+      for (const r of reps) {
+        const rid = Number(r.id || 0);
+        if (rid > lastNotifReportId) {
+          lastNotifReportId = rid;
+          if (r.level === 'need_human') {
+            notifyHuman('Рой ждёт твоего ответа', `${r.from_name || 'Командир'}: ${r.text || ''}`);
+          }
+        }
+      }
+      if (state.shutdown && !lastShutdownSeen) {
+        lastShutdownSeen = true;
+        notifyHuman('Рой завершил работу', (state.shutdown_info && state.shutdown_info.reason) || 'Цель выполнена');
+      } else if (!state.shutdown) {
+        lastShutdownSeen = false;
+      }
+    }
     for (const ev of (state.events || [])) {
       if (ev.id > lastEvId) {
         lastEvId = ev.id;
@@ -1478,6 +1784,95 @@ const SWARM_UI = (() => {
     }
   }
 
+  const SW_MAX_GOAL = 12000;
+
+  function openGoalModal() {
+    const goalIn = $('#sw-goal');
+    const curVal = (goalIn && goalIn.value) || state.goal || '';
+    const counter = h('div', {class: 'small muted', style: 'margin-top:6px'});
+    const ta = h('textarea', {
+      class: 'sw-modal-ta',
+      value: curVal,
+      maxlength: SW_MAX_GOAL,
+      placeholder: 'Подробная цель / ТЗ для Командира и всего Роя (до 12 000 символов)…',
+    });
+    const updCount = () => { counter.textContent = `${ta.value.length} / ${SW_MAX_GOAL} символов`; };
+    ta.addEventListener('input', updCount);
+    const saveGoal = () => {
+      const val = (ta.value || '').trim();
+      api('/api/swarm/goal', {goal: val}).then(r => {
+        if (goalIn) goalIn.value = (r.swarm && r.swarm.goal) || val;
+        sync(r.swarm);
+        closeModal();
+        toast('Цель роя сохранена');
+      }).catch(e => toast(e.message, true));
+    };
+    ta.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); saveGoal(); }
+    });
+    updCount();
+    modal('Цель роя (полный текст)', [ta, counter], [
+      h('button', {class: 'btn sm', text: 'Копировать', onclick: () => copyText(ta.value, 'Цель скопирована')}),
+      h('button', {class: 'btn sm', text: 'Отмена', onclick: () => closeModal()}),
+      h('button', {class: 'btn sm primary', text: 'Сохранить (Ctrl+Enter)', onclick: saveGoal}),
+    ]);
+    setTimeout(() => ta.focus(), 20);
+  }
+
+  function openTaskModal(t) {
+    if (!t) return;
+    const stMap = {done: 'готово', review: 'на проверке', in_progress: 'в работе', blocked: 'блок', pending: 'свободно'};
+    const metaParts = [
+      t.priority && t.priority !== 'normal' ? `Приоритет: ${t.priority.toUpperCase()}` : '',
+      `Статус: ${stMap[t.status] || t.status || 'свободно'}`,
+      t.owner_name ? `Исполнитель: ${t.owner_name}` : '',
+      (t.depends_on || []).length ? `Зависит от: ${t.depends_on.join(', ')}` : '',
+    ].filter(Boolean);
+    const body = [
+      metaParts.length ? h('div', {class: 'small muted', style: 'margin-bottom:8px', text: metaParts.join(' · ')}) : null,
+      h('div', {class: 'small muted', style: 'font-weight:600;margin-top:4px', text: 'Заголовок'}),
+      h('pre', {class: 'sw-task-full-pre', text: t.title || ''}),
+    ];
+    if (t.details) {
+      body.push(h('div', {class: 'small muted', style: 'font-weight:600;margin-top:10px', text: `Описание / ТЗ (${String(t.details).length} симв.)`}));
+      body.push(h('pre', {class: 'sw-task-full-pre', text: String(t.details)}));
+    }
+    if (t.acceptance) {
+      body.push(h('div', {class: 'small muted', style: 'font-weight:600;margin-top:10px', text: 'Критерии приёмки (acceptance)'}));
+      body.push(h('pre', {class: 'sw-task-full-pre', text: String(t.acceptance)}));
+    }
+    if ((t.files || []).length) {
+      body.push(h('div', {class: 'small muted', style: 'font-weight:600;margin-top:10px', text: 'Файлы'}));
+      body.push(h('pre', {class: 'sw-task-full-pre', text: t.files.join('\n')}));
+    }
+    if (t.check_cmd) {
+      body.push(h('div', {class: 'small muted', style: 'font-weight:600;margin-top:10px', text: 'check_cmd'}));
+      body.push(h('pre', {class: 'sw-task-full-pre', text: t.check_cmd + (t.check_cwd ? `\n(cwd: ${t.check_cwd})` : '')}));
+    }
+    if (t.check_result) {
+      body.push(h('div', {class: 'small muted', style: 'font-weight:600;margin-top:10px', text: `check_result (rc=${t.check_result.rc})`}));
+      body.push(h('pre', {class: 'sw-task-full-pre', text: String(t.check_result.tail || '')}));
+    }
+    if (t.result) {
+      body.push(h('div', {class: 'small muted', style: 'font-weight:600;margin-top:10px', text: 'Результат'}));
+      body.push(h('pre', {class: 'sw-task-full-pre', text: String(t.result)}));
+    }
+    if (t.review_note) {
+      body.push(h('div', {class: 'small muted', style: 'font-weight:600;margin-top:10px', text: 'Комментарий ревью'}));
+      body.push(h('pre', {class: 'sw-task-full-pre', text: String(t.review_note)}));
+    }
+    const copyPayload = [
+      `${t.id}: ${t.title || ''}`,
+      t.details ? `\n${t.details}` : '',
+      t.acceptance ? `\nAcceptance:\n${t.acceptance}` : '',
+      t.result ? `\nResult:\n${t.result}` : '',
+    ].filter(Boolean).join('\n');
+    modal(`Задача ${t.id || ''}`, body, [
+      h('button', {class: 'btn sm', text: 'Копировать', onclick: () => copyText(copyPayload, 'Текст задачи скопирован')}),
+      h('button', {class: 'btn sm primary', text: 'Закрыть', onclick: () => closeModal()}),
+    ]);
+  }
+
   async function openArchiveModal() {
     try {
       const data = await api('/api/swarm/archive?limit=100');
@@ -1491,9 +1886,9 @@ const SWARM_UI = (() => {
         body.push(h('div', {class: 'muted', text: 'Архив текущего забега пуст.'}));
       } else {
         body.push(h('div', {class: 'swarm-list', style: 'max-height:55vh'},
-          ...tasks.map(t => h('div', {class: 'swarm-item'},
-            h('div', {style: 'flex:1'},
-              h('b', {text: t.id + ' '}), h('span', {text: t.title || ''}),
+          ...tasks.map(t => h('div', {class: 'swarm-item sw-task-item'},
+            h('div', {class: 'sw-task-body', title: 'Нажми, чтобы открыть полный текст задачи', onclick: () => openTaskModal(t)},
+              h('b', {text: t.id + ' '}), h('span', {class: 'sw-task-title', text: t.title || ''}),
               h('div', {class: 'small muted', text: [
                 t.owner_name ? 'исп.: ' + t.owner_name : '',
                 t.reviewer ? 'ревью: ' + t.reviewer : '',
@@ -1515,8 +1910,8 @@ const SWARM_UI = (() => {
       '1. Старт: вызови workspace_info (живая карта всех инструментов/плагинов) и swarm(action="join", role="leader", name="Командир"). Запомни your_agent_id и передавай agent_id в каждом вызове. Подробная справка при необходимости: ncodex_help(topic="swarm").',
       '2. Общие правила: зафиксируй ключевые решения через swarm(action="decisions", op="add", agent_id=..., text="..."), чтобы каждый вошедший агент получил их автоматически.',
       '3. План и DAG-доска: разбей цель на независимые подзадачи и добавь через swarm(action="board", op="add", agent_id=..., title="[Роль] Название", details="ТЗ", files=[...], priority="high"|"normal", depends_on=["T1"], acceptance="критерии приёмки", check_cmd="команда проверки", check_cwd="..."). Держи 3–5 свободных задач в очереди для auto_claim.',
-      '4. Назначение и ревью: следи за командой через read-only swarm_read(action="status", agent_id=..., since_ver=v). При необходимости проси быструю разведку/тесты/ревью у пула суб-агентов: swarm(action="subagent", op="request", agent_id=..., task="...", specialty="scout|qa|reviewer|3d"). Закрывай review-задачи через board(op="done", task_id=...) или возвращай через board(op="reject", note="...").',
-      '5. Непрерывное дежурство (Keep-Alive): докладывай вехи в панель через swarm(action="report", ...). Всегда выполняй директиву `next` из ответа (обычно swarm_read(action="wait", agent_id=..., timeout_sec=18, since_ver=v)). После любой паузы восстанавливай контекст за 1 вызов: swarm(action="resume", agent_id=...). Не пиши финальный итог пользователю, пока цель не закрыта.',
+      '4. Назначение, имена и ревью: следи за командой через read-only swarm_read(action="status", agent_id=..., since_ver=v). При assign(...) задавай исполнителю короткое понятное имя (name="Оружие-3D" / "UI-Сетка"). Для быстрой разведки, чтения больших логов, тестов или ревью используй пул суб-агентов (чтобы не забивать свой контекст): swarm(action="subagent", op="request", agent_id=..., task="...", name="Поиск-Багов", specialty="scout|qa|reviewer|3d"). Закрывай review-задачи через board(op="done", task_id=...) или возвращай через board(op="reject", note="...").',
+      '5. Непрерывное дежурство (Keep-Alive): докладывай вехи в панель через swarm(action="report", ...). Всегда выполняй директиву `next` из ответа (обычно swarm_read(action="wait", agent_id=..., timeout_sec=28, since_ver=v)). После любой паузы восстанавливай контекст за 1 вызов: swarm(action="resume", agent_id=...). Не пиши финальный итог пользователю, пока цель не закрыта.',
       '6. Завершение: только когда всё проверено, вызови swarm(action="shutdown", agent_id=..., reason="Цель выполнена").'
     ].join('\n');
   }
@@ -1530,8 +1925,8 @@ const SWARM_UI = (() => {
       'Протокол Исполнителя (совместим с ChatGPT, Gemini, Claude):',
       '1. Вход: вызови workspace_info и swarm(action="join", role="unassigned"). Запомни your_agent_id (например ag-2) и передавай agent_id в каждом вызове swarm / swarm_read и инструментов правки. Прочитай decisions из ответа join.',
       '2. Связь: координируйся внутри Роя через swarm(action="say", agent_id=..., to="leader", text="...") — не уходи в основной чат к пользователю с промежуточными отчётами.',
-      '3. Получение задачи: проверь swarm_read(action="inbox", agent_id=..., since_ver=v). Если есть свободная незаблокированная pending-задача на доске — забери через swarm(action="board", op="claim", agent_id=..., task_id=...). Если задач пока нет — переходи к swarm_read(action="wait", agent_id=..., timeout_sec=18, since_ver=v).',
-      '4. Работа: перед правкой заблокируй файлы через swarm(action="lock", agent_id=..., paths=[...]), перед сборкой/тестами бери build_lock. Для быстрой разведки, тестов или ревью можешь запросить помощника из правого столбика: swarm(action="subagent", op="request", agent_id=..., task="...", specialty="scout|qa").',
+      '3. Получение задачи и короткое имя: проверь swarm_read(action="inbox", agent_id=..., since_ver=v). Забирая задачу через swarm(action="board", op="claim", agent_id=..., task_id=..., name="Короткое-Имя") или получив приказ от Командира, сразу поставь себе короткое понятное имя из 1-3 слов по сути задачи (например "Оружие-3D", "Физика", "UI-Сетка") через name=... или swarm(action="rename", agent_id=..., name="..."). Если задач пока нет - переходи к swarm_read(action="wait", agent_id=..., timeout_sec=28, since_ver=v).',
+      '4. Работа и разгрузка контекста через суб-агентов: перед правкой заблокируй файлы через swarm(action="lock", agent_id=..., paths=[...]), перед сборкой/тестами бери build_lock. ВАЖНО: активно используй свободных суб-агентов из правого столбика! Если нужно поискать по множеству файлов, прочитать длинные логи, прогнать тесты, проверить регрессии или сделать быструю проверку - отдай это суб-агенту: swarm(action="subagent", op="request", agent_id=..., task="...", name="Поиск-Логов", specialty="scout|qa|reviewer"). Суб-агент потратит СВОЙ контекст и вернёт тебе короткую готовую выжимку, а твой контекст останется чистым.',
       '5. Сдача и авто-продолжение: сдай задачу через swarm(action="board", op="review", agent_id=..., task_id=..., details="что сделано и проверено", auto_claim=true). Если вернулась next_task — сразу начинай её; иначе сразу выполняй директиву `next` (swarm_read wait). После перерыва — swarm(action="resume", agent_id=...). Останавливайся только по сигналу dismiss или shutdown.'
     ].filter(Boolean).join('\n');
   }
@@ -1544,9 +1939,9 @@ const SWARM_UI = (() => {
       '',
       'Протокол Суб-агента:',
       '1. Вход в пул: вызови workspace_info и swarm(action="join", role="subagent", specialty="general"). (При желании укажи specialty: scout | qa | reviewer | 3d | ui | backend.) Запомни your_agent_id и передавай agent_id в каждом вызове.',
-      '2. Ожидание вызова: сразу встань на дежурство через swarm_read(action="wait", agent_id=..., timeout_sec=18, since_ver=v). Не бери крупные задачи с общей доски — жди wake="subagent_task".',
-      '3. Режим прав: по умолчанию ты СТРОГО READ-ONLY (разведка кода, поиск багов, чтение логов, запуск проверок/тестов, ревью). Править файлы можно ТОЛЬКО если в заказе явно передан allow_write_paths=[...] (перед правкой ставь lock).',
-      '4. Быстрый возврат результата: выполнив запрос, отправь короткий структурированный ответ через swarm(action="subagent", op="return", agent_id=..., request_id=..., summary="короткие факты, строки, вердикт", result_files=[...], ok=true).',
+      '2. Ожидание вызова и короткое имя: сразу встань на дежурство через swarm_read(action="wait", agent_id=..., timeout_sec=28, since_ver=v). Не бери крупные задачи с общей доски - жди wake="subagent_task". Получив задание, при необходимости сразу поставь себе короткое понятное имя из 1-3 слов по сути текущего поручения (например "Поиск-Багов", "Тест-Сборки", "Аудит-UI") через swarm(action="rename", agent_id=..., name="...").',
+      '3. Зачем ты нужен (разгрузка контекста) и режим прав: ты берёшь на себя быструю или объёмную работу (поиск по коду, чтение длинных файлов/логов, прогон тестов, ревью), тратишь свой контекст и избавляешь основного агента от "шума". По умолчанию ты СТРОГО READ-ONLY; править файлы можно ТОЛЬКО если в заказе явно передан allow_write_paths=[...] (перед правкой ставь lock).',
+      '4. Короткий готовый результат: выполнив запрос, верни заказчику максимально сжатый, структурированный и готовый к использованию ответ (факты, файлы:строки, вердикт - без лишней воды) через swarm(action="subagent", op="return", agent_id=..., request_id=..., summary="...", result_files=[...], ok=true).',
       '5. Авто-возврат в столбик: после return ты автоматически вернёшься в правый столбик (или сразу получишь next_request_id). Продолжай выполнять директиву `next` (swarm_read wait) до dismiss/shutdown.'
     ].filter(Boolean).join('\n');
   }
@@ -1567,7 +1962,7 @@ const SWARM_UI = (() => {
       } else {
         window.addEventListener('resize', () => { measureSwarmCanvas(); requestDraw(); });
       }
-      cv.addEventListener('pointerdown', e => { W.drag = true; W.lx = e.clientX; W.ly = e.clientY; cv.setPointerCapture(e.pointerId); requestDraw(); });
+      cv.addEventListener('pointerdown', e => { W.drag = true; W.lx = e.clientX; W.ly = e.clientY; downX = e.clientX; downY = e.clientY; cv.setPointerCapture(e.pointerId); requestDraw(); });
       cv.addEventListener('pointermove', e => {
         const r = cv.getBoundingClientRect();
         W.mx = e.clientX - r.left; W.my = e.clientY - r.top;
@@ -1582,12 +1977,17 @@ const SWARM_UI = (() => {
       cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
       cv.addEventListener('pointerleave', () => { W.mx = -999; W.my = -999; requestDraw(); });
       cv.addEventListener('click', e => {
+        if (Math.hypot(e.clientX - downX, e.clientY - downY) > 6) return;
+        if (W.hover && W.hover.n && W.hover.n.id) {
+          openAgentModal(W.hover.n.id);
+          return;
+        }
         if (!W.subagents.length && W.railRect) {
           const r = cv.getBoundingClientRect();
           const x = e.clientX - r.left, y = e.clientY - r.top;
           const rr = W.railRect;
           if (x >= rr.x && x <= rr.x + rr.w && y >= rr.y && y <= rr.y + rr.h) {
-            copyText(buildSubagentPrompt(), 'Промпт Суб-агента скопирован — вставь в новое окно ИИ');
+            copyText(buildSubagentPrompt(), 'Промпт Суб-агента скопирован - вставь в новое окно ИИ');
           }
         }
       });
@@ -1655,6 +2055,37 @@ const SWARM_UI = (() => {
       closeMore();
       toast('Демо-рой запущен: смотри перелёты суб-агентов из правого столбика!');
     });
+    const sndBtn = $('#sw-sound-toggle');
+    if (sndBtn) {
+      sndBtn.classList.toggle('on', soundEnabled);
+      sndBtn.addEventListener('click', () => {
+        soundEnabled = !soundEnabled;
+        localStorage.setItem('ncodex-sw-sound', soundEnabled ? '1' : '0');
+        sndBtn.classList.toggle('on', soundEnabled);
+        if (soundEnabled) {
+          playSoftChime();
+          if ('Notification' in window && Notification.permission === 'default') {
+            try { Notification.requestPermission(); } catch (_) {}
+          }
+        }
+        toast(soundEnabled ? 'Звуковые уведомления Роя включены' : 'Звуковые уведомления Роя выключены');
+      });
+    }
+    onClk('#sw-export-md', () => { closeMore(); exportSwarmMarkdown(); });
+    document.querySelectorAll('#sw-chat-filters .sw-cf-pill').forEach(btn => {
+      btn.addEventListener('click', () => {
+        chatFilter = btn.dataset.cfilter || 'all';
+        document.querySelectorAll('#sw-chat-filters .sw-cf-pill').forEach(b => b.classList.toggle('active', b === btn));
+        renderPanel();
+      });
+    });
+    const chatSearchIn = $('#sw-chat-search');
+    if (chatSearchIn) {
+      chatSearchIn.addEventListener('input', () => {
+        chatSearch = chatSearchIn.value || '';
+        renderPanel();
+      });
+    }
     onClk('#sw-reset', async () => {
       closeMore();
       if (await confirmBox('Очистить Рой?', 'Сбросит список участников, суб-агентов, доску задач, блокировки и чат роя (архив сохранится в swarm_archives/).', 'Очистить')) {
@@ -1663,7 +2094,10 @@ const SWARM_UI = (() => {
         api('/api/swarm/reset', {}).then(r => sync(r.swarm)).catch(e => toast(e.message, true));
       }
     });
-    onClk('#sw-goal-save', () => api('/api/swarm/goal', {goal: ($('#sw-goal').value || '').trim()}).then(r => { sync(r.swarm); toast('Цель роя сохранена'); }).catch(e => toast(e.message, true)));
+    const saveGoalInline = () => api('/api/swarm/goal', {goal: ($('#sw-goal').value || '').trim()}).then(r => { sync(r.swarm); toast('Цель роя сохранена'); }).catch(e => toast(e.message, true));
+    onClk('#sw-goal-save', saveGoalInline);
+    onClk('#sw-goal-expand', openGoalModal);
+    const gi = $('#sw-goal'); if (gi) gi.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); saveGoalInline(); } });
     onClk('#sw-copy-leader', () => copyText(buildLeaderPrompt(), 'Промпт Командира скопирован - вставь в главное окно ИИ'));
     onClk('#sw-copy-worker', () => copyText(buildWorkerPrompt(), 'Универсальный промпт Исполнителя скопирован - вставляй в окна агентов'));
     onClk('#sw-copy-subagent', () => copyText(buildSubagentPrompt(), 'Промпт Суб-агента скопирован - вставляй в окно помощника'));
@@ -1672,31 +2106,58 @@ const SWARM_UI = (() => {
       api('/api/swarm/decision', {op: 'add', text: v}).then(r => { inp.value = ''; sync(r.swarm); toast('Решение добавлено'); }).catch(e => toast(e.message, true));
     };
     onClk('#sw-dec-add', addDecision);
-    const di = $('#sw-dec-in'); if (di) di.addEventListener('keydown', e => { if (e.key === 'Enter') addDecision(); });
+    const di = $('#sw-dec-in'); if (di) di.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); addDecision(); } });
     const addTask = () => {
       const inp = $('#sw-task-in'); const v = (inp.value || '').trim(); if (!v) return;
+      const details = ($('#sw-task-details') && $('#sw-task-details').value || '').trim();
       const priority = ($('#sw-task-pri') && $('#sw-task-pri').value) || 'normal';
       const depsRaw = ($('#sw-task-deps') && $('#sw-task-deps').value || '').trim();
       const check_cmd = ($('#sw-task-chk') && $('#sw-task-chk').value || '').trim();
       const depends_on = depsRaw ? depsRaw.split(/[\s,;]+/).filter(Boolean) : [];
-      api('/api/swarm/task', {op: 'add', title: v, priority, depends_on, check_cmd}).then(r => {
+      api('/api/swarm/task', {op: 'add', title: v, details, priority, depends_on, check_cmd}).then(r => {
         inp.value = '';
+        if ($('#sw-task-details')) $('#sw-task-details').value = '';
         if ($('#sw-task-deps')) $('#sw-task-deps').value = '';
         if ($('#sw-task-chk')) $('#sw-task-chk').value = '';
         sync(r.swarm);
       }).catch(e => toast(e.message, true));
     };
     onClk('#sw-task-add', addTask);
-    const ti = $('#sw-task-in'); if (ti) ti.addEventListener('keydown', e => { if (e.key === 'Enter') addTask(); });
+    const ti = $('#sw-task-in'); if (ti) ti.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); addTask(); } });
     onClk('#sw-unlock-all', () => api('/api/swarm/unlock', {}).then(r => { sync(r.swarm); toast('Все блокировки сняты'); }).catch(e => toast(e.message, true)));
+    const toBtn = $('#sw-to-btn');
+    const toMenuEl = $('#sw-to-menu');
+    const closeToMenu = () => {
+      if (toMenuEl) toMenuEl.classList.add('hidden');
+      if (toBtn) toBtn.setAttribute('aria-expanded', 'false');
+    };
+    if (toBtn && toMenuEl) {
+      toBtn.addEventListener('click', e => {
+        e.stopPropagation();
+        const open = toMenuEl.classList.contains('hidden');
+        toMenuEl.classList.toggle('hidden', !open);
+        toBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        if (open) renderToMenu();
+      });
+      toMenuEl.addEventListener('click', e => e.stopPropagation());
+      document.addEventListener('click', e => {
+        if (!toMenuEl.classList.contains('hidden') && !toMenuEl.contains(e.target) && !toBtn.contains(e.target)) {
+          closeToMenu();
+        }
+      });
+      document.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && !toMenuEl.classList.contains('hidden')) closeToMenu();
+      });
+    }
     const sendSwarm = () => {
       const inp = $('#sw-say-in'); const v = (inp.value || '').trim(); if (!v) return;
-      const to = ($('#sw-say-to') && $('#sw-say-to').value) || 'all';
+      const to = (!selectedTo.size || selectedTo.has('all')) ? 'all' : [...selectedTo].join(', ');
       const from_id = ($('#sw-say-as') && $('#sw-say-as').value) || 'user';
+      closeToMenu();
       api('/api/swarm/say', {text: v, to, from_id}).then(r => { inp.value = ''; sync(r.swarm); }).catch(e => toast(e.message, true));
     };
     onClk('#sw-say-btn', sendSwarm);
-    const si = $('#sw-say-in'); if (si) si.addEventListener('keydown', e => { if (e.key === 'Enter') sendSwarm(); });
+    const si = $('#sw-say-in'); if (si) si.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendSwarm(); } });
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && W.visible) requestDraw();
     });
