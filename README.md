@@ -42,7 +42,7 @@ Use a narrow tool profile when possible: `code`, `swarm`, `desktop`, `cad`, or `
 3. Choose the folders and operations the AI may access. Start with local-only access; configure a tunnel only if your client needs remote access.
 4. Copy your MCP connection link into a supported client. Keep the authenticated link private.
 
-The published **v2.2.0 installer** bundles its Python runtime and native Windows components. The source on this branch contains later improvements; updating this branch does not automatically rebuild or publish a new installer.
+The Windows installer bundles its Python runtime and native Windows components. Check the release tag for the installed version; source changes are not automatically included in existing installers.
 
 > The published Windows installer is unsigned. Verify the release checksum before installing. See the [code-signing policy](docs/CODE_SIGNING_POLICY.md).
 

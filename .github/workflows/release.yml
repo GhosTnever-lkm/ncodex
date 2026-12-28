@@ -4,12 +4,39 @@ on:
   push:
     tags:
       - "v*"
+    branches:
+      - "release/v*"
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.sha }}
+  cancel-in-progress: false
+
 jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify release version and run regression tests
+        shell: bash
+        run: |
+          ver="${GITHUB_REF_NAME#release/}"
+          ver="${ver#v}"
+          python -c "import sys; sys.path.insert(0, 'app'); import ncodex; assert ncodex.VERSION == sys.argv[1], (ncodex.VERSION, sys.argv[1])" "$ver"
+          python -X utf8 -B -m unittest tests/test_i18n.py tests/test_cross_platform.py -v
+          python -X utf8 -B -m unittest discover -s tests -p 'test_r2_*.py' -v
+
   build-windows:
+    needs: verify
     runs-on: windows-latest
     outputs:
       artifact-id: ${{ steps.upload-win.outputs.artifact-id }}
@@ -21,7 +48,7 @@ jobs:
       - name: Build Windows single-file EXE installer
         shell: pwsh
         run: |
-          $ver = "${{ github.ref_name }}".TrimStart('v')
+          $ver = ("${{ github.ref_name }}" -replace '^release/', '').TrimStart('v')
           ./scripts/build_windows_installer.ps1 -Version $ver
       - name: Upload unsigned Windows installer artifact
         id: upload-win
@@ -55,6 +82,7 @@ jobs:
           path: signed-windows/Ncodex-Setup-*-x64.exe
 
   build-unix:
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -91,7 +119,14 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: dist
         run: sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Resolve release tag
+        id: release-tag
+        shell: bash
+        run: echo "tag=${GITHUB_REF_NAME#release/}" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+          tag_name: ${{ steps.release-tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: true
           generate_release_notes: true

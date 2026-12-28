@@ -2,6 +2,22 @@
 
 All notable changes to Ncodex are documented here.
 
+## [2.2.1] - 2026-12-28
+
+### Fixed
+- Correct initialization of pointer tracking and stale-request cancellation after an emergency stop.
+- Physical keyboard mapping and safer target-layout validation.
+- Accurate concurrent MCP activity counters, transport timeouts and stale relay-response handling.
+- File-search timeouts return partial results instead of silently reporting no matches.
+
+### Improved
+- Single screen capture for combined OCR and preview, optional bounded file reading, and clearer MCP group labels.
+- Updated bilingual README, agent guidance, project map and regression tests.
+
+### Known limitations
+- Rapid automatic Unicode input can corrupt text on some Windows builds; physical typing is a verified workaround for compatible ASCII input.
+- Hosted relay deployments must be updated separately. Windows installer signing depends on the configured signing service.
+
 ## [2.2.0] - 2026-12-22
 
 ### Added
