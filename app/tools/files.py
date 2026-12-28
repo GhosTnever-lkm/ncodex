@@ -144,6 +144,12 @@ def tool_workspace_info(args: dict) -> str:
         (f"run_command shell: {win_shell_desc()}" if IS_WIN else
          f"Login shell: {os.environ.get('SHELL', '?')} (run_command uses bash -lc)"),
         "Agent screen (screen_*): " + screen_info_line(),
+    ])
+    if str(CFG.get("tunnel") or "").lower() == "relay":
+        lines.append(
+            "Transport: relay (ncodex auto-pings /_ncodex/ping every 8 min, so it does not sleep after 15 min idle while running)"
+        )
+    lines.extend([
         "",
         *_capabilities_map_lines(),
         "",
@@ -262,6 +268,7 @@ def tool_read_file(args: dict) -> str:
         return f"{path} - empty file"
     offset = _int(args, "offset", 1, 1)
     limit = _int(args, "limit", 800, 1, 5000)
+    count_total = _bool(args, "count_total", True)
     with open(path, "rb") as f:
         head = f.read(8192)
     if b"\x00" in head:
@@ -280,7 +287,7 @@ def tool_read_file(args: dict) -> str:
                 continue
             if full or len(shown) >= limit:
                 full = True
-                if size > 20 * 1024 * 1024:
+                if not count_total or size > 20 * 1024 * 1024:
                     total = None
                     break
                 continue
@@ -290,6 +297,9 @@ def tool_read_file(args: dict) -> str:
             entry = f"{n:>6}\t{text}"
             if shown and used + len(entry) > budget:
                 full = True
+                if not count_total:
+                    total = None
+                    break
                 continue
             shown.append(entry)
             used += len(entry) + 1
@@ -371,6 +381,16 @@ def _find_files_rg(base: str, pattern: str, ignore_case: bool, hidden: bool, max
         )
     except OSError:
         return None
+    timed_out = threading.Event()
+    def on_timeout():
+        timed_out.set()
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    timer = threading.Timer(max(0, deadline - time.monotonic()), on_timeout)
+    timer.daemon = True
+    timer.start()
     try:
         assert proc.stdout is not None
         for line in proc.stdout:
@@ -387,14 +407,21 @@ def _find_files_rg(base: str, pattern: str, ignore_case: bool, hidden: bool, max
                 stopped = f"(stopped at max_results={max_results})"
                 break
     finally:
+        timer.cancel()
         try:
             proc.terminate()
             proc.wait(timeout=1)
         except Exception:
             try:
                 proc.kill()
+                proc.wait(timeout=1)
             except Exception:
                 pass
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+    if timed_out.is_set() and not stopped:
+        stopped = "(search stopped after 12s; narrow the path or pattern)"
     return results, stopped
 
 
@@ -419,7 +446,7 @@ def tool_find_files(args: dict) -> str:
     # Быстрый путь через Rust ripgrep для файловых шаблонов (ускоряет поиск в 20-100x)
     if not pattern.endswith("/"):
         rg_res = _find_files_rg(base, pattern, ignore_case, hidden, max_results, skip)
-        if rg_res is not None and rg_res[0]:
+        if rg_res is not None and (rg_res[0] or rg_res[1]):
             results, stopped = rg_res
             text = f"{len(results)} match(es) for '{pattern}' under {base}:\n" + "\n".join(results[:max_results])
             if stopped:
@@ -488,6 +515,7 @@ def tool_search_text(args: dict) -> str:
     lines: list[str] = []
     matches = 0
     truncated = False
+    timed_out = False
     rg = shutil.which("rg")
     if rg:
         is_dir = os.path.isdir(base)
@@ -515,7 +543,15 @@ def tool_search_text(args: dict) -> str:
         argv += ["--regexp", pattern, "--", target]
         proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 stdin=subprocess.DEVNULL)
-        timer = threading.Timer(30, proc.kill)
+        timeout_event = threading.Event()
+        def on_timeout():
+            timeout_event.set()
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        timer = threading.Timer(30, on_timeout)
+        timer.daemon = True
         timer.start()
         try:
             for raw in proc.stdout:
@@ -534,11 +570,18 @@ def tool_search_text(args: dict) -> str:
                         break
         finally:
             timer.cancel()
-            if proc.poll() is None:
-                proc.kill()
-            err = proc.stderr.read().decode("utf-8", "replace").strip() if proc.stderr else ""
-            proc.wait()
-        if proc.returncode == 2 and not lines and err:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                err = proc.stderr.read().decode("utf-8", "replace").strip() if proc.stderr else ""
+                proc.wait()
+            finally:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+        timed_out = timeout_event.is_set()
+        if proc.returncode == 2 and not lines and err and not timed_out:
             raise ToolError(f"ripgrep error: {err[:500]}")
     else:
         flags = 0
@@ -592,12 +635,17 @@ def tool_search_text(args: dict) -> str:
                         truncated = True
                         break
             if truncated or time.time() > deadline:
+                timed_out = not truncated
                 truncated = True
                 break
+    if not lines and timed_out:
+        return f"Search timed out for {pattern!r} under {base}; result incomplete, narrow the path/glob."
     if not lines:
         return f"No matches for {pattern!r} under {base}."
     text = f"{matches} match(es) for {pattern!r} under {base}:\n" + "\n".join(lines)
-    if truncated:
+    if timed_out:
+        text += "\n(search timed out; partial results, narrow the search with path/glob)"
+    elif truncated:
         text += f"\n(stopped at {matches} matches; narrow the search with path/glob)"
     return clip(text, _out_limit(), "search results")
 

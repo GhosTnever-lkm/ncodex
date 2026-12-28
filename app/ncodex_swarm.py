@@ -285,6 +285,8 @@ class SwarmManager:
         self._last_save_ts = 0.0
         self._watchdog_started = False
         self._bg_stop = threading.Event()
+        self._api_wake_cb = None
+        self._api_stop_cb = None
 
     def configure(self, config_dir: Path, on_change=None, on_report=None, is_paused=None) -> None:
         with self._lock:
@@ -532,11 +534,13 @@ class SwarmManager:
         remaining: list[dict] = []
         for req in self._subagent_queue:
             want_spec = _norm_specialty(req.get("specialty"))
+            needs_write = bool(req.get("allow_write_paths"))
             free_subs = [
                 a for a in self._agents.values()
                 if self._is_subagent_locked(a)
                 and a.get("state") not in ("offline", "dismissed")
                 and a.get("subagent_state", "docked") == "docked"
+                and (not needs_write or not a.get("is_api"))
             ]
             if not free_subs:
                 remaining.append(req)
@@ -595,6 +599,19 @@ class SwarmManager:
                 + f" Burn your own context on reading/searching/testing and return a concise, fact-dense summary via swarm(action='subagent', op='return', agent_id='{sub['id']}', request_id='{rid}', summary='...', ok=true)."
             ),
         })
+        if sub.get("is_api") and callable(self._api_wake_cb):
+            try:
+                self._api_wake_cb(sub["id"], {
+                    "request_id": rid,
+                    "requester_id": req_id,
+                    "requester_name": req_name,
+                    "specialty": req.get("specialty") or "general",
+                    "priority": req.get("priority") or "normal",
+                    "task": sub["subagent_task"],
+                    "timeout_sec": int(timeout_sec),
+                })
+            except Exception:
+                pass
 
     def _return_subagent_locked(
         self,
@@ -785,6 +802,22 @@ class SwarmManager:
             changed = True
 
         for sid, a in list(self._agents.items()):
+            if a.get("is_api"):
+                a["last_seen"] = now
+                if a.get("subagent_state") == "assigned":
+                    deadline = float(a.get("subagent_deadline") or 0.0)
+                    if deadline and now > deadline:
+                        if callable(self._api_stop_cb):
+                            try:
+                                self._api_stop_cb(sid)
+                            except Exception:
+                                pass
+                        self._return_subagent_locked(
+                            sid, summary="Превышено время выполнения запроса API-субагента; возвращён в пул.",
+                            ok=False, result_files=[], reason="timeout", now=now,
+                        )
+                        changed = True
+                continue
             age = now - float(a.get("last_seen", 0))
             st = a.get("state") or "working"
             if st in ("offline", "dismissed"):
@@ -3122,6 +3155,11 @@ class SwarmManager:
             "reason": reason,
             "action": "STOP_AND_SUMMARIZE",
         })
+        if callable(self._api_stop_cb):
+            try:
+                self._api_stop_cb(None)
+            except Exception:
+                pass
         self._write_state_locked(compact=True)
         snap = self.snapshot()
         return {"ok": True, "shutdown": True, "by": by, "reason": reason, "swarm": snap}
@@ -3363,7 +3401,7 @@ class SwarmManager:
                     "is_leader": sid == self._leader_sid,
                 }
                 for sid, a in self._agents.items()
-                if a.get("state") not in ("offline", "dismissed")
+                if a.get("state") not in ("offline", "dismissed") and not a.get("is_api")
             ]
             base = {
                 "ok": True,
@@ -3447,11 +3485,99 @@ class SwarmManager:
             ag = self._agents.get(sub_id)
             if not ag or not self._is_subagent_locked(ag):
                 raise ValueError("Суб-агент не найден")
+            if ag.get("is_api") and callable(self._api_stop_cb):
+                try:
+                    self._api_stop_cb(sub_id)
+                except Exception:
+                    pass
             self._return_subagent_locked(sub_id, reason, False, [], "ui_release", time.time())
             self._save()
             snap = self.snapshot()
         self._emit()
         return {"ok": True, "swarm": snap}
+
+    # ── Built-in Read-Only API Sub-Agents Hooks ──
+    def api_set_callbacks(self, wake_cb, stop_cb) -> None:
+        with self._lock:
+            self._api_wake_cb = wake_cb
+            self._api_stop_cb = stop_cb
+
+    def api_sync_agents(self, pool_size: int, enabled: bool) -> list[str]:
+        now = time.time()
+        registered: list[str] = []
+        with self._lock:
+            want_ids = [f"api-sub-{i}" for i in range(1, max(0, int(pool_size)) + 1)] if enabled else []
+            want_set = set(want_ids)
+            for sid in list(self._agents.keys()):
+                a = self._agents.get(sid)
+                if a and a.get("is_api") and sid not in want_set:
+                    if a.get("subagent_state") == "assigned":
+                        self._return_subagent_locked(sid, "API-субагент отключён в настройках", False, [], "api_disabled", now)
+                    self._agents.pop(sid, None)
+                    self._wake_queues.pop(sid, None)
+                    self._unread_by_sid.pop(sid, None)
+            for idx, sid in enumerate(want_ids, 1):
+                if sid not in self._agents:
+                    self._agents[sid] = {
+                        "id": sid,
+                        "name": f"API-Помощник-{idx}",
+                        "role": "Subagent",
+                        "specialty": "general",
+                        "is_subagent": True,
+                        "is_api": True,
+                        "subagent_state": "docked",
+                        "assigned_to": None,
+                        "assigned_to_name": "",
+                        "active_request_id": "",
+                        "subagent_task": "",
+                        "subagent_deadline": 0.0,
+                        "allow_write_paths": [],
+                        "allow_write_norm": [],
+                        "last_return_ts": 0.0,
+                        "auto_named": True,
+                        "focus": "API Read-Only (в пуле)",
+                        "state": "standby",
+                        "joined": now,
+                        "last_seen": now,
+                        "last_ver": self._state_ver,
+                    }
+                else:
+                    a = self._agents[sid]
+                    a["is_api"] = True
+                    a["is_subagent"] = True
+                    a["last_seen"] = now
+                    if a.get("state") in ("offline", "dismissed") and not self._shutdown_requested:
+                        a["state"] = "standby"
+                        a["subagent_state"] = "docked"
+                registered.append(sid)
+            if registered and not self._shutdown_requested:
+                self._try_dispatch_subagent_queue_locked(now)
+            self._state_ver += 1
+            self._save()
+        self._emit()
+        return registered
+
+    def api_subagent_heartbeat(self, sub_id: str, focus: str | None = None) -> None:
+        with self._lock:
+            a = self._agents.get(sub_id)
+            if not a:
+                return
+            a["last_seen"] = time.time()
+            if focus:
+                a["focus"] = str(focus)[:120]
+
+    def api_subagent_finish(self, sub_id: str, request_id: str, summary: str, ok: bool = True, reason: str = "done") -> None:
+        with self._lock:
+            a = self._agents.get(sub_id)
+            if not a or not a.get("is_api"):
+                return
+            if request_id and a.get("active_request_id") and a.get("active_request_id") != request_id:
+                return
+            if a.get("subagent_state") != "assigned":
+                return
+            self._return_subagent_locked(sub_id, summary, bool(ok), [], reason, time.time(), notify_requester=True)
+            self._save()
+        self._emit()
 
     def ui_rename(self, sid: str, name: str) -> dict:
         clean = _clean_short_name(name, 28)
@@ -3486,7 +3612,24 @@ class SwarmManager:
             self._leader_sid = None
             self._shutdown_requested = False
             self._shutdown_info = None
+            if callable(self._api_stop_cb):
+                try:
+                    self._api_stop_cb(None)
+                except Exception:
+                    pass
+            # Сохраняем список виртуальных API-субагентов перед сбросом, чтобы вернуть их в пул
+            api_subs = [dict(a) for a in self._agents.values() if a.get("is_api")]
             self._agents.clear()
+            for a in api_subs:
+                a["state"] = "standby"
+                a["subagent_state"] = "docked"
+                a["assigned_to"] = None
+                a["assigned_to_name"] = ""
+                a["active_request_id"] = ""
+                a["subagent_task"] = ""
+                a["focus"] = "API Read-Only (в пуле)"
+                a["last_seen"] = time.time()
+                self._agents[a["id"]] = a
             self._tasks.clear()
             self._archived_done_ids.clear()
             self._decisions.clear()

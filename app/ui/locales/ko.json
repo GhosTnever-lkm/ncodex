@@ -552,5 +552,18 @@
   "swarm.write_btn": "메시지",
   "web3d.srv_alive": "실행 중",
   "web3d.srv_ready": "준비됨",
-  "web3d.srv_off": "비활성"
+  "web3d.srv_off": "비활성",
+  "act.mcp_groups": "MCP 그룹",
+  "act.mcp_groups_empty": "아직 MCP 활동 그룹이 없습니다",
+  "act.mcp_groups_active": "활성 MCP 그룹: {n}",
+  "act.mcp_groups_help": "같은 클라이언트의 {gap}분 이내 호출은 그룹화될 수 있습니다. 에이전트 또는 채팅 수가 아닙니다. 실행 중이거나 최근 150초 내 활동이 있으면 활성입니다.",
+  "act.mcp_group_name": "MCP 그룹 {n}",
+  "act.mcp_group_unknown": "MCP 그룹",
+  "act.mcp_protocol_version": "MCP 프로토콜 버전: {version}",
+  "act.mcp_group_created": "그룹 생성: {time}",
+  "act.mcp_group_last": "마지막 활동: {time}",
+  "act.mcp_connections_observed": "관측된 MCP 연결: {n}",
+  "web3d.leg_mcp_groups": "MCP 그룹",
+  "web3d.groups_live": "활성 MCP 그룹: {groups} · 노드: {nodes}",
+  "act.active_calls": "활성 작업: {n}"
 }

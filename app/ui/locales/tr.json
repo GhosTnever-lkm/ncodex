@@ -552,5 +552,18 @@
   "swarm.write_btn": "Mesaj",
   "web3d.srv_alive": "çalışıyor",
   "web3d.srv_ready": "hazır",
-  "web3d.srv_off": "kapalı"
+  "web3d.srv_off": "kapalı",
+  "act.mcp_groups": "MCP grupları",
+  "act.mcp_groups_empty": "Henüz MCP etkinlik grubu yok",
+  "act.mcp_groups_active": "Etkin MCP grupları: {n}",
+  "act.mcp_groups_help": "Aynı istemcinin {gap} dk içindeki çağrıları gruplanabilir. Bu, ajan veya sohbet sayısı değildir. Etkin = meşgul veya son 150 sn içinde etkinlik.",
+  "act.mcp_group_name": "MCP grubu {n}",
+  "act.mcp_group_unknown": "MCP grubu",
+  "act.mcp_protocol_version": "MCP protokol sürümü: {version}",
+  "act.mcp_group_created": "Grup oluşturuldu: {time}",
+  "act.mcp_group_last": "Son etkinlik: {time}",
+  "act.mcp_connections_observed": "Gözlemlenen MCP bağlantıları: {n}",
+  "web3d.leg_mcp_groups": "MCP grupları",
+  "web3d.groups_live": "Etkin MCP grupları: {groups} · Düğümler: {nodes}",
+  "act.active_calls": "Etkin işlemler: {n}"
 }

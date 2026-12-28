@@ -183,13 +183,13 @@ else:
     DATA_DIR = HOME / ".local" / "share" / APP          # сюда install.sh кладёт программу
     BIN_DIR = HOME / ".local" / "bin"
 APP_FILES = ("ncodex.py", "ncodex_gui.py", "ncodex_ui.html", "ncodex_inline.js", "ncodex.svg", "ncodex.ico",
-             "ncodex_managers.py", "ncodex_mcp_hub.py", "ncodex_overlay.py", "ncodex_sculta.py", "ncodex_swarm.py",
-             "ncodex_tray.py", "ncodex_win.py", "ncodex_winscreen.py",
+             "ncodex_api_subagents.py", "ncodex_managers.py", "ncodex_mcp_hub.py", "ncodex_overlay.py", "ncodex_sculta.py", "ncodex_swarm.py",
+             "ncodex_tray.py", "ncodex_win.py", "ncodex_win_scheduler.py", "ncodex_win_clipboard.py", "ncodex_win_input.py", "ncodex_winscreen.py",
              "ui/styles.css", "ui/i18n.js", "ui/icons.js", "ui/core.js", "ui/settings.js", "ui/web3d.js", "ui/swarm.js", "ui/cmdk.js", "ui/sculta3d.js",
              "ui/locales/en.json", "ui/locales/ru.json", "ui/locales/uk.json", "ui/locales/de.json",
              "ui/locales/fr.json", "ui/locales/es.json", "ui/locales/pt-BR.json", "ui/locales/pl.json",
              "ui/locales/tr.json", "ui/locales/zh-CN.json", "ui/locales/ja.json", "ui/locales/ko.json",
-             "core/platform_config.py", "core/i18n.py", "core/journal.py",
+             "core/platform_config.py", "core/i18n.py", "core/journal.py", "core/desktop_cursors.py",
              "tools/files.py", "tools/shell.py", "screen/x11_screen.py",
              "transport/network_mcp.py", "transport/tunnels.py",
              "ui_server/panel.py", "cli/commands.py",

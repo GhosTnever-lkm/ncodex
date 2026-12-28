@@ -27,8 +27,20 @@ jobs:
       - name: Run Python unit tests (i18n, cross-platform, core)
         run: python -m unittest tests/test_i18n.py tests/test_cross_platform.py -v
 
+      - name: Run isolated R2 regressions
+        run: python -X utf8 -B -m unittest discover -s tests -p "test_r2_*.py" -v
+
       - name: Check JS syntax
-        run: node --check app/ui/i18n.js app/ui/icons.js app/ui/core.js app/ui/settings.js app/ui/swarm.js app/ui/web3d.js app/ui/cmdk.js app/ui/sculta3d.js
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Get-ChildItem -LiteralPath app/ui,firefox_userscripts -Recurse -File -Filter '*.js' |
+            ForEach-Object {
+              node --check $_.FullName
+              if ($LASTEXITCODE -ne 0) { throw "Invalid JS: $($_.FullName)" }
+            }
+          node --check app/ncodex_inline.js
+          if ($LASTEXITCODE -ne 0) { throw "Invalid inline JS" }
 
       - name: Check shell installer syntax
         if: runner.os != 'Windows'
@@ -72,17 +84,32 @@ jobs:
           bash uninstall.sh --yes --purge
           test ! -d "${INST}"
 
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os == 'Windows'
+
+      - name: Install Inno Setup 6
+        if: runner.os == 'Windows'
+        run: choco install innosetup --yes --no-progress
+
       - name: Clean-VM EXE install, bundled-Python E2E, and uninstall (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $exeUrl = "https://github.com/GhosTnever-lkm/ncodex/releases/download/v2.1.0/Ncodex-Setup-2.1.0-x64.exe"
-          $exe = Join-Path $env:RUNNER_TEMP "Ncodex-Setup-2.1.0-x64.exe"
-          Invoke-WebRequest -Uri $exeUrl -OutFile $exe -UseBasicParsing
+          $versionMatch = [regex]::Match((Get-Content app/core/platform_config.py -Raw), '(?m)^VERSION\s*=\s*"(?<ver>\d+\.\d+\.\d+)"\s*$')
+          if (-not $versionMatch.Success) { throw "Cannot determine source version" }
+          $ver = $versionMatch.Groups['ver'].Value
+          ./scripts/build_windows_installer.ps1 -Version $ver
+          if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+          $exe = (Resolve-Path "dist/Ncodex-Setup-$ver-x64.exe").Path
+          Write-Host "Commit: $(git rev-parse HEAD); SHA256: $((Get-FileHash -Algorithm SHA256 $exe).Hash)"
           $dir = Join-Path $env:RUNNER_TEMP "NcodexCleanVM"
           $p = Start-Process -FilePath $exe -ArgumentList "/DIR=`"$dir`"","/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/TASKS=`"`"" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Installer exited with $($p.ExitCode)" }
+          $installedVersion = & "$dir\app\bin\ncodex.cmd" --version
+          if ($LASTEXITCODE -ne 0 -or ($installedVersion -join "`n") -notmatch "(?:^|\s)$([regex]::Escape($ver))(?:\s|$)") {
+            throw "Installed version differs from source version $ver"
+          }
           & "$dir\app\bin\ncodex.cmd" --help | Select-Object -First 3
           $env:NCODEX_E2E_PYTHON = "$dir\python\python.exe"
           $env:NCODEX_E2E_SCRIPT = "$dir\app\ncodex.py"

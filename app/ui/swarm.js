@@ -1562,7 +1562,7 @@ const SWARM_UI = (() => {
     const agents = d.agents || [];
     const subSum = d.subagents_summary || {};
     const subQueue = d.subagent_queue || [];
-    if ($('#sw-agents-cnt')) $('#sw-agents-cnt').textContent = String(agents.length + (d.locks || []).length);
+    if ($('#sw-agents-cnt')) $('#sw-agents-cnt').textContent = String(agents.length);
     if ($('#sw-sub-summary')) {
       $('#sw-sub-summary').textContent = subSum.total
         ? `${subSum.busy || 0}/${subSum.total}` + (subSum.queued ? _t('swarm.queue_suffix', {n: subSum.queued}) : '')

@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hmac
-import itertools
+import uuid
 import json
 import logging
 import os
@@ -42,7 +42,6 @@ OFFLINE = ("Компьютер не в сети: ncodex на нём не зап�
            "Запусти ncodex (или подожди минуту) и повтори.")
 
 log = logging.getLogger("ncodex-relay")
-IDS = itertools.count(1)
 
 
 class Agent:
@@ -54,6 +53,7 @@ class Agent:
         self.peer = peer
         self.since = time.time()
         self.pending: dict[str, asyncio.Future] = {}
+        self.inflight = 0
         self.lock = asyncio.Lock()
 
     async def send(self, data: dict) -> None:
@@ -116,7 +116,7 @@ async def status(request: web.Request) -> web.Response:
     return web.json_response({"app": "ncodex-relay", "relay": RELAY_VERSION, "agent": a is not None,
                               "agent_version": a.version if a else None,
                               "connected_for": int(time.time() - a.since) if a else None,
-                              "pending": len(a.pending) if a else 0})
+                              "pending": len(a.pending) if a else 0, "inflight": a.inflight if a else 0})
 
 
 async def agent_ws(request: web.Request) -> web.StreamResponse:
@@ -160,31 +160,56 @@ async def forward(request: web.Request) -> web.StreamResponse:
     agent = AGENT["cur"]
     if agent is None or agent.ws.closed:
         return offline(request)
-    if len(agent.pending) >= MAX_PENDING:
-        return rpc_error(503, "Слишком много одновременных запросов к компьютеру — повтори чуть позже.")
-    try:
-        body = await request.read()
-    except web.HTTPRequestEntityTooLarge:
-        return rpc_error(413, "Слишком большой запрос.")
-    headers = [[k, v] for k, v in request.headers.items()
-               if k.lower() not in HOP and not k.lower().startswith(STRIP)]
-    headers.append(["X-Forwarded-For", client_ip(request)])
-    headers.append(["X-Forwarded-Proto", request.headers.get("X-Forwarded-Proto", request.scheme)])
-    rid = str(next(IDS))
-    fut = asyncio.get_running_loop().create_future()
-    agent.pending[rid] = fut
+    if agent.inflight >= MAX_PENDING:
+        return rpc_error(503, "Too many simultaneous requests; try again later.")
+    agent.inflight += 1
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + REQUEST_TIMEOUT
     t0 = time.monotonic()
+    rid = None
+    fut = None
+    phase = "read"
+
+    def remaining():
+        return max(0.0, deadline - loop.time())
+
     try:
-        await agent.send({"t": "req", "id": rid, "m": request.method, "p": request.path_qs, "h": headers,
-                          "b": base64.b64encode(body).decode()})
-        d = await asyncio.wait_for(fut, REQUEST_TIMEOUT)
+        try:
+            body = await asyncio.wait_for(request.read(), remaining())
+        except web.HTTPRequestEntityTooLarge:
+            return rpc_error(413, "Request body too large.")
+        if AGENT["cur"] is not agent or agent.ws.closed:
+            return rpc_error(502, "Computer connection changed before dispatch; request was not sent.")
+        headers = [[k, v] for k, v in request.headers.items()
+                   if k.lower() not in HOP and not k.lower().startswith(STRIP)]
+        headers.append(["X-Forwarded-For", client_ip(request)])
+        headers.append(["X-Forwarded-Proto", request.headers.get("X-Forwarded-Proto", request.scheme)])
+        rid = uuid.uuid4().hex
+        fut = loop.create_future()
+        agent.pending[rid] = fut
+        phase = "send"
+        await asyncio.wait_for(agent.send({"t": "req", "id": rid, "m": request.method, "p": request.path_qs, "h": headers,
+                                           "b": base64.b64encode(body).decode()}), remaining())
+        phase = "response"
+        d = await asyncio.wait_for(fut, remaining())
     except asyncio.TimeoutError:
-        log.warning("%s %s: компьютер не ответил за %d с", request.method, masked(request.path), REQUEST_TIMEOUT)
-        return rpc_error(504, f"Компьютер не ответил за {int(REQUEST_TIMEOUT)} с.")
+        log.warning("%s %s: deadline expired during %s", request.method, masked(request.path), phase)
+        if phase == "read":
+            return rpc_error(408, "Request timed out before dispatch; request was not sent.")
+        return rpc_error(504, "Request timed out after dispatch began; outcome unknown. Do not automatically repeat state-changing requests.")
     except (ConnectionError, RuntimeError):
-        return rpc_error(502, "Компьютер отключился, не успев ответить. Повтори через несколько секунд.")
+        if phase == "read":
+            return rpc_error(502, "Connection failed before dispatch; request was not sent.")
+        return rpc_error(502, "Connection failed after dispatch began; outcome unknown. Do not automatically repeat state-changing requests.")
     finally:
-        agent.pending.pop(rid, None)
+        if rid is not None:
+            agent.pending.pop(rid, None)
+        if fut is not None:
+            if not fut.done():
+                fut.cancel()
+            elif not fut.cancelled():
+                fut.exception()
+        agent.inflight -= 1
     try:
         code = int(d.get("s") or 502)
         data = base64.b64decode(d.get("b") or "")

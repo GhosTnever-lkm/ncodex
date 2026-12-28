@@ -552,5 +552,18 @@
   "swarm.write_btn": "Написать",
   "web3d.srv_alive": "работает",
   "web3d.srv_ready": "готов",
-  "web3d.srv_off": "выключен"
+  "web3d.srv_off": "выключен",
+  "act.mcp_groups": "Группы MCP",
+  "act.mcp_groups_empty": "Групп активности MCP пока нет",
+  "act.mcp_groups_active": "Активные группы MCP: {n}",
+  "act.mcp_groups_help": "Вызовы одного клиента с паузами до {gap} мин могут объединяться в одну группу. Это не число агентов или чатов. Активная группа выполняет вызов или была активна последние 150 с.",
+  "act.mcp_group_name": "Группа MCP {n}",
+  "act.mcp_group_unknown": "Группа MCP",
+  "act.mcp_protocol_version": "Версия протокола MCP: {version}",
+  "act.mcp_group_created": "Группа создана: {time}",
+  "act.mcp_group_last": "Последняя активность: {time}",
+  "act.mcp_connections_observed": "Наблюдалось подключений MCP: {n}",
+  "web3d.leg_mcp_groups": "Группы MCP",
+  "web3d.groups_live": "Активные группы MCP: {groups} · Узлов: {nodes}",
+  "act.active_calls": "Активные операции: {n}"
 }

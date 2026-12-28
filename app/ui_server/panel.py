@@ -658,6 +658,7 @@ def ui_state() -> dict:
         sessions = [dict(s) for s in SESSIONS.values()]
         calls = [dict(c) for c in CALLS]
         msgs = [dict(m) for m in MESSAGES]
+        stats = activity_stats()
     with JOBS_LOCK:
         jobs = [j.info() for j in JOBS.values()]
     mcp = RUNTIME.get("mcp")
@@ -678,6 +679,7 @@ def ui_state() -> dict:
         "tool_profiles": tool_profiles_meta(),
         "tool_titles": {t["name"]: (t.get("title") or (t.get("annotations") or {}).get("title") or t["name"]) for t in tool_defs(include_all=True)},
         "sessions": sessions, "calls": calls, "messages": msgs, "logs": list(LOG_RING)[-500:],
+        "activity_stats": stats,
         "changes": ui_changes(), "jobs": jobs, "msg_ttl": MSG_TTL, "chat_gap": CHAT_GAP,
         "screen": screen_status(), "screen_pkgs": SCREEN_PKGS, "screen_sizes": list(SCREEN_SIZES),
         "overlay_status": (_WIN.get_overlay().status() if (_WIN and hasattr(_WIN, "get_overlay") and _WIN.get_overlay()) else None),
@@ -1124,6 +1126,13 @@ UI_POST = {
     "/api/swarm/reset": lambda d: SWARM.ui_reset(),
     "/api/swarm/autopilot": lambda d: SWARM.ui_autopilot(d.get("enabled") if "enabled" in d else None),
     "/api/swarm/copy_autopilot_key": lambda d: {"ok": True, "copied": copy_to_clipboard(ui_key()), "key": ui_key()},
+    "/api/subagents/config": lambda d: API_SUBAGENTS.update_config(d.get("changes") if isinstance(d.get("changes"), dict) else d),
+    "/api/subagents/keys/add": lambda d: API_SUBAGENTS.add_keys(d),
+    "/api/subagents/keys/update": lambda d: API_SUBAGENTS.update_key(d),
+    "/api/subagents/keys/delete": lambda d: API_SUBAGENTS.delete_key(str(d.get("id") or "")),
+    "/api/subagents/keys/reset_cooldown": lambda d: API_SUBAGENTS.reset_cooldown(d.get("id") or None),
+    "/api/subagents/keys/test": lambda d: API_SUBAGENTS.test_key(str(d.get("id") or "")),
+    "/api/subagents/models": lambda d: API_SUBAGENTS.list_models(d),
     "/api/token/rotate": lambda d: rotate_token(),
     "/api/relay": lambda d: ui_relay_info(),
     "/api/relay/rotate": lambda d: ui_relay_rotate(),
@@ -1354,6 +1363,8 @@ class UIHandler(BaseHTTPRequestHandler):
                 return self._send(200, _ui_sculta_previews())
             if path == "/api/swarm":
                 return self._send(200, {"ok": True, "swarm": SWARM.snapshot()})
+            if path == "/api/subagents/config":
+                return self._send(200, API_SUBAGENTS.public_state())
             if path == "/api/swarm/archive":
                 lim = int((q.get("limit") or ["100"])[0] or 100)
                 return self._send(200, SWARM.get_archive(limit=lim))

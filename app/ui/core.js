@@ -244,24 +244,31 @@ const toolTitle = name => {
 };
 
 // ── подключённые чаты ──
+function mcpLabelText(key, vars, fallback) {
+  if (window.I18N) return window.I18N.t(key, vars, fallback);
+  return fallback.replace(/\{(\w+)\}/g, (m,k) => (vars && vars[k] != null) ? String(vars[k]) : m);
+}
 const sessList = () => [...S.sess.values()].sort((a, b) => a.created - b.created);
 function sessLabel(id) {
   if (!id || id === 'history') return (window.I18N && window.I18N.lang === 'ru') ? 'раньше' : 'earlier';
   const i = sessList().findIndex(s => s.id === id);
-  const word = (window.I18N && window.I18N.lang === 'ru') ? 'чат' : 'chat';
-  return i >= 0 ? word + ' ' + (i + 1) : word;
+  return i >= 0 ? mcpLabelText('act.mcp_group_name', {n:i+1}, 'MCP group {n}')
+                : mcpLabelText('act.mcp_group_unknown', null, 'MCP group');
 }
 const sessActive = s => !s.closed && (!!s.busy || (s.calls > 0 && now() - s.last < 150));
 // сессии без единого действия (клиент только проверил список инструментов) не показываем
 const visibleSess = () => sessList().filter(s => now() - s.last < 2 * 86400 && (s.calls > 0 || !!s.busy));
 const gapMin = () => Math.round(((S.st && S.st.chat_gap) || 900) / 60);
 function sessTitle(s) {
-  return [sessLabel(s.id), (s.client || 'MCP-клиент') + (s.client_version ? ' ' + s.client_version : ''),
-    s.protocol ? 'MCP ' + s.protocol : null, 'начат ' + when(s.created),
+  return [sessLabel(s.id), (s.client || 'MCP') + (s.client_version ? ' ' + s.client_version : ''),
+    s.protocol ? mcpLabelText('act.mcp_protocol_version', {version:s.protocol}, 'MCP protocol version: {version}') : null,
+    mcpLabelText('act.mcp_group_created', {time:when(s.created)}, 'Group created: {time}'),
+    mcpLabelText('act.mcp_group_last', {time:when(s.last)}, 'Last activity: {time}'),
     s.calls + ' ' + plural(s.calls, 'действие', 'действия', 'действий'),
     s.errors ? s.errors + ' ' + plural(s.errors, 'ошибка', 'ошибки', 'ошибок') : null,
     s.busy ? 'сейчас: ' + toolTitle(s.busy).toLowerCase() : null,
-    s.connections > 1 ? s.connections + ' ' + plural(s.connections, 'подключение', 'подключения', 'подключений') + ' ИИ' : null,
+    Number.isInteger(s.active_calls) ? mcpLabelText('act.active_calls', {n:s.active_calls}, 'Active operations: {n}') : null,
+    s.connections > 0 ? mcpLabelText('act.mcp_connections_observed', {n:s.connections}, 'Observed MCP connections: {n}') : null,
     s.ip ? 'IP ' + s.ip : null].filter(Boolean).join(' · ');
 }
 function renderSessions() {
@@ -271,11 +278,14 @@ function renderSessions() {
   const cap = $('#sess-caption');
   const _t = (k, v, fb) => window.I18N ? window.I18N.t(k, v, fb) : (fb || k);
   const isRu = !window.I18N || window.I18N.lang === 'ru';
-  cap.textContent = !list.length ? _t('act.sessions_empty')
-    : active ? _t('act.sessions_active', {n: active}) : _t('act.sessions');
-  cap.title = isRu
-    ? 'Некоторые ИИ-клиенты не передают ID чата и переподключаются почти на каждое действие. Поэтому действия, идущие подряд с паузами меньше ' + gapMin() + ' мин, ncodex считает одним чатом.'
-    : 'Some AI clients omit chat IDs and reconnect frequently, so calls within ' + gapMin() + ' min are grouped into one session.';
+  cap.textContent = !list.length
+    ? mcpLabelText('act.mcp_groups_empty', null, 'No MCP activity groups yet')
+    : mcpLabelText('act.mcp_groups_active', {n:active}, 'Active MCP groups: {n}');
+  const stats = S.st && S.st.activity_stats;
+  if (stats && Number.isInteger(stats.active_external_calls)) {
+    cap.textContent += ' · ' + mcpLabelText('act.active_calls', {n:stats.active_external_calls}, 'Active operations: {n}');
+  }
+  cap.title = mcpLabelText('act.mcp_groups_help', {gap:gapMin()}, 'Calls from the same client within {gap} min can share one group. This is not the number of agents or chats. Active = busy or recent activity within 150 s.');
   const kids = [];
   if (list.length > 1) kids.push(h('span', {class: 'chip' + (S.filter ? '' : ' sel'), onclick: () => setFilter(null)}, _t('common.all')));
   for (const s of list.slice(0, 12)) {
@@ -851,6 +861,11 @@ function connect() {
     setConn(true);
     if (d.boot && d.boot !== S.boot) loadState(true).catch(scheduleRetry);
   });
+  on('activity_stats', d => {
+    if (S.st && (!S.st.activity_stats || d.rev > S.st.activity_stats.rev)) {
+      S.st.activity_stats = d; renderSessionsSoon();
+    }
+  });
   on('log', onLog); on('call', onCall); on('session', onSession); on('message', onMsg); on('job', onJob);
   on('change', onChange); on('status', refreshSoon); on('config', refreshSoon); on('feed', onFeedClear); on('screen', onScreen);
   on('pause', d => { if (S.st) { S.st.paused = !!d.paused; renderHeader(); } });
@@ -881,6 +896,8 @@ function scheduleRetry() {
 async function loadState(full) {
   const st = await api('/api/state');
   const fresh = full || st.boot !== S.boot;
+  if (!fresh && S.st && S.st.activity_stats && st.activity_stats &&
+      S.st.activity_stats.rev > st.activity_stats.rev) st.activity_stats = S.st.activity_stats;
   S.st = st;
   if (window.I18N && st.config && st.config.ui_lang) {
     window.I18N.syncFromConfig(st.config.ui_lang);

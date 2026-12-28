@@ -385,6 +385,19 @@ class TestNcodex20Features(unittest.TestCase):
         for topic in ("all", "swarm", "sculta", "patch", "mcp_hub", "screen", "win", "profiles"):
             txt = ncodex.tool_ncodex_help({"topic": topic})
             self.assertGreater(len(txt), 80, f"topic {topic} too short")
+        # Relay keep-alive note in initialize instructions and workspace_info
+        relay_cfg = dict(cfg)
+        relay_cfg["tunnel"] = "relay"
+        try:
+            ncodex.init_runtime(relay_cfg)
+            instr = ncodex.build_instructions()
+            self.assertIn("Relay: auto-ping every 8m", instr)
+            self.assertTrue(instr.endswith("then continue."), f"instructions truncated: {instr[-80:]!r}")
+            self.assertLessEqual(len(instr), 1100)
+            relay_info = ncodex.tool_workspace_info({})
+            self.assertIn("auto-pings /_ncodex/ping every 8 min", relay_info)
+        finally:
+            ncodex.init_runtime(cfg)
 
     def test_winerror_206_long_powershell_command(self) -> None:
         cfg = ncodex.load_config()
@@ -781,6 +794,92 @@ class TestSwarmSubagentsAndCoordination(unittest.TestCase):
         swarm_js = (APP_DIR / "ui" / "swarm.js").read_text(encoding="utf-8")
         self.assertNotIn(".modal-bg", swarm_js)
         self.assertLess(swarm_js.index("const _t ="), swarm_js.index("_t('swarm.say_to_all')"))
+
+    def test_mcp_http_connection_hygiene(self) -> None:
+        cfg = ncodex.load_config()
+        ncodex.init_runtime(cfg)
+        token = ncodex.current_token()
+        self.assertTrue(token)
+        srv = ncodex.Server(("127.0.0.1", 0), ncodex.Handler)
+        srv.mcp = ncodex.McpServer()
+        port = srv.server_address[1]
+        self.assertEqual(srv.request_queue_size, 128)
+        self.assertEqual(ncodex.Handler.timeout, 45)
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        th.start()
+        try:
+            # 1) GET /mcp -> 405 with Connection: close
+            c_get = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                c_get.request("GET", "/mcp")
+                r = c_get.getresponse()
+                r.read()
+                self.assertEqual(r.status, 405)
+                self.assertEqual((r.getheader("Connection") or "").lower(), "close")
+            finally:
+                c_get.close()
+
+            # 2) POST initialize -> 200 keep-alive, then POST ping on same socket -> 200
+            c_ka = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            sid = None
+            try:
+                init_body = json.dumps({
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": ncodex.PROTOCOL_VERSIONS[0], "capabilities": {},
+                               "clientInfo": {"name": "hygiene-test", "version": "1.0"}},
+                }).encode("utf-8")
+                hdrs = {
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                    "Authorization": f"Bearer {token}",
+                }
+                c_ka.request("POST", "/mcp", body=init_body, headers=hdrs)
+                r1 = c_ka.getresponse()
+                data1 = json.loads(r1.read().decode("utf-8"))
+                self.assertEqual(r1.status, 200)
+                self.assertIn("result", data1)
+                self.assertNotEqual((r1.getheader("Connection") or "").lower(), "close")
+                sid = r1.getheader("Mcp-Session-Id")
+                self.assertTrue(sid)
+                sock_before = c_ka.sock
+
+                ping_body = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}).encode("utf-8")
+                hdrs_ping = dict(hdrs)
+                hdrs_ping["Mcp-Session-Id"] = sid
+                c_ka.request("POST", "/mcp", body=ping_body, headers=hdrs_ping)
+                r2 = c_ka.getresponse()
+                data2 = json.loads(r2.read().decode("utf-8"))
+                self.assertEqual(r2.status, 200)
+                self.assertIn("result", data2)
+                self.assertIs(c_ka.sock, sock_before)
+                self.assertNotEqual((r2.getheader("Connection") or "").lower(), "close")
+
+                # 3) DELETE /mcp -> 204 with Connection: close
+                c_ka.request("DELETE", "/mcp", headers={"Authorization": f"Bearer {token}", "Mcp-Session-Id": sid})
+                r3 = c_ka.getresponse()
+                r3.read()
+                self.assertEqual(r3.status, 204)
+                self.assertEqual((r3.getheader("Connection") or "").lower(), "close")
+            finally:
+                c_ka.close()
+
+            # 4) Wrong token POST /mcp -> 401 with Connection: close
+            c_err = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                c_err.request(
+                    "POST", "/mcp",
+                    body=b'{"jsonrpc":"2.0","id":3,"method":"ping"}',
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer wrong-token-123"},
+                )
+                r4 = c_err.getresponse()
+                r4.read()
+                self.assertEqual(r4.status, 401)
+                self.assertEqual((r4.getheader("Connection") or "").lower(), "close")
+            finally:
+                c_err.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

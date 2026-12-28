@@ -122,7 +122,7 @@ function renderSettings() {
   let cards = [];
   if (S.settingsTab === 'connect') cards = [cardLanguage(), cardNotion(st), cardToolProfile(st), cardTunnel(st)];
   else if (S.settingsTab === 'access') cards = [cardFiles(st), cardCommands(st)];
-  else if (S.settingsTab === 'plugins') cards = [cardMcpHub(st)];
+  else if (S.settingsTab === 'plugins') cards = [cardApiSubagents(st), cardMcpHub(st)];
   else cards = [cardWinOverlay(st), cardScreen(st), cardAiEmail(st), cardWindow(st), cardAdvanced(st), cardService(st)];
 
   box.replaceChildren(
@@ -161,6 +161,171 @@ function cardAiEmail(st) {
     row('Введите email адрес', 'Отдельный почтовый ящик, которым можно делиться с ИИ.', textIn('ai_email', 'example@mail.com', 260)),
     secretRow('ai_email_password', 'Введите пароль от mail адреса', hasPass ? 'Пароль сохранён (оставь пустым, чтобы не менять).' : 'Пароль скрывается звёздочками и не возвращается в интерфейс в открытом виде.'),
     row('Разрешить ИИ пользоваться почтой', on ? 'Доступ включён: ИИ может запросить этот аккаунт при необходимости.' : 'Доступ выключен: ИИ не получит логин и пароль.', toggle('ai_email_enabled', false, renderSettings)));
+}
+function _apiSubLoad(force) {
+  if (S._apiSubLoading && !force) return;
+  S._apiSubLoading = true;
+  fetch('/api/subagents/config', {headers: {'X-Ncodex-Key': (window.NCODEX_KEY || '')}})
+    .then(r => r.json())
+    .then(d => {
+      S._apiSub = d;
+      S._apiSubLoading = false;
+      if (S.tab === 'settings' && S.settingsTab === 'plugins') renderSettings();
+    })
+    .catch(() => { S._apiSubLoading = false; });
+}
+function cardApiSubagents(st) {
+  if (!S._apiSub) { _apiSubLoad(false); }
+  const data = S._apiSub || {enabled: false, pool_size: 2, max_steps: 15, request_timeout_sec: 60, keys: [], workers: [], usable_keys: 0};
+  const keys = data.keys || [];
+  const busyCount = (data.workers || []).filter(w => w.busy).length;
+
+  const enSw = h('input', {type: 'checkbox', checked: !!data.enabled});
+  enSw.addEventListener('change', async () => {
+    try {
+      S._apiSub = await api('/api/subagents/config', {enabled: enSw.checked});
+      toast(enSw.checked ? 'API-субагенты включены' : 'API-субагенты выключены');
+      renderSettings();
+    } catch (e) { enSw.checked = !enSw.checked; toast(e.message || 'Ошибка', true); }
+  });
+
+  const poolInp = h('input', {type: 'number', min: 1, max: 6, value: data.pool_size || 2, style: 'width:70px'});
+  const stepsInp = h('input', {type: 'number', min: 3, max: 40, value: data.max_steps || 15, style: 'width:70px'});
+  const toInp = h('input', {type: 'number', min: 15, max: 180, value: data.request_timeout_sec || 60, style: 'width:70px'});
+  const saveCfgBtn = h('button', {class: 'btn sm', text: 'Применить', onclick: async () => {
+    try {
+      S._apiSub = await api('/api/subagents/config', {
+        pool_size: Number(poolInp.value || 2),
+        max_steps: Number(stepsInp.value || 15),
+        request_timeout_sec: Number(toInp.value || 60),
+      });
+      toast('Настройки пула API-субагентов сохранены');
+      renderSettings();
+    } catch (e) { toast(e.message || 'Ошибка', true); }
+  }});
+
+  if (!S._apiDraft) S._apiDraft = {provider: 'openai_compat', label: '', base_url: '', model: '', keys: ''};
+  const dr = S._apiDraft;
+  const provSel = h('select', {style: 'min-width:210px'},
+    h('option', {value: 'openai_compat', text: 'OpenAI-совместимый (любой сайт)', selected: dr.provider === 'openai_compat'}),
+    h('option', {value: 'gemini', text: 'Google Gemini API', selected: dr.provider === 'gemini'}),
+    h('option', {value: 'anthropic', text: 'Anthropic Claude API', selected: dr.provider === 'anthropic'}),
+  );
+  provSel.addEventListener('change', () => { dr.provider = provSel.value; });
+  const lblIn = h('input', {type: 'text', value: dr.label, placeholder: 'Метка (напр. TokenRouter)', style: 'width:180px'});
+  lblIn.addEventListener('input', () => { dr.label = lblIn.value; });
+  const urlIn = h('input', {type: 'text', value: dr.base_url, placeholder: 'Base URL (напр. https://.../v1)', style: 'width:260px'});
+  urlIn.addEventListener('input', () => { dr.base_url = urlIn.value; });
+  const mdlIn = h('input', {type: 'text', value: dr.model, placeholder: 'Модель (напр. deepseek/deepseek-v3.2)', style: 'width:230px'});
+  mdlIn.addEventListener('input', () => { dr.model = mdlIn.value; });
+  const keysTa = h('textarea', {
+    rows: 3,
+    value: dr.keys,
+    placeholder: 'Вставь 1 или несколько API-ключей (по одному на строку)',
+    style: 'width:100%;font-family:var(--mono);font-size:12px',
+    spellcheck: 'false',
+  });
+  keysTa.addEventListener('input', () => { dr.keys = keysTa.value; });
+
+  const fetchModelsBtn = h('button', {class: 'btn sm', text: 'Модели', onclick: async () => {
+    const firstKey = (dr.keys || '').split(/[\r\n,;]+/).map(s => s.trim()).find(Boolean) || '';
+    try {
+      const r = await api('/api/subagents/models', {provider: dr.provider, base_url: dr.base_url.trim(), api_key: firstKey});
+      const list = r.models || [];
+      if (!list.length) return toast('Список моделей пуст', true);
+      dr.model = dr.model || list[0];
+      S._apiModels = list;
+      toast('Найдено моделей: ' + list.length);
+      renderSettings();
+    } catch (e) { toast(e.message || 'Ошибка получения моделей', true); }
+  }});
+
+  const modelPick = (Array.isArray(S._apiModels) && S._apiModels.length)
+    ? h('select', {style: 'max-width:260px', onchange: e => { dr.model = e.target.value; mdlIn.value = dr.model; }},
+        h('option', {value: '', text: '— выбери модель (' + S._apiModels.length + ') —'}),
+        ...S._apiModels.map(m => h('option', {value: m, text: m, selected: m === dr.model})))
+    : null;
+
+  const addBtn = h('button', {class: 'btn sm primary', text: 'Добавить ключи', onclick: async () => {
+    try {
+      const r = await api('/api/subagents/keys/add', {
+        provider: dr.provider,
+        label: dr.label.trim(),
+        base_url: dr.base_url.trim(),
+        model: dr.model.trim(),
+        keys: dr.keys,
+      });
+      S._apiSub = r;
+      dr.keys = '';
+      toast('Добавлено: ' + (r.added || 0) + (r.skipped ? ', пропущено дублей: ' + r.skipped : ''));
+      renderSettings();
+    } catch (e) { toast(e.message || 'Ошибка добавления', true); }
+  }});
+
+  const resetAllBtn = h('button', {class: 'btn sm', text: 'Сбросить кулдауны', onclick: async () => {
+    try {
+      S._apiSub = await api('/api/subagents/keys/reset_cooldown', {});
+      toast('Кулдауны всех ключей сброшены');
+      renderSettings();
+    } catch (e) { toast(e.message || 'Ошибка', true); }
+  }});
+
+  const keyRows = keys.map(k => {
+    let badgeTxt = 'OK';
+    let badgeColor = '#22c55e';
+    if (k.status === 'disabled') { badgeTxt = 'ВЫКЛ'; badgeColor = '#94a3b8'; }
+    else if (k.status === 'invalid') { badgeTxt = 'ОШИБКА'; badgeColor = '#ef4444'; }
+    else if (k.status === 'cooldown') { badgeTxt = 'CD ' + k.cooldown_sec + 'с'; badgeColor = '#f59e0b'; }
+
+    const testBtn = h('button', {class: 'btn sm', text: 'Тест', onclick: async () => {
+      testBtn.disabled = true;
+      testBtn.textContent = '…';
+      try {
+        const r = await api('/api/subagents/keys/test', {id: k.id});
+        S._apiSub = r.state || S._apiSub;
+        toast(r.ok ? (k.label + ': OK (' + r.latency_ms + ' мс)') : (k.label + ': ' + r.error), !r.ok, 6000);
+      } catch (e) { toast(e.message || 'Ошибка теста', true); }
+      renderSettings();
+    }});
+    const tglBtn = h('button', {class: 'btn sm', text: k.enabled ? 'Выкл' : 'Вкл', onclick: async () => {
+      try {
+        S._apiSub = await api('/api/subagents/keys/update', {id: k.id, enabled: !k.enabled});
+        renderSettings();
+      } catch (e) { toast(e.message || 'Ошибка', true); }
+    }});
+    const delBtn = h('button', {class: 'btn sm danger', text: '✕', title: 'Удалить ключ', onclick: async () => {
+      try {
+        S._apiSub = await api('/api/subagents/keys/delete', {id: k.id});
+        toast('Ключ удалён');
+        renderSettings();
+      } catch (e) { toast(e.message || 'Ошибка', true); }
+    }});
+
+    return h('div', {class: 'set-row', style: 'align-items:flex-start'},
+      h('div', {class: 'lab'},
+        h('div', null,
+          h('strong', {text: k.label + ' '}),
+          h('span', {style: 'font-size:11px;padding:1px 6px;border-radius:8px;background:' + badgeColor + '22;color:' + badgeColor + ';margin-left:4px', text: badgeTxt}),
+        ),
+        h('div', {class: 'hint', text: k.provider + ' · ' + (k.model || '—') + ' · ' + k.key_masked + ' · запр:' + k.requests + ' ош:' + k.err_count + ' смен:' + k.switches}),
+        k.last_error ? h('div', {class: 'hint', style: 'color:#f59e0b', text: k.last_error}) : null,
+      ),
+      h('div', {class: 'ctl'}, testBtn, tglBtn, delBtn));
+  });
+
+  return h('div', {class: 'card'},
+    h('h3', {text: 'API-субагенты Роя (Read-Only)'}),
+    h('div', {class: 'desc', text: 'Пул ключей от любых провайдеров с быстрой автозаменой при 429/лимитах/сбоях сети. Субагенты всегда видны в правом столбике Роя, спят без запросов в простое и работают строго в режиме Read-Only. Обычные браузерные субагенты остаются без изменений.'}),
+    row('Включить API-субагентов', 'Активных ключей: ' + (data.usable_keys || 0) + ' · в пуле: ' + (data.workers || []).length + ' (занято: ' + busyCount + ')', h('label', {class: 'switch'}, enSw, h('span'))),
+    row('Пул / лимит шагов / таймаут (сек)', 'Размер пула в столбике (1-6), шагов на задачу (3-40), таймаут запроса (15-180 с).', poolInp, stepsInp, toInp, saveCfgBtn),
+    h('div', {class: 'set-col', style: 'margin-top:8px;gap:6px'},
+      h('div', {style: 'display:flex;flex-wrap:wrap;gap:6px;align-items:center'}, provSel, lblIn, urlIn, mdlIn, fetchModelsBtn, modelPick),
+      keysTa,
+      h('div', {class: 'btns'}, addBtn, resetAllBtn, h('button', {class: 'btn sm', text: 'Обновить', onclick: () => _apiSubLoad(true)})),
+    ),
+    keyRows.length ? h('div', {style: 'margin-top:10px'}, ...keyRows) : h('div', {class: 'small muted', style: 'margin-top:8px', text: 'Ключи ещё не добавлены.'}),
+    data.config_path ? h('div', {class: 'small muted', style: 'margin-top:8px'}, 'Хранилище: ', h('code', {text: data.config_path})) : null,
+  );
 }
 function cardMcpHub(st) {
   const hub = st.mcp_hub || {config_path: '', servers: []};

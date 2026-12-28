@@ -682,6 +682,47 @@ def relay_check_text(r: dict) -> list[tuple[str, str]]:
     return out
 
 
+class _RelayEpoch:
+    """One connection's queue; queued work cannot migrate across reconnects."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.active = True
+        self.outq = collections.deque()
+        self.futures = set()
+
+    def submit(self, pool, fn, data):
+        with self.lock:
+            if not self.active:
+                return None
+            future = pool.submit(fn, data, self)
+            self.futures.add(future)
+        future.add_done_callback(self._done)
+        return future
+
+    def _done(self, future):
+        with self.lock:
+            self.futures.discard(future)
+
+    def begin_dispatch(self):
+        with self.lock:
+            return self.active
+
+    def push(self, response):
+        with self.lock:
+            if not self.active:
+                return False
+            self.outq.append(response)
+            return True
+
+    def close(self):
+        with self.lock:
+            self.active = False
+            self.outq.clear()
+            futures = tuple(self.futures)
+        for future in futures:
+            future.cancel()
+
+
 class RelayTunnel(threading.Thread):
     """Туннель через свой сервер: держит WebSocket, выполняет присланные запросы на локальном
     MCP-порту ncodex и отправляет ответы обратно."""
@@ -696,7 +737,6 @@ class RelayTunnel(threading.Thread):
         self.port = port
         self.on_url = on_url
         self.stop_evt = threading.Event()
-        self.outq: collections.deque = collections.deque()
         self.wake_r, self.wake_w = socket.socketpair()
         self.wake_r.setblocking(False)
         self.wake_w.setblocking(False)
@@ -814,18 +854,21 @@ class RelayTunnel(threading.Thread):
             return
         if time.time() - t0 > 15:
             log(f"сервер ответил через {int(time.time() - t0)} с — бесплатный Render просыпался")
-        self.outq.clear()                      # ответы для прошлого соединения сервер уже не ждёт
-        conn.send(0x1, json.dumps({"t": "hello", "app": APP, "version": VERSION}).encode("utf-8"))
-        conn.sock.settimeout(30)
-        set_status("online")
-        self.on_url(base)
-        self.loop(conn, proxy)
+        epoch = _RelayEpoch()
+        try:
+            conn.send(0x1, json.dumps({"t": "hello", "app": APP, "version": VERSION}).encode("utf-8"))
+            conn.sock.settimeout(30)
+            set_status("online")
+            self.on_url(base)
+            self.loop(conn, proxy, epoch)
+        finally:
+            epoch.close()
 
-    def loop(self, conn: WSConn, proxy: str | None) -> None:
+    def loop(self, conn: WSConn, proxy: str | None, epoch: _RelayEpoch) -> None:
         last_rx = last_ping = last_wake = time.time()
         while not self.stop_evt.is_set():
-            while self.outq:
-                conn.send(0x1, self.outq.popleft())
+            while epoch.outq:
+                conn.send(0x1, epoch.outq.popleft())
             ready = conn.has_buffered()
             if not ready:
                 r, _, _ = select.select([conn, self.wake_r], [], [], 1.0)
@@ -840,7 +883,7 @@ class RelayTunnel(threading.Thread):
                 op, data = conn.recv()
                 last_rx = time.time()
                 if op == 0x1:
-                    self.on_message(data)
+                    self.on_message(data, epoch)
             now = time.time()
             if now - last_ping >= self.PING_EVERY:
                 conn.send(0x9, b"ncodex")
@@ -857,7 +900,7 @@ class RelayTunnel(threading.Thread):
         except Exception:  # noqa: BLE001
             pass
 
-    def on_message(self, data: bytes) -> None:
+    def on_message(self, data: bytes, epoch: _RelayEpoch) -> None:
         try:
             d = json.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
@@ -866,14 +909,16 @@ class RelayTunnel(threading.Thread):
             return
         if d.get("t") == "req":
             try:
-                self.pool.submit(self.handle, d)
+                epoch.submit(self.pool, self.handle, d)
             except RuntimeError:
                 pass
         elif d.get("t") == "welcome" and d.get("relay") != self.relay_version:
             self.relay_version = d.get("relay")
             log(f"свой сервер на связи (ncodex relay {self.relay_version})")
 
-    def handle(self, d: dict) -> None:
+    def handle(self, d: dict, epoch: _RelayEpoch) -> None:
+        if not epoch.begin_dispatch():
+            return
         rid = str(d.get("id") or "")
         try:
             method = str(d.get("m") or "GET").upper()
@@ -897,6 +942,8 @@ class RelayTunnel(threading.Thread):
             timeout = max(60, int(CFG.get("command_max_timeout") or 90) + 60)
             c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
             try:
+                if not epoch.begin_dispatch():
+                    return
                 c.request(method, path, body=body if (body or method in ("POST", "PUT", "PATCH")) else None,
                           headers=headers)
                 r = c.getresponse()
@@ -908,8 +955,9 @@ class RelayTunnel(threading.Thread):
         except Exception as e:  # noqa: BLE001
             status, rh = 502, [["Content-Type", "application/json"]]
             data = json.dumps(_rpc_error(None, -32000, f"ncodex on the computer did not answer: {e}")).encode()
-        self.outq.append(json.dumps({"t": "res", "id": rid, "s": status, "h": rh,
-                                     "b": base64.b64encode(data).decode()}).encode("utf-8"))
-        self.kick()
+        response = json.dumps({"t": "res", "id": rid, "s": status, "h": rh,
+                               "b": base64.b64encode(data).decode()}).encode("utf-8")
+        if epoch.push(response):
+            self.kick()
 
 

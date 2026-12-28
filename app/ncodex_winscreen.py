@@ -16,6 +16,7 @@ import zlib
 import queue
 import threading
 import subprocess
+from collections import OrderedDict
 
 IS_WIN = sys.platform == "win32"
 DESK_NAME = "ncodex-agent"
@@ -83,6 +84,9 @@ if IS_WIN:
     _sig(G32, "CreateDIBSection", wt.HBITMAP, wt.HDC, ctypes.c_void_p, wt.UINT, ctypes.POINTER(ctypes.c_void_p), wt.HANDLE, wt.DWORD)
     _sig(G32, "SelectObject", wt.HGDIOBJ, wt.HDC, wt.HGDIOBJ)
     _sig(G32, "DeleteObject", wt.BOOL, wt.HGDIOBJ)
+    _sig(G32, "BitBlt", wt.BOOL, wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+         ctypes.c_int, wt.HDC, ctypes.c_int, ctypes.c_int, wt.DWORD)
+    _sig(G32, "GdiFlush", wt.BOOL)
 
     class BITMAPINFOHEADER(ctypes.Structure):
         _fields_ = [("biSize", wt.DWORD), ("biWidth", ctypes.c_long), ("biHeight", ctypes.c_long),
@@ -106,6 +110,7 @@ if IS_WIN:
 ST: dict = {"desk": None, "path": "", "size": (1280, 800), "mouse": (640, 400), "focus": 0, "active": 0,
             "thread": None, "q": None, "err": ""}
 TL = threading.local()
+_LIFECYCLE_LOCK = threading.RLock()
 
 
 class _LiveG:
@@ -148,8 +153,23 @@ def _err(msg: str):
 
 
 # ── поток рабочего стола: все оконные вызовы делаются из потока, привязанного к "ncodex-agent" ──
-def _worker(desk, q: "queue.Queue") -> None:
-    U32.SetThreadDesktop(desk)
+def _worker(desk, q: "queue.Queue", started=None) -> None:
+    # A failed binding must never run work on the interactive desktop.
+    attached = U32.SetThreadDesktop(desk)
+    if started is not None:
+        ready, outcome = started
+        outcome["attached"] = bool(attached)
+        outcome["error"] = ctypes.get_last_error() if not attached else 0
+        ready.set()
+    if not attached:
+        return
+    try:
+        _worker_loop(q)
+    finally:
+        _drop_capture_state()
+
+
+def _worker_loop(q):
     while True:
         item = q.get()
         if item is None:
@@ -187,12 +207,23 @@ def _station_name() -> str:
 
 
 def screen_running() -> bool:
-    return bool(ST["desk"]) and bool(ST["thread"]) and ST["thread"].is_alive()
+    return bool(ST["desk"]) and ST["q"] is not None and bool(ST["thread"]) and ST["thread"].is_alive()
 
 
 def screen_ensure(wait_wm: bool = True, quick: bool = False) -> None:
+    with _LIFECYCLE_LOCK:
+        _ensure_desktop(wait_wm, quick)
+
+
+def _ensure_desktop(wait_wm: bool, quick: bool) -> None:
     if screen_running():
         return
+    if ST["thread"] is not None:
+        if ST["thread"].is_alive():
+            raise _err("The previous agent desktop worker is still stopping. Try again after it exits.")
+        if ST["desk"]:
+            U32.CloseDesktop(ST["desk"])
+        ST.update(desk=None, thread=None, q=None)
     if not G["screen_enabled"]():
         raise _err("The agent screen is turned off in ncodex settings (Экран агента).")
     desk = U32.OpenDesktopW(DESK_NAME, 0, False, 0x10000000) or \
@@ -205,8 +236,21 @@ def screen_ensure(wait_wm: bool = True, quick: bool = False) -> None:
     ST["size"] = tuple(G["screen_size"]())
     ST["mouse"] = (ST["size"][0] // 2, ST["size"][1] // 2)
     ST["q"] = queue.Queue()
-    ST["thread"] = threading.Thread(target=_worker, args=(desk, ST["q"]), daemon=True, name="agent-desktop")
+    ready, outcome = threading.Event(), {}
+    ST["thread"] = threading.Thread(target=_worker, args=(desk, ST["q"], (ready, outcome)),
+                                    daemon=True, name="agent-desktop")
     ST["thread"].start()
+    if not ready.wait(3) or not outcome.get("attached"):
+        q, ST["q"] = ST["q"], None
+        q.put(None)
+        thread = ST["thread"]
+        thread.join(3)
+        if not thread.is_alive():
+            U32.CloseDesktop(desk)
+            ST.update(desk=None, thread=None)
+        ST["err"] = f"SetThreadDesktop failed (error {outcome.get('error', 'timeout')})"
+        G["SCREEN"]["error"] = ST["err"]
+        raise _err("could not bind the agent desktop: " + ST["err"])
     S = G["SCREEN"]
     S.update({"display": DESK_NAME, "size": ST["size"], "wm_name": "Windows desktop", "started": time.time(),
               "error": "", "sandboxed": False})
@@ -215,7 +259,15 @@ def screen_ensure(wait_wm: bool = True, quick: bool = False) -> None:
 
 
 def screen_stop(reason: str = "") -> bool:
+    with _LIFECYCLE_LOCK:
+        return _stop_desktop(reason)
+
+
+def _stop_desktop(reason: str) -> bool:
     if not screen_running():
+        if ST["desk"] and ST["thread"] is not None and not ST["thread"].is_alive():
+            U32.CloseDesktop(ST["desk"])
+            ST.update(desk=None, thread=None, q=None, focus=0, active=0)
         return False
     with G["JOBS_LOCK"]:
         jobs = [j for j in G["JOBS"].values() if getattr(j, "kind", "") == "screen"]
@@ -234,6 +286,10 @@ def screen_stop(reason: str = "") -> bool:
         q.put(None)
     if ST["thread"]:
         ST["thread"].join(3)
+    if ST["thread"] is not None and ST["thread"].is_alive():
+        ST["err"] = "Agent desktop worker is still stopping"
+        G["SCREEN"]["error"] = ST["err"]
+        return False
     U32.CloseDesktop(ST["desk"])
     ST.update({"desk": None, "thread": None, "focus": 0, "active": 0})
     G["SCREEN"]["user"] = 0.0
@@ -355,44 +411,165 @@ def _activate(h: int) -> None:
 
 
 # ── снимок ──
+# All GDI surfaces are owned by the bound desktop worker. Cache allocations,
+# never pixels: PrintWindow is always called for the windows contributing
+# to this fresh region. Bounded retention keeps high-resolution windows
+# from pinning hundreds of megabytes.
+_CAPTURE_BUDGET = 32 * 1024 * 1024
+_CAPTURE_CACHE_ITEMS = 5
+
+
+class _Dib:
+    def __init__(self, width, height):
+        self.size = width * height * 4
+        self.dc = self.bmp = self.old = None
+        self.bits = ctypes.c_void_p()
+        self.dc = G32.CreateCompatibleDC(None)
+        if not self.dc:
+            raise OSError("CreateCompatibleDC failed")
+        try:
+            bmi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), width, -height,
+                                   1, 32, 0, 0, 0, 0, 0, 0)
+            self.bmp = G32.CreateDIBSection(self.dc, ctypes.byref(bmi), 0,
+                                            ctypes.byref(self.bits), None, 0)
+            if not self.bmp or not self.bits:
+                raise OSError("CreateDIBSection failed")
+            old = G32.SelectObject(self.dc, self.bmp)
+            if not old or old == ctypes.c_void_p(-1).value:
+                raise OSError("SelectObject failed")
+            self.old = old
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self.dc:
+            G32.GdiFlush()
+        if self.old and self.dc:
+            G32.SelectObject(self.dc, self.old)
+        if self.bmp:
+            G32.DeleteObject(self.bmp)
+        if self.dc:
+            G32.DeleteDC(self.dc)
+        self.dc = self.bmp = self.old = None
+
+
+class _CaptureBuffers:
+    def __init__(self):
+        self.canvas = None
+        self.windows = OrderedDict()
+        self.bytes = 0
+
+    def close(self):
+        if self.canvas is not None:
+            self.canvas[1].close()
+            self.canvas = None
+        for surface in self.windows.values():
+            surface.close()
+        self.windows.clear()
+        self.bytes = 0
+
+    def canvas_for(self, width, height):
+        key = (width, height)
+        if self.canvas is not None and self.canvas[0] == key:
+            return self.canvas[1], False
+        if self.canvas is not None:
+            self.canvas[1].close()
+            self.canvas = None
+        surface = _Dib(width, height)
+        if surface.size > _CAPTURE_BUDGET:
+            return surface, True
+        self.canvas = key, surface
+        return surface, False
+
+    def window_for(self, width, height):
+        key = (width, height)
+        if key in self.windows:
+            self.windows.move_to_end(key)
+            return self.windows[key], False
+        surface = _Dib(width, height)
+        if surface.size > _CAPTURE_BUDGET:
+            return surface, True
+        while self.windows and (self.bytes + surface.size > _CAPTURE_BUDGET or
+                                len(self.windows) >= _CAPTURE_CACHE_ITEMS):
+            _, old = self.windows.popitem(last=False)
+            self.bytes -= old.size
+            old.close()
+        self.windows[key] = surface
+        self.bytes += surface.size
+        return surface, False
+
+
+def _drop_capture_state():
+    buffers = getattr(TL, "capture_buffers", None)
+    if buffers is not None:
+        buffers.close()
+        del TL.capture_buffers
+
+
 def _capture(region) -> dict:
     W, H = ST["size"]
-    canvas = bytearray(bytes((BG[2], BG[1], BG[0], 255)) * (W * H))
-    wins = [w for w in _list_windows() if not w["minimized"]]
-    screen_dc = U32.GetDC(None)
-    for w in reversed(wins):                        # снизу вверх: верхние окна рисуются поверх
-        ww, wh = min(w["w"], 8192), min(w["h"], 8192)
-        bmi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), ww, -wh, 1, 32, 0, 0, 0, 0, 0, 0)
-        bits = ctypes.c_void_p()
-        dc = G32.CreateCompatibleDC(screen_dc)
-        bmp = G32.CreateDIBSection(dc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
-        if not bmp:
-            G32.DeleteDC(dc)
-            continue
-        old = G32.SelectObject(dc, bmp)
-        ok = U32.PrintWindow(w["id"], dc, 2) or U32.PrintWindow(w["id"], dc, 0)
-        if ok:
-            src = ctypes.string_at(bits, ww * wh * 4)
-            x0, y0 = max(0, w["x"]), max(0, w["y"])
-            x1, y1 = min(W, w["x"] + ww), min(H, w["y"] + wh)
-            if x1 > x0:
-                for yy in range(y0, y1):
-                    so = ((yy - w["y"]) * ww + (x0 - w["x"])) * 4
-                    do = (yy * W + x0) * 4
-                    canvas[do:do + (x1 - x0) * 4] = src[so:so + (x1 - x0) * 4]
-        G32.SelectObject(dc, old)
-        G32.DeleteObject(bmp)
-        G32.DeleteDC(dc)
-    U32.ReleaseDC(None, screen_dc)
     rx, ry, rw, rh = region or (0, 0, W, H)
-    if region:
-        data = bytearray()
-        for yy in range(ry, ry + rh):
-            data += canvas[(yy * W + rx) * 4:(yy * W + rx + rw) * 4]
-    else:
-        data = canvas
-    rgb = bytearray(rw * rh * 3)
-    rgb[0::3], rgb[1::3], rgb[2::3] = data[2::4], data[1::4], data[0::4]
+    if rw <= 0 or rh <= 0 or rx < 0 or ry < 0 or rx + rw > W or ry + rh > H:
+        raise _err("capture region outside the agent screen")
+    wins = []
+    for w in reversed(_list_windows()):      # bottom to top; respect z-order
+        if w["minimized"]:
+            continue
+        ww, wh = min(w["w"], 8192), min(w["h"], 8192)
+        x0, y0 = max(rx, w["x"]), max(ry, w["y"])
+        x1, y1 = min(rx + rw, w["x"] + ww), min(ry + rh, w["y"] + wh)
+        if x0 < x1 and y0 < y1:              # off-region windows never block a crop
+            wins.append((w, ww, wh, x0, y0, x1, y1))
+    buffers = getattr(TL, "capture_buffers", None)
+    if buffers is None:
+        TL.capture_buffers = buffers = _CaptureBuffers()
+    canvas, transient = buffers.canvas_for(rw, rh)
+    try:
+        # GDI -> CPU access requires flushing prior queued draws.
+        G32.GdiFlush()
+        ctypes.memmove(canvas.bits, bytes((BG[2], BG[1], BG[0], 255)) * (rw * rh), canvas.size)
+        for w, ww, wh, x0, y0, x1, y1 in wins:
+            try:
+                scratch, disposable = buffers.window_for(ww, wh)
+            except OSError:
+                continue
+            try:
+                # A partially painted window must never reveal pixels from a
+                # different window or an earlier capture.
+                G32.GdiFlush()
+                ctypes.memset(scratch.bits, 0, scratch.size)
+                ok = U32.PrintWindow(w["id"], scratch.dc, 2)
+                if not ok:
+                    G32.GdiFlush()
+                    ctypes.memset(scratch.bits, 0, scratch.size)
+                    ok = U32.PrintWindow(w["id"], scratch.dc, 0)
+                if ok:
+                    if not G32.BitBlt(canvas.dc, x0-rx, y0-ry, x1-x0, y1-y0,
+                                      scratch.dc, x0-w["x"], y0-w["y"], 0x00CC0020):
+                        # Rare GDI compatibility failure: copy the same
+                        # clipped BGRX rows directly, never retry PrintWindow.
+                        G32.GdiFlush()
+                        n = (x1-x0)*4
+                        for yy in range(y0,y1):
+                            src = scratch.bits.value + ((yy-w["y"])*ww + x0-w["x"])*4
+                            dst = canvas.bits.value + ((yy-ry)*rw + x0-rx)*4
+                            ctypes.memmove(dst, src, n)
+            finally:
+                if disposable:
+                    G32.GdiFlush()
+                    scratch.close()
+        G32.GdiFlush()
+        data = ctypes.string_at(canvas.bits, canvas.size)
+    finally:
+        if transient:
+            canvas.close()
+    try:
+        from PIL import Image
+        rgb = bytearray(Image.frombytes("RGB", (rw, rh), data, "raw", "BGRX").tobytes())
+    except ImportError:                      # stdlib-only portable deployments
+        rgb = bytearray(rw * rh * 3)
+        rgb[0::3], rgb[1::3], rgb[2::3] = data[2::4], data[1::4], data[0::4]
     return {"x": rx, "y": ry, "w": rw, "h": rh, "W": W, "H": H, "rgb": rgb, "crc": zlib.crc32(rgb),
             "mouse": ST["mouse"], "time": time.time()}
 
@@ -406,7 +583,8 @@ def screen_grab(region=None) -> dict:
 def _screen_bands(n: int = 25) -> list[int]:
     fr = screen_grab()
     data, step = fr["rgb"], max(1, (fr["H"] + n - 1) // n) * fr["W"] * 3
-    return [zlib.crc32(data[i:i + step]) for i in range(0, len(data), step)]
+    view = memoryview(data)
+    return [zlib.crc32(view[i:i + step]) for i in range(0, len(data), step)]
 
 
 # ── ввод ──

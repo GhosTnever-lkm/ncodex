@@ -41,6 +41,16 @@ def init_runtime(cfg: dict) -> None:
         on_report=_on_swarm_report,
         is_paused=lambda: bool(RUNTIME.get("paused")),
     )
+    try:
+        API_SUBAGENTS.configure(
+            CONFIG_DIR,
+            SWARM,
+            get_runtime=lambda: RUNTIME,
+            get_tool_defs=tool_defs,
+            log_fn=log,
+        )
+    except Exception as _api_sub_err:  # noqa: BLE001
+        log(f"не удалось инициализировать API-субагентов: {_api_sub_err}")
     if command_mode() == "sandbox":
         ok, why = check_sandbox()
         SANDBOX.update(ok=ok, why=why)

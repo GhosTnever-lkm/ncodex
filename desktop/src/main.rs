@@ -36,18 +36,18 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
-    OpenEventW, OpenProcess, SetEvent, WaitForMultipleObjects, EVENT_MODIFY_STATE, INFINITE,
-    PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
+    OpenEventW, OpenProcess, SetEvent, TerminateProcess, WaitForMultipleObjects, EVENT_MODIFY_STATE,
+    INFINITE, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    LoadImageW, SendMessageW, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GCLP_HBRBACKGROUND, GWL_EXSTYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON,
-    LR_DEFAULTSIZE, LR_LOADFROMFILE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WM_SETICON,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, LoadImageW, SendMessageTimeoutW, SendMessageW, SetClassLongPtrW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GCLP_HBRBACKGROUND, GWL_EXSTYLE, ICON_BIG,
+    ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WM_NULL, WM_SETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 #[link(name = "user32")]
@@ -155,18 +155,98 @@ fn remove_hwnd_file(state_dir: &Path) {
     let _ = fs::remove_file(hwnd_file_path(state_dir));
 }
 
-fn read_live_hwnd(state_dir: &Path) -> Option<HWND> {
+fn read_hwnd_record(state_dir: &Path) -> Option<(u32, HWND)> {
     let raw = fs::read_to_string(hwnd_file_path(state_dir)).ok()?;
-    let (_, hwnd_str) = raw.trim().split_once(':')?;
+    let (pid_str, hwnd_str) = raw.trim().split_once(':')?;
+    let pid: u32 = pid_str.parse().ok()?;
     let val: usize = hwnd_str.parse().ok()?;
-    if val == 0 {
+    if pid <= 4 || val == 0 {
         return None;
     }
     let hwnd = val as HWND;
-    if unsafe { IsWindow(hwnd) != 0 } {
-        Some(hwnd)
-    } else {
-        None
+    if unsafe { IsWindow(hwnd) == 0 } {
+        return None;
+    }
+    let mut owner_pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut owner_pid);
+    }
+    if owner_pid != pid {
+        return None;
+    }
+    Some((pid, hwnd))
+}
+
+fn read_live_hwnd(state_dir: &Path) -> Option<HWND> {
+    read_hwnd_record(state_dir).map(|(_, hwnd)| hwnd)
+}
+
+fn is_hwnd_responsive(hwnd: HWND, timeout_ms: u32) -> bool {
+    unsafe {
+        if IsWindow(hwnd) == 0 || IsHungAppWindow(hwnd) != 0 {
+            return false;
+        }
+        let mut res: usize = 0;
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            0,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            timeout_ms,
+            &mut res,
+        ) != 0
+    }
+}
+
+fn terminate_process_tree(root_pid: u32) {
+    unsafe {
+        let my_pid = GetCurrentProcessId();
+        if root_pid <= 4 || root_pid == my_pid {
+            return;
+        }
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        let mut order = vec![root_pid];
+        if snap != INVALID_HANDLE_VALUE && !snap.is_null() {
+            let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+            pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snap, &mut pe) != 0 {
+                loop {
+                    children
+                        .entry(pe.th32ParentProcessID)
+                        .or_default()
+                        .push(pe.th32ProcessID);
+                    if Process32NextW(snap, &mut pe) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+
+            let mut visited: HashSet<u32> = HashSet::new();
+            visited.insert(root_pid);
+            let mut i = 0;
+            while i < order.len() {
+                let pid = order[i];
+                i += 1;
+                if let Some(kids) = children.get(&pid) {
+                    for &kid in kids {
+                        if kid > 4 && kid != my_pid && visited.insert(kid) {
+                            order.push(kid);
+                        }
+                    }
+                }
+            }
+        }
+        // Terminate descendants first, then root_pid
+        for &pid in order.iter().rev() {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !h.is_null() {
+                let _ = TerminateProcess(h, 1);
+                CloseHandle(h);
+            }
+        }
     }
 }
 
@@ -680,27 +760,99 @@ fn main() {
 
     // Support "--quit" / "--close" so tray Exit cleanly terminates any resident ncodex-app process
     if env::args().any(|a| a == "--quit" || a == "--close") {
+        let target = read_hwnd_record(&state_dir);
         let signaled = signal_named_event(QUIT_EVENT_NAME);
         app_log(&state_dir, &format!("--quit sent signaled={}", signaled));
+        if let Some((old_pid, old_hwnd)) = target {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(2200) {
+                if unsafe { IsWindow(old_hwnd) == 0 } {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+            if unsafe { IsWindow(old_hwnd) != 0 } {
+                app_log(
+                    &state_dir,
+                    &format!("--quit target pid={} unresponsive -> terminating zombie tree", old_pid),
+                );
+                terminate_process_tree(old_pid);
+                remove_hwnd_file(&state_dir);
+            }
+        }
         return;
     }
 
-    // 1. Single-instance Win32 mutex: wake & show existing resident window instead of spawning duplicates
+    // 1. Single-instance Win32 mutex: wake & show existing resident window, or recover from a hung zombie
     let mutex_name = to_wide(MUTEX_NAME);
-    let mutex_handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    let mut mutex_handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
     let already_running = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
     if already_running {
         if let Some(ref u) = cli_url {
             let _ = fs::write(wake_url_path(&state_dir), u);
         }
-        let signaled = signal_named_event(SHOW_EVENT_NAME);
-        if !signaled {
-            let _ = focus_existing_window(&state_dir);
+        let existing = read_hwnd_record(&state_dir);
+        let mut zombie_pid: Option<u32> = None;
+
+        if let Some((old_pid, old_hwnd)) = existing {
+            if !is_hwnd_responsive(old_hwnd, 1200) {
+                zombie_pid = Some(old_pid);
+            } else {
+                let signaled = signal_named_event(SHOW_EVENT_NAME);
+                if !signaled {
+                    let _ = focus_existing_window(&state_dir);
+                }
+                let start = Instant::now();
+                let mut visible = unsafe { IsWindowVisible(old_hwnd) != 0 };
+                while !visible && start.elapsed() < Duration::from_millis(1500) {
+                    thread::sleep(Duration::from_millis(100));
+                    visible = unsafe { IsWindowVisible(old_hwnd) != 0 };
+                }
+                if !visible {
+                    zombie_pid = Some(old_pid);
+                }
+            }
+        } else {
+            let signaled = signal_named_event(SHOW_EVENT_NAME);
+            if !signaled {
+                let _ = focus_existing_window(&state_dir);
+            }
         }
-        if !mutex_handle.is_null() {
-            unsafe { CloseHandle(mutex_handle) };
+
+        if let Some(old_pid) = zombie_pid {
+            app_log(
+                &state_dir,
+                &format!(
+                    "existing instance pid={} unresponsive/unshown -> terminating zombie tree and taking over",
+                    old_pid
+                ),
+            );
+            if !mutex_handle.is_null() {
+                unsafe { CloseHandle(mutex_handle) };
+            }
+            terminate_process_tree(old_pid);
+            remove_hwnd_file(&state_dir);
+            let mut acquired = false;
+            for _ in 0..10 {
+                thread::sleep(Duration::from_millis(150));
+                mutex_handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+                if unsafe { GetLastError() != ERROR_ALREADY_EXISTS } {
+                    acquired = true;
+                    break;
+                }
+                if !mutex_handle.is_null() {
+                    unsafe { CloseHandle(mutex_handle) };
+                }
+            }
+            if !acquired {
+                mutex_handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+            }
+        } else {
+            if !mutex_handle.is_null() {
+                unsafe { CloseHandle(mutex_handle) };
+            }
+            return;
         }
-        return;
     }
 
     app_log(&state_dir, "starting ncodex-app (resident tray-hibernating mode)");
@@ -720,6 +872,7 @@ fn main() {
     let show_raw = show_evt as usize;
     let quit_raw = quit_evt as usize;
     if show_raw != 0 && quit_raw != 0 {
+        let state_dir_waiter = state_dir.clone();
         thread::spawn(move || {
             let handles = [show_raw as HANDLE, quit_raw as HANDLE];
             loop {
@@ -730,7 +883,10 @@ fn main() {
                     }
                 } else if res == WAIT_OBJECT_0 + 1 {
                     let _ = proxy.send_event(UserEvent::Quit);
-                    break;
+                    thread::sleep(Duration::from_millis(1800));
+                    remove_hwnd_file(&state_dir_waiter);
+                    app_log(&state_dir_waiter, "quit event waiter watchdog forcing exit(0)");
+                    std::process::exit(0);
                 } else {
                     break;
                 }

@@ -104,13 +104,13 @@ const WEB3D = (() => {
     if (!aiList.length) {
       const recent = visibleSess().sort((a, b) => (b.last || 0) - (a.last || 0)).slice(0, 1);
       if (recent.length) { aiList = recent; aiDim = true; }
-      else { aiList = [{id: 'default', client: _t('web3d.leg_clients'), calls: 0}]; aiDim = true; }
+      else { aiList = [{id: 'default', client: _t('web3d.leg_mcp_groups'), calls: 0}]; aiDim = true; }
     }
     aiList.forEach((s, i) => {
       const ang = (i / Math.max(aiList.length, 1)) * Math.PI * 2 + 0.4;
       const rad = aiList.length === 1 ? 0 : 132;
       const nid = 'ai:' + s.id;
-      const lbl = s.id === 'default' ? _t('web3d.leg_clients') : (sessLabel(s.id) || s.client || 'AI');
+      const lbl = s.id === 'default' ? _t('web3d.leg_mcp_groups') : (sessLabel(s.id) || s.client || 'AI');
       const col = aiDim ? '#6b7280' : th.aiColor;
       const meta = s.id === 'default'
         ? _t('web3d.waiting_ai')
@@ -276,7 +276,7 @@ const WEB3D = (() => {
     if (dot) dot.className = 'pdot' + (act ? ' hot' : '');
     if (st) st.textContent = act
       ? `Live: ${act}`
-      : _t('web3d.status_live', {ai: S.sess.size, nodes: W.nodes.size});
+      : _t('web3d.groups_live', {groups:visibleSess().filter(sessActive).length, nodes:W.nodes.size});
     if (b) { b.textContent = act ? String(act) : ''; b.classList.toggle('hot', act > 0); }
   }
 

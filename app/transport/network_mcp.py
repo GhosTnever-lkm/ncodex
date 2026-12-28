@@ -1,6 +1,8 @@
 """ncodex module: Happ proxy utils, chat sessions, Tool Profiles, batch_run & MCP HTTP server."""
 from __future__ import annotations
 
+from core.desktop_cursors import CursorError, DesktopCursors, cursor_label
+
 # ───────────────────────────── сеть: Happ, прокси, проверки ─────────────────────────────
 # Happ по умолчанию: SOCKS5 127.0.0.1:10808 и HTTP 127.0.0.1:10809; остальное — другие клиенты.
 COMMON_SOCKS = [10808, 1080, 2080, 7890, 7891, 10810, 20170, 1081]
@@ -208,6 +210,11 @@ ACT_LOCK = threading.RLock()
 MSG_COND = threading.Condition(ACT_LOCK)
 SESSIONS: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
 CALLS: collections.deque = collections.deque(maxlen=400)
+ACTIVE_CALLS: dict[int, dict] = {}
+WIRE_INITIALIZED: collections.OrderedDict[str, float] = collections.OrderedDict()
+WIRE_REGISTRY_LIMIT = 2000
+WIRE_REGISTRY_EVICTED = False
+ACTIVITY_STATS_REV = 0
 MESSAGES: collections.deque = collections.deque(maxlen=400)
 _COUNTERS = {"call": 0, "msg": 0}
 CTX = threading.local()          # какой чат сейчас вызывает инструмент (для message_user и т.п.)
@@ -256,14 +263,20 @@ def session_touch(sid: str | None, ip: str, client: dict | None = None, protocol
         s = SESSIONS.get(key)
         if s is None:
             s = {"id": key, "client": "", "client_version": "", "protocol": "", "ip": ip, "created": now,
-                 "last": now, "calls": 0, "errors": 0, "closed": False, "busy": None, "anon": not sid,
+                 "last": now, "calls": 0, "errors": 0, "closed": False, "busy": None, "active_calls": 0, "anon": not sid,
                  "connections": 0}
+            remaining = [c for c in ACTIVE_CALLS.values() if c["sid"] == key]
+            s["active_calls"] = len(remaining)
+            s["busy"] = remaining[-1]["tool"] if remaining else None
             SESSIONS[key] = s
             while len(SESSIONS) > 60:
                 SESSIONS.popitem(last=False)
         if fresh:
             s["connections"] = s.get("connections", 0) + 1
         s.update(last=now, ip=ip, closed=False)
+        if sid in WIRE_INITIALIZED:
+            WIRE_INITIALIZED[sid] = now
+            WIRE_INITIALIZED.move_to_end(sid)
         if client:
             s["client"] = cname
             s["client_version"] = str(client.get("version") or "")[:40]
@@ -279,6 +292,46 @@ def session_close(sid: str) -> None:
     """DELETE от клиента: сама MCP-сессия закончилась, а чат живёт дальше (до паузы CHAT_GAP)."""
     with ACT_LOCK:
         SID_CHAT.pop(sid, None)
+        WIRE_INITIALIZED.pop(sid, None)
+    _emit_activity_stats()
+
+
+def session_initialized(sid: str) -> None:
+    """Statistics for server-issued sessions, not authorization or agent identity."""
+    global WIRE_REGISTRY_EVICTED
+    if not sid:
+        return
+    with ACT_LOCK:
+        WIRE_INITIALIZED[sid] = time.time()
+        WIRE_INITIALIZED.move_to_end(sid)
+        while len(WIRE_INITIALIZED) > WIRE_REGISTRY_LIMIT:
+            WIRE_INITIALIZED.popitem(last=False)
+            WIRE_REGISTRY_EVICTED = True
+    _emit_activity_stats()
+
+
+def activity_stats() -> dict:
+    global ACTIVITY_STATS_REV
+    with ACT_LOCK:
+        ACTIVITY_STATS_REV += 1
+        now = time.time()
+        return {
+            "rev": ACTIVITY_STATS_REV,
+            "tracked_initialized_sessions": len(WIRE_INITIALIZED),
+            "wire_registry_limit": WIRE_REGISTRY_LIMIT,
+            "wire_registry_evicted": WIRE_REGISTRY_EVICTED,
+            "recent_wire_sessions": sum(now - t <= 60 for t in WIRE_INITIALIZED.values()),
+            "wire_recent_window_sec": 60,
+            "active_external_calls": len(ACTIVE_CALLS),
+            "estimated_recent_groups": sum(now - g["last"] <= CHAT_GAP for g in SESSIONS.values()),
+            "estimated_group_window_sec": CHAT_GAP,
+            "unknown_chatgpt_identity": True,
+        }
+
+
+def _emit_activity_stats() -> None:
+    # Revision lets the UI discard late snapshots from parallel emitters.
+    BUS.emit("activity_stats", activity_stats())
 
 
 def _ui_value(v, limit: int):
@@ -307,25 +360,33 @@ def call_begin(key: str, name: str, args: dict) -> dict:
         if is_new_file is not None:
             rec["is_new_file"] = is_new_file
         CALLS.append(rec)
+        ACTIVE_CALLS[rec["id"]] = rec
         s = SESSIONS.get(key)
         if s:
             s["calls"] += 1
             s["busy"] = name
+            s["active_calls"] = sum(c["sid"] == key for c in ACTIVE_CALLS.values())
             s["last"] = time.time()
         snap = dict(s) if s else None
     BUS.emit("call", dict(rec))
     if snap:
         BUS.emit("session", snap)
+    _emit_activity_stats()
     return rec
 
 
 def call_end(rec: dict, ok: bool, text: str, msgs: list[dict]) -> None:
     with ACT_LOCK:
+        if rec["id"] not in ACTIVE_CALLS:
+            return
         rec.update(end=time.time(), ms=int((time.time() - rec["start"]) * 1000), ok=ok,
                    result=clip(text, 6000, "result"), msgs=[m["id"] for m in msgs])
+        ACTIVE_CALLS.pop(rec["id"], None)
         s = SESSIONS.get(rec["sid"])
         if s:
-            s["busy"] = None
+            remaining = [c for c in ACTIVE_CALLS.values() if c["sid"] == rec["sid"]]
+            s["active_calls"] = len(remaining)
+            s["busy"] = remaining[-1]["tool"] if remaining else None
             s["last"] = time.time()
             if not ok:
                 s["errors"] += 1
@@ -333,6 +394,7 @@ def call_end(rec: dict, ok: bool, text: str, msgs: list[dict]) -> None:
     BUS.emit("call", dict(rec))
     if snap:
         BUS.emit("session", snap)
+    _emit_activity_stats()
 
 
 def post_message(sender: str, text: str, target: str | None = None, kind: str = "info",
@@ -653,20 +715,48 @@ SCREEN_HELP = """Hidden Agent Screen (invisible desktop separate from the user's
 WIN_HELP_PLAIN = """Real User Desktop Automation (Windows persistent STA worker, DWM exact bounds, Per-Monitor V2 DPI):
 Recommended order (fastest & zero mouse steal first!):
 1. list_windows() -> visible top-level windows (0x hwnd, proc, title, DWM bounds without Win11 shadow).
-2. win_look(window=, mode='controls'|'all'|'text'|'ocr', find=, automation_id=, control_type=, fast=true, diff=true, image=false, grid=false, grid_step=100)
-   - Controls show `#automation_id` when available! Use fast=true on first scan, diff=true after actions (huge token savings).
-   - If UIA is empty (Canvas/games/legacy), use mode='ocr' (in-memory WinRT OCR + 0.8s cache) or image=true + grid=true (labeled screen-space coords!).
-3. win_act(actions=[...], look=false, look_mode='fast'|'diff'|'full'):
+2. win_look(window=, mode='controls'|'all'|'text'|'ocr', find=, automation_id=, control_type=, match='exact'|'fuzzy', fast=true, diff=true, image=false, grid=false, grid_step=100)
+   - Prefer a known HWND, then a precise #automation_id/control_type selector. Use match='exact' for whole name/ID (not substring/value matches); default 'fuzzy'.
+   - Start with fast=true and a small limit; diff=true on the same cursor/window/view returns changes against its last unfiltered observation.
+   - If UIA is empty (canvas/legacy), use mode='ocr'; add image=true when the layout matters, grid=true for screen coordinates.
+3. win_act(actions=[...], look=false, look_mode='fast'|'diff'|'full'|'controls'|'all'|'text'|'ocr'):
+   Up to 6 logical desktop cursors. Concurrent MCP sessions get distinct cursors.
+   Agents sharing one transport must pass distinct, stable top-level cursor_id (alias agent_id)
+   on both win_act and win_look. It is a cursor label, not a Swarm role or permission.
+   Keep the Mcp-Session-Id from initialize on every call. Stateless clients share the legacy default cursor.
+   Target explicit windows for background parallelism; foreground input still shares one Windows mouse.
+   A parallel batch_run with only win_act/win_look uses up to six workers by default.
+   Authenticated MCP DELETE releases that session's lanes; inactive lanes expire after 60 seconds.
+   Under capacity pressure any idle cursor can be reclaimed, preferring unnamed and least recently
+   used cursors. Active/queued work is never displaced. Reconnecting clients can keep issuing
+   calls without waiting for TTL, even with labels. A label cannot claim another MCP session's
+   cursor: use a sustained MCP session for continuity; reclaimed cursors get fresh identities.
    - Background UIA (0 mouse move, preferred!): invoke, set_value(value=), toggle, select, expand, collapse, focus_el, scroll_to, get
-     Target precisely by text=, automation_id=, control_type= (e.g. 'btn'/'button', 'edit', 'chk'), index=.
+     Target precisely by text=, automation_id=, control_type= (e.g. 'btn'/'button', 'edit', 'chk'), match='exact'|'fuzzy', index=.
    - Smart click_el / click_text / click / scroll: strategy='auto'|'uia'|'background'|'hardware'.
      In 'auto', Ncodex tries UIA Invoke -> PostMessageW (classic Win32) -> fast SendInput with instant real-mouse restore!
      Response tag shows actual method used: [uia:invoke], [bg], or [hw+restore].
-   - Other actions: double_click, triple_click, right_click, middle_click, move, hover(seconds=), drag, type, paste (restores clipboard), key, focus, maximize, minimize, restore, close, wait, wait_for(window=, text=, seconds=).
+   - Combine dependent actions on an explicit HWND in one call, including condition waits instead of guessed sleeps:
+     wait_for(window=, text=, automation_id=, control_type=, match=, state='present'|'absent'|'ready'|'disabled'|'focused', seconds=).
+     Default state='present', timeout 5s (bounded 0.2..20s; timeout alias accepted). For a window alone use present/absent/focused; ready/disabled require an element selector.
+     ready=visible enabled element; disabled=visible disabled element; focused=focused element or active window. A failed provider read is not proof of absence.
+   - Use look_mode='diff' for a fresh compact result after a successful batch, or look=true for a fast scan.
+     full is the legacy normal controls view. controls/all/text/ocr select the corresponding win_look mode. No extra win_look call needed.
+     If a batch fails, isError and completion counts identify partial execution. Re-observe current state; never replay a failed mutation batch automatically.
+   - Up to 128 actions in one win_act. For a GUI sequence requiring uninterrupted physical focus,
+     use atomic_input=true with one explicit HWND on every input action. This reserves the shared
+     physical gate (including the final look); it is not simultaneous hardware input. Ordinary
+     separate-window UIA batches still run in parallel. Foreground macro: move, hover, clicks,
+     drag, scroll, key, type, paste, focus, wait; explicit waits total <=8s, active budget <=20s.
+     Use ordinary win_act for UIA get/invoke, wait_for or dynamic windows.
+     Key supports space-separated physical combinations, e.g. keys='a d d space c u b e';
+     use separate wait/key actions when application context changes. A batch has <=512 expanded
+     key taps including repeat. Macros remain cancellable at each action and physical key.
+   - Other actions: double_click, triple_click, right_click, middle_click, move, hover(seconds=), drag, type, paste (restores clipboard), key, focus, maximize, minimize, restore, close, wait.
    - Safety: windows in data/state/win_block.txt are refused; STOP_WIN file or Pause key aborts."""
 
 WIN_HELP_OVERLAY = """
-   - Visual Guide & Skydive Overlay 2.0 (native Rust 60-144fps, dual-cursor, stays softly visible as 'ИИ думает...' between calls):
+   - Visual Guide & Skydive Overlay (native renderer; up to six virtual cursors and one real pointer):
      - Extra win_act params: mode='control'|'guide', speed='turbo'|'fast'|'normal'|'smooth'|'instant'.
      - mode='guide': virtual AI cursor, highlights, ripples & arrows ONLY (never clicks or types!).
      - Extra actions: highlight(x,y,w,h or text=, label=, color=, seconds=), arrow(x,y or text=, from_x=, from_y=, label=, color=, seconds=), annotate(...), clear_overlay.
@@ -876,7 +966,7 @@ def tool_defs(include_all: bool = False) -> list[dict]:
         tool_list_dir)
     add("read_file", "Прочитать файл", "read", ANN_RO,
         "Read numbered text lines (do not copy line numbers into edits).",
-        _obj({"path": _ps(), "offset": _pi("1-based"), "limit": _pi("def 800, max 5000")}, ("path",)),
+        _obj({"path": _ps(), "offset": _pi("1-based"), "limit": _pi("def 800, max 5000"), "count_total": _pb("Count total lines (default true; false stops at requested page)")}, ("path",)),
         tool_read_file)
     add("file_outline", "Карта кода", "read", ANN_RO,
         "Fast symbol/heading outline with line numbers. Use before read_file on large files.",
@@ -941,7 +1031,7 @@ def tool_defs(include_all: bool = False) -> list[dict]:
         _obj({"calls": {"type": "array", "items": _obj({"tool": _ps(), "arguments": {"type": "object"}}, ("tool",))},
               "sequential": _pb("run calls strictly in order (def false)"),
               "stop_on_error": _pb("stop sequential chain on first error (def true when sequential=true)"),
-              "max_workers": _pi("1-8 (def 4, parallel mode)")}, ("calls",)),
+              "max_workers": _pi("1-8 (default 4, or 6 for a desktop-only parallel batch)")}, ("calls",)),
         tool_batch_run)
     add("job_output", "Вывод фоновой задачи", "cmd", ANN_RO,
         "Read background job output (omit job_id to list all).",
@@ -988,14 +1078,23 @@ def tool_defs(include_all: bool = False) -> list[dict]:
         "List visible desktop windows.",
         _obj({}), (lambda a: _win_call(_WIN.list_windows, a)) if _WIN else tool_list_windows)
     if _WIN:
+        match_prop = {"type": "string", "enum": ["fuzzy", "exact"],
+                      "description": "Selector matching. fuzzy (default) allows substring/value matches; exact uses the whole name/automation ID or OCR text."}
+        cursor_props = {
+            k: {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,64}$",
+                "maxLength": 64, "minLength": 1,
+                "description": "Optional desktop cursor label within this connection; NOT a permission. "
+                               "Use a distinct label per agent on shared connections."}
+            for k in ("cursor_id", "agent_id")
+        }
         add("win_look", "Элементы окна", "cmd", ANN_RO,
-            "Inspect real desktop window via UIA/OCR (DWM exact bounds, #automation_id, control_type, fast=true, diff=true, image+grid=true). Guide: ncodex_help(topic='win').",
+            "Inspect a real desktop window via UIA/OCR. Prefer HWND, automation_id/control_type + match=exact, then fast=true and diff=true to reduce observations. mode=ocr with image=true returns text and screenshot. Guide: ncodex_help(topic='win').",
             _obj({"window": _ps(), "mode": {"type": "string", "enum": ["controls", "all", "text", "ocr"]},
-                  "find": _ps(), "automation_id": _ps(), "control_type": _ps(),
+                  "find": _ps(), "automation_id": _ps(), "control_type": _ps(), "match": dict(match_prop),
                   "limit": _pi(), "region": {"type": "array", "items": {"type": "integer"}},
                   "offset": _pi(), "max_chars": _pi(), "visible": _pb(),
                   "image": _pb(), "grid": _pb(), "grid_step": _pi("50-400 (def 100)"),
-                  "fast": _pb(), "diff": _pb()}),
+                  "fast": _pb(), "diff": _pb(), **cursor_props}),
             lambda a: _win_call(_WIN.win_look, a))
         ov_on = _win_overlay_on()
         wa_actions = [
@@ -1009,16 +1108,25 @@ def tool_defs(include_all: bool = False) -> list[dict]:
             "action": {"type": "string", "enum": wa_actions + (["highlight", "arrow", "annotate", "clear_overlay"] if ov_on else [])},
             "x": _pi(), "y": _pi(), "to_x": _pi(), "to_y": _pi(),
             "text": _ps(), "automation_id": _ps(), "control_type": _ps(),
+            "match": dict(match_prop),
+            "state": {"type": "string", "enum": ["present", "absent", "ready", "disabled", "focused"],
+                      "description": "wait_for condition (default present); ready/disabled require an element selector; focused accepts a window or element."},
             "strategy": {"type": "string", "enum": ["auto", "uia", "background", "hardware"]},
             "value": _ps(), "label": _ps(),
             "region": {"type": "array", "items": {"type": "integer"}},
             "button": _ps(), "count": _pi(), "keys": _ps(), "window": _ps(), "index": _pi(),
-            "direction": _ps(), "amount": _pi(), "repeat": _pi(), "modifiers": _ps(), "seconds": {"type": "number"},
+            "direction": _ps(), "amount": _pi(), "repeat": _pi(), "modifiers": _ps(),
+            "seconds": {"type": "number", "description": "wait/hover/highlight duration; for wait_for, timeout 0.2–20s (default 5)."},
+            "timeout": {"type": "number", "description": "wait_for alias for seconds; ignored when seconds is supplied."},
         }
         wa_top_props = {
-            "actions": {"type": "array", "items": _obj(wa_item_props, ("action",))},
-            "look": _pb(),
-            "look_mode": {"type": "string", "enum": ["fast", "diff", "full"]},
+            **cursor_props,
+            "actions": {"type": "array", "minItems": 1, "maxItems": getattr(_WIN, "MAX_ACTIONS", 128),
+                        "items": _obj(wa_item_props, ("action",))},
+            "atomic_input": _pb("Optional foreground macro (one explicit HWND and physical gate throughout); <=8s explicit waits and 20s active budget. Emergency stop remains active."),
+            "look": _pb("After a successful batch, perform a fast observation in the same call."),
+            "look_mode": {"type": "string", "enum": ["fast", "diff", "full", "controls", "all", "text", "ocr"],
+                          "description": "Post-batch observation; this field itself requests it. fast=small UIA scan, diff=changes, full=legacy normal controls view; other modes match win_look."},
         }
         if ov_on:
             wa_item_props.update({"from_x": _pi(), "from_y": _pi(), "w": _pi(), "h": _pi(), "color": _ps()})
@@ -1027,9 +1135,9 @@ def tool_defs(include_all: bool = False) -> list[dict]:
                 "speed": {"type": "string", "enum": ["turbo", "fast", "normal", "smooth", "instant"]},
             })
         wa_desc = (
-            "Dual-cursor Windows control with native Rust 60-144fps Skydive Overlay (UIA/PostMessage/SendInput+restore; guide mode, wait_for, hover, look_mode=diff). Guide: ncodex_help(topic='win')."
+            "Control Windows with up to six logical cursors. Use explicit HWNDs and exact selectors, group up to 128 dependent actions with wait_for states, then look_mode=diff. Use atomic_input=true for a single-window foreground macro; distinct UIA windows run in parallel and hardware input is serialized. Guide: ncodex_help(topic='win')."
             if ov_on else
-            "Control real Windows desktop (UIA/PostMessage/SendInput+restore; wait_for, hover, look_mode=diff). Guide: ncodex_help(topic='win')."
+            "Control real Windows desktop (UIA/PostMessage/SendInput+restore). Use exact selectors, dependent actions with wait_for states, and post-batch look_mode=diff. Guide: ncodex_help(topic='win')."
         )
         add("win_act", "Управление окнами", "cmd", ANN_CMD,
             wa_desc,
@@ -1200,11 +1308,6 @@ def tool_batch_run(args: dict):
     mcp = RUNTIME.get("mcp")
     if mcp is None:
         raise ToolError("MCP server runtime is not active")
-    try:
-        max_workers = max(1, min(8, int(args.get("max_workers") or 4)))
-    except (TypeError, ValueError):
-        max_workers = 4
-
     normalized = []
     for idx, item in enumerate(calls):
         if not isinstance(item, dict):
@@ -1221,7 +1324,17 @@ def tool_batch_run(args: dict):
             raise ToolError(f"calls[{idx}].arguments must be an object")
         normalized.append((idx, tname, targs))
 
+    default_workers = 6 if all(tname in ("win_act", "win_look") for _, tname, _ in normalized) else 4
+    try:
+        max_workers = max(1, min(8, int(args.get("max_workers") or default_workers)))
+    except (TypeError, ValueError):
+        max_workers = default_workers
+
     parent_key = getattr(CTX, "session", None)
+    # Worker threads do not inherit thread-locals. Preserve the actual wire owner;
+    # a panel chat key can intentionally merge unrelated connections.
+    wire_sid = getattr(CTX, "wire_sid", None)
+    wire_peer = getattr(CTX, "wire_peer", "batch")
     parent_aid = str(args.get("agent_id") or "").strip() or None
     t_start = time.time()
     collected_images: list[tuple[str, bytes]] = []
@@ -1239,6 +1352,8 @@ def tool_batch_run(args: dict):
             # Проверяем файловые замки Роя перед подвызовом (с пробросом agent_id)
             if parent_key:
                 chk_args = dict(targs, agent_id=parent_aid) if (parent_aid and "agent_id" not in targs) else targs
+                if tname in ("win_act", "win_look"):
+                    chk_args = {k: v for k, v in chk_args.items() if k not in ("agent_id", "cursor_id")}
                 lock_err = SWARM.check_file_locks(parent_key, tname, chk_args)
                 if lock_err:
                     return {
@@ -1246,7 +1361,9 @@ def tool_batch_run(args: dict):
                         "ms": int((time.time() - t0) * 1000), "result": lock_err,
                     }
             # internal=True: не срываем Reply Gate посередине батча (сообщения доставит сам batch_run в конце)
-            sub_ctx = {"key": parent_key, "ip": "batch", "internal": True} if parent_key else {"ip": "batch", "internal": True}
+            sub_ctx = {"key": parent_key, "ip": wire_peer, "sid": wire_sid, "internal": True}
+            if tname in ("win_act", "win_look") and parent_aid and not ({"agent_id", "cursor_id"} & targs.keys()):
+                targs = dict(targs, cursor_id=parent_aid)
             res = mcp.call_tool({"name": tname, "arguments": targs}, sub_ctx)
             is_err = bool(res.get("isError"))
             texts = []
@@ -1265,6 +1382,7 @@ def tool_batch_run(args: dict):
                 "index": idx,
                 "tool": tname,
                 "ok": not is_err,
+                **({"desktop": res["structuredContent"]} if tname == "win_act" and "structuredContent" in res else {}),
                 "ms": int((time.time() - t0) * 1000),
                 "result": "\n".join(texts),
             }
@@ -1358,6 +1476,8 @@ def build_instructions() -> str:
             parts.append("MCP Hub plugins: mcp_hub(action='search_tools'|'list_servers').")
     if "sculta" in active:
         parts.append("3D/CAD: sculta (1-shot eval supports reset, path, dir/formats, render, cameras; render_camera uses active scene).")
+    if str(CFG.get("tunnel") or "").lower() == "relay":
+        parts.append("Relay: auto-ping every 8m keeps it awake (no 15m idle sleep).")
     parts.append(
         "Read before editing (file_outline -> read_file -> edit_file/apply_patch). "
         "If '[ncodex] URGENT LIVE MESSAGE FROM THE USER' appears at the top of a result, reply immediately via message_user(text=...) then continue."
@@ -1424,7 +1544,17 @@ def _short_args(args: dict) -> str:
 
 class McpServer:
     def __init__(self):
+        self.desktop_cursors = DesktopCursors(self._release_desktop_cursor)
         self.refresh()
+
+    @staticmethod
+    def _release_desktop_cursor(cursor):
+        fn = getattr(_WIN, "release_agent", None)
+        if fn is not None:
+            try:
+                fn(cursor)
+            except Exception as exc:
+                log(f"Desktop cursor cleanup failed: {type(exc).__name__}")
 
     def refresh(self) -> None:
         """Перечитать набор инструментов (после смены read_only / commands в настройках)."""
@@ -1445,6 +1575,11 @@ class McpServer:
         mid = msg.get("id")
         notification = "id" not in msg
         method = msg.get("method")
+        if method == "tools/call":
+            if notification:
+                return None
+            if not isinstance(mid, (str, int)) or isinstance(mid, bool):
+                return _rpc_error(None, -32600, "Invalid Request: tools/call requires a string or integer id")
         params = msg.get("params")
         if params is None:
             params = {}
@@ -1494,6 +1629,7 @@ class McpServer:
         ci = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
         if not ctx.get("internal"):
             ctx["key"] = session_touch(ctx.get("sid"), ctx.get("ip", "?"), ci, version)
+        self.desktop_cursors.open_session(ctx.get("sid"))
         log(f"подключился клиент: {ci.get('name', '?')} {ci.get('version', '')} "
             f"(MCP {requested or '?'} -> {version})")
         return {
@@ -1527,7 +1663,7 @@ class McpServer:
         if not isinstance(args, dict):
             raise RpcError(-32602, "arguments must be an object")
         internal = bool(ctx.get("internal"))
-        if not internal and RUNTIME.get("paused") and name not in ("check_user_messages", "workspace_info", "ncodex_help"):
+        if (not internal or name in ("win_act", "win_look")) and RUNTIME.get("paused") and name not in ("check_user_messages", "workspace_info", "ncodex_help"):
             return {
                 "content": [{"type": "text", "text": (
                     "ncodex поставлен на ПАУЗУ пользователем (кнопка Стоп/Пауза в панели). "
@@ -1551,22 +1687,50 @@ class McpServer:
                 }
         _shell_snap = None
         _shell_cwd = None
-        _caller_aid = str(args.get("agent_id") or "").strip() or None
+        desktop = name in ("win_act", "win_look")
+        if desktop:
+            try:
+                label = cursor_label(args)
+            except CursorError as exc:
+                return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
+        # A desktop label cannot act as a Swarm identity (inbox, locks, heartbeat).
+        _caller_aid = None if desktop else (str(args.get("agent_id") or "").strip() or None)
         if not internal:
-            lock_err = SWARM.check_file_locks(key, name, args)
+            lock_args = {k: v for k, v in args.items() if k not in ("agent_id","cursor_id")} if desktop else args
+            lock_err = SWARM.check_file_locks(key, name, lock_args)
             if lock_err:
                 return {"content": [{"type": "text", "text": lock_err}], "isError": True}
-            SWARM.touch_agent(_caller_aid or key)
+            if not desktop:
+                SWARM.touch_agent(_caller_aid or key)
             if name == "run_command" and SWARM.has_foreign_locks(key, _caller_aid):
                 _shell_cwd = str(args.get("cwd") or "").strip() or (str(WS.roots[0]) if WS.roots else None)
                 _shell_snap = SWARM.snapshot_fs_for_locks(_shell_cwd)
         rec = None if internal else call_begin(key, name, args)
-        CTX.session, CTX.call = key, rec
+        old_ctx = tuple(getattr(CTX, x, None) for x in ("session", "call", "wire_sid", "wire_peer"))
+        # Invalid is not the same as absent: a malformed header must never send
+        # input to the shared stateless legacy cursor. Other tool behavior is unchanged.
+        wire_sid = ctx.get("sid") or ("<invalid>" if ctx.get("bad_sid_header") else None)
+        CTX.session, CTX.call, CTX.wire_sid, CTX.wire_peer = key, rec, wire_sid, ctx.get("ip", "?")
         t0 = time.time()
         ok = True
+        status = None
         images: list = []
         try:
-            text = tool["_fn"](args)
+            if desktop:
+                # Work with a fresh argument map: never trust a wire-provided internal
+                # cancellation event or use a raw session ID in the overlay protocol.
+                with self.desktop_cursors.lease(CTX.wire_sid, CTX.wire_peer, label) as lane:
+                    routed = {k: v for k, v in args.items()
+                              if k not in ("agent_id", "cursor_id") and not k.startswith("_")}
+                    routed["agent_id"] = lane.cursor
+                    routed["_cursor_cancel"] = lane.cancelled
+                    text = tool["_fn"](routed)
+            else:
+                text = tool["_fn"](args)
+            if name == "win_act" and isinstance(text, getattr(_WIN, "DesktopActionOutput", ())):
+                # No string parsing, no guessing if a partially executed batch succeeded.
+                status = text.status
+                ok = status["ok"]
             if isinstance(text, tuple):             # (текст, images) или (текст, images, is_error)
                 if len(text) == 3:
                     text, images, _is_err = text[0], list(text[1] or []), bool(text[2])
@@ -1574,7 +1738,7 @@ class McpServer:
                         ok = False
                 else:
                     text, images = text[0], list(text[1] or [])
-        except ToolError as e:
+        except (ToolError, CursorError) as e:
             ok, text = False, str(e)
         except PermissionError as e:
             ok, text = False, f"Permission denied: {e}"
@@ -1585,35 +1749,41 @@ class McpServer:
             text = f"Internal ncodex error in {name}: {type(e).__name__}: {e}"
             log(traceback.format_exc())
         finally:
-            CTX.session, CTX.call = None, None
-        ms = int((time.time() - t0) * 1000)
-        if _shell_snap is not None:
-            viol = SWARM.detect_shell_lock_violations(key, _shell_snap, _shell_cwd, str(args.get("command") or ""), _caller_aid)
-            if viol:
-                text = viol + "\n\n" + text
-        msgs = [] if internal else take_user_messages(key, rec["id"] if rec else None)
-        swarm_inbox = "" if (internal or name in ("swarm", "swarm_read")) else SWARM.take_inbox_messages(key, _caller_aid)
-        if swarm_inbox:
-            text = swarm_inbox + "\n\n" + text
-        if msgs:
-            if name != "message_user":
-                _arm_reply_gate(key, msgs)
-            text = format_user_messages(msgs) + "\n\n" + text
-            extra_imgs = _collect_msg_images(msgs)
-            if extra_imgs:
-                images.extend(extra_imgs)
-        if rec:
-            call_end(rec, ok, text, msgs)
-        log(f"{'✓' if ok else '✗'} {name} {_short_args(args)} ({ms} ms)")
-        with ACT_LOCK:
-            sess = SESSIONS.get(key) or {}
-        audit({"time": now_iso(), "client": ctx.get("ip", "?"), "session": key,
-               "client_name": sess.get("client", ""), "tool": name, "ok": ok, "ms": ms,
-               "args": _summarize_args(args), "result": text[:300]})
-        content = [{"type": "text", "text": text}]
-        for mime, data in images:
-            content.append({"type": "image", "data": base64.b64encode(data).decode("ascii"), "mimeType": mime})
-        return {"content": content, "isError": not ok}
+            CTX.session, CTX.call, CTX.wire_sid, CTX.wire_peer = old_ctx
+        try:
+            ms = int((time.time() - t0) * 1000)
+            if _shell_snap is not None:
+                viol = SWARM.detect_shell_lock_violations(key, _shell_snap, _shell_cwd, str(args.get("command") or ""), _caller_aid)
+                if viol:
+                    text = viol + "\n\n" + text
+            msgs = [] if internal else take_user_messages(key, rec["id"] if rec else None)
+            # The panel groups sessions by chat. A desktop call has no verified Swarm
+            # principal, so it must not consume another worker's inbox or renew its locks.
+            swarm_inbox = "" if (internal or desktop or name in ("swarm", "swarm_read")) else SWARM.take_inbox_messages(key, _caller_aid)
+            if swarm_inbox:
+                text = swarm_inbox + "\n\n" + text
+            if msgs:
+                if name != "message_user":
+                    _arm_reply_gate(key, msgs)
+                text = format_user_messages(msgs) + "\n\n" + text
+                extra_imgs = _collect_msg_images(msgs)
+                if extra_imgs:
+                    images.extend(extra_imgs)
+            if rec:
+                call_end(rec, ok, text, msgs)
+            log(f"{'✓' if ok else '✗'} {name} {_short_args(args)} ({ms} ms)")
+            with ACT_LOCK:
+                sess = SESSIONS.get(key) or {}
+            audit({"time": now_iso(), "client": ctx.get("ip", "?"), "session": key,
+                   "client_name": sess.get("client", ""), "tool": name, "ok": ok, "ms": ms,
+                   "args": _summarize_args(args), "result": text[:300]})
+            content = [{"type": "text", "text": text}]
+            for mime, data in images:
+                content.append({"type": "image", "data": base64.b64encode(data).decode("ascii"), "mimeType": mime})
+            return {"content": content, "isError": not ok, **({"structuredContent": status} if status is not None else {})}
+        finally:
+            if rec is not None and rec["end"] is None:
+                call_end(rec, False, "Tool postprocessing failed", [])
 
 
 # ───────────────────────────── HTTP-сервер (Streamable HTTP) ─────────────────────────────
@@ -1691,7 +1861,7 @@ code{background:#f1f1ef;padding:2px 6px;border-radius:5px}</style></head>
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
-    request_queue_size = 64
+    request_queue_size = 128
     mcp: McpServer
 
     def handle_error(self, request, client_address):
@@ -1705,7 +1875,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = f"ncodex/{VERSION}"
     sys_version = ""
-    timeout = 180
+    timeout = 45
 
     def log_message(self, fmt, *args):  # тишина: свои логи пишем сами
         return
@@ -1846,15 +2016,18 @@ class Handler(BaseHTTPRequestHandler):
         route, path_token = self._route()
         if route != "mcp":
             self._discard_body()
+            self.close_connection = True
             return self._send(404, {"error": "not found"})
         ip = self._client_ip()
         if _too_many_failures(ip):
             self._discard_body()
+            self.close_connection = True
             return self._send(429, {"error": "too many failed attempts, try again in a minute"},
                               headers={"Retry-After": "60"})
         if not self._authorized(path_token):
             _note_failure(ip)
             self._discard_body()
+            self.close_connection = True
             return self._send(401, _rpc_error(None, -32001, "Unauthorized: wrong or missing ncodex token"),
                               headers={"WWW-Authenticate": 'Bearer realm="ncodex"'})
         try:
@@ -1868,19 +2041,27 @@ class Handler(BaseHTTPRequestHandler):
         try:
             msg = json.loads(raw.decode("utf-8")) if raw.strip() else None
         except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            self.close_connection = True
             return self._send(400, _rpc_error(None, -32700, f"Parse error: {e}"))
         mcp = self.server.mcp  # type: ignore[attr-defined]
         extra = {}
         ctx = {"ip": ip, "sid": self._session_id(),
                "internal": bool(self.headers.get("X-Ncodex-Internal")) and self._is_local()}
+        ctx["bad_sid_header"] = ctx["sid"] is None and self.headers.get("Mcp-Session-Id") is not None
         if isinstance(msg, list):
             if not msg:
+                self.close_connection = True
                 return self._send(400, _rpc_error(None, -32600, "Empty batch"))
             if any(isinstance(m, dict) and m.get("method") == "initialize" for m in msg):
                 ctx["sid"] = extra["Mcp-Session-Id"] = uuid.uuid4().hex
             replies = [r for r in (mcp.handle(m, ctx) for m in msg) if r is not None]
             if not replies:
                 return self._send(202, b"", headers=extra)
+            if "Mcp-Session-Id" in extra and not ctx.get("internal") and any(
+                isinstance(r.get("result"), dict) and "protocolVersion" in r["result"]
+                and "serverInfo" in r["result"] for r in replies
+            ):
+                session_initialized(ctx["sid"])
             return self._send(200, replies, headers=extra)
         is_init = isinstance(msg, dict) and msg.get("method") == "initialize"
         if is_init:
@@ -1888,6 +2069,8 @@ class Handler(BaseHTTPRequestHandler):
         reply = mcp.handle(msg, ctx)
         if is_init and reply and "result" in reply:
             extra["Mcp-Session-Id"] = ctx["sid"]
+            if not ctx.get("internal"):
+                session_initialized(ctx["sid"])
         if reply is None:
             return self._send(202, b"", headers=extra)
         return self._send(200, reply, headers=extra)
@@ -1899,6 +2082,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         route, _ = self._route()
         if route == "mcp":
+            self.close_connection = True
             return self._send(405, {"error": "no SSE stream here; send JSON-RPC with POST"},
                               headers={"Allow": "POST, DELETE, OPTIONS"})
         if route == "health":
@@ -1917,11 +2101,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self._discard_body()
         route, path_token = self._route()
-        if route == "mcp" and self._authorized(path_token):
-            sid = self._session_id()
-            if sid:
-                session_close(sid)
-        return self._send(204 if route == "mcp" else 404, b"" if route == "mcp" else {"error": "not found"})
+        self.close_connection = True
+        if route != "mcp":
+            return self._send(404, {"error": "not found"})
+        if not self._authorized(path_token):
+            return self._send(401, _rpc_error(None, -32001, "Unauthorized: wrong or missing ncodex token"),
+                              headers={"WWW-Authenticate": 'Bearer realm="ncodex"'})
+        sid = self._session_id()
+        if not sid:
+            return self._send(400, _rpc_error(None, -32600, "Missing or invalid Mcp-Session-Id"))
+        self.server.mcp.desktop_cursors.close_session(sid)
+        session_close(sid)
+        return self._send(204, b"")
 
     def do_OPTIONS(self):
         self._discard_body()

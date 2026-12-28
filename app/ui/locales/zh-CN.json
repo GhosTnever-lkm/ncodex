@@ -552,5 +552,18 @@
   "swarm.write_btn": "发消息",
   "web3d.srv_alive": "运行中",
   "web3d.srv_ready": "就绪",
-  "web3d.srv_off": "已禁用"
+  "web3d.srv_off": "已禁用",
+  "act.mcp_groups": "MCP 分组",
+  "act.mcp_groups_empty": "暂无 MCP 活动分组",
+  "act.mcp_groups_active": "活跃 MCP 分组：{n}",
+  "act.mcp_groups_help": "同一客户端在 {gap} 分钟内的调用可能被归为一组。这不是智能体或聊天数量。正在执行或过去 150 秒内有活动的分组视为活跃。",
+  "act.mcp_group_name": "MCP 分组 {n}",
+  "act.mcp_group_unknown": "MCP 分组",
+  "act.mcp_protocol_version": "MCP 协议版本：{version}",
+  "act.mcp_group_created": "分组创建：{time}",
+  "act.mcp_group_last": "最后活动：{time}",
+  "act.mcp_connections_observed": "观察到的 MCP 连接：{n}",
+  "web3d.leg_mcp_groups": "MCP 分组",
+  "web3d.groups_live": "活跃 MCP 分组：{groups} · 节点：{nodes}",
+  "act.active_calls": "活跃操作：{n}"
 }

@@ -9,9 +9,14 @@ from __future__ import annotations
 
 import atexit
 import base64
-from collections import deque
+from collections import deque, OrderedDict
+from contextlib import contextmanager, nullcontext
+import queue
+from ncodex_win_scheduler import Scheduler, SchedulingError, lane_id
+from ncodex_win_input import INPUT_TAG, monitor as _INPUT_MONITOR, physical_key_down, take_emergency
 import ctypes
 import json
+import math
 import os
 import re
 import subprocess
@@ -35,6 +40,162 @@ except Exception:  # noqa: BLE001
         pass
 
 _CTX = threading.local()
+_SCHED = Scheduler()
+_CACHE_LOCK = threading.Lock()
+
+class DesktopActionOutput(str):
+    """Keep the historical text response while exposing machine-readable completion."""
+    def __new__(cls, text, status):
+        obj = super().__new__(cls, text)
+        obj.status = status
+        return obj
+
+
+def _exact_match(args):
+    match = str(args.get("match") or "fuzzy").lower()
+    if match not in ("exact","fuzzy"):
+        raise UIError("match: expected exact or fuzzy")
+    return match == "exact"
+
+
+def _agent(args):
+    a, b = args.get("agent_id"), args.get("cursor_id")
+    if a is not None and b is not None and a != b:
+        raise UIError("agent_id and cursor_id do not match")
+    try:
+        return lane_id(a if a is not None else b)
+    except SchedulingError as e:
+        raise UIError(str(e)) from e
+
+
+def release_agent(agent_id):
+    identity = lane_id(agent_id)
+    _SCHED.release(identity)
+    if _OVERLAY is not None:
+        _OVERLAY.release_cursor(identity)
+    with _CACHE_LOCK:
+        for key in list(_LAST_LOOK):
+            if key[0] == identity:
+                del _LAST_LOOK[key]
+
+
+def _ensure_running():
+    if _stopped():
+        raise _TakeoverAborted("STOP_WIN, Pause, disconnect or user takeover")
+    if time.monotonic() >= getattr(_CTX, "macro_deadline", float("inf")):
+        raise UIError("atomic input time budget exceeded; inspect state before continuing")
+
+
+def _wait_interruptible(sec):
+    deadline = time.monotonic() + sec
+    while True:
+        _ensure_running()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(remaining, .05))
+
+
+def _physical_monitor():
+    return _INPUT_MONITOR.start()
+
+
+def _begin_physical():
+    mon = _physical_monitor()
+    if mon.starting:
+        # Don't race our own first injection against the hook's initial
+        # held-state snapshot. A later explicit operation may proceed.
+        raise UIError("physical input monitor is still initializing; no input sent")
+    if getattr(_CTX,"physical",None) is not mon:
+        _CTX.physical = mon
+        _CTX.physical_baseline = mon.snapshot()[0]
+    _CTX.ambiguous_baseline = mon.ambiguous_generation
+    _CTX.owned_input = {}
+
+
+def _observed_owner():
+    mon = getattr(_CTX,"physical",None)
+    return mon is not None and mon.available and mon.snapshot()[0] != _CTX.physical_baseline
+
+
+def _physical_check(pressed=(), *, pointer=False):
+    mon = getattr(_CTX,"physical",None)
+    if mon is not None and mon.available:
+        generation, held = mon.snapshot()
+        if generation != _CTX.physical_baseline or held.intersection(pressed):
+            _owner_takeover("external keyboard or mouse activity")
+            raise _TakeoverAborted("external keyboard or mouse activity")
+        if pointer and mon.ambiguous_generation != _CTX.ambiguous_baseline:
+            raise UIError("external pointer warp; action stopped, inspect current window")
+        last_before=getattr(_CTX,"last_own_before",None)
+        if mon.confirmed and (last_before is None or mon.own_generation>last_before):
+            return
+    # Hooks unavailable or not yet confirmed on this input desktop. A high
+    # asynchronous bit may be a queued release from our prior SendInput.
+    # Give it a bounded chance to drain; never inject into a still-held key.
+    if pressed:
+        deadline = time.monotonic()+.04
+        while any(user32.GetAsyncKeyState(v)&0x8000 for v in pressed):
+            if time.monotonic() >= deadline:
+                raise UIError("physical input state busy (owner or pending release); no input sent")
+            _ensure_running()
+            time.sleep(.004)
+
+
+@contextmanager
+def _input_gate(*, shared=False):
+    job = getattr(_CTX, "lease", None)
+    held = getattr(_CTX, "gate", None)
+    if held == "shared" and not shared:
+        raise UIError("cannot upgrade background input transaction")
+    if job is None or held is not None:
+        yield
+        return
+    try:
+        with _SCHED.hardware(job, stopped=_stopped, shared=shared):
+            _CTX.gate = "shared" if shared else "exclusive"
+            try:
+                _ensure_running()
+                _check_target()
+                if not shared:
+                    _begin_physical()
+                    _physical_check()
+                yield
+            finally:
+                try:
+                    if not shared:
+                        _release_owned()
+                finally:
+                    _CTX.gate = None
+    except SchedulingError as e:
+        raise UIError(str(e)) from e
+
+
+def _window_pid(hwnd):
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return int(pid.value)
+
+
+def _check_target(*, foreground=False):
+    expected = getattr(_CTX, "target", None)
+    if expected is None:
+        return
+    h, pid = expected
+    if not h or not pid or not user32.IsWindow(h) or _window_pid(h) != pid:
+        raise UIError("target window closed or replaced; inspect again")
+    _check(h)
+    if foreground and user32.GetForegroundWindow() != h:
+        raise UIError("focus changed; input not sent")
+
+
+def _point_target(x, y, hwnd):
+    h = user32.WindowFromPoint(wintypes.POINT(x, y))
+    root = user32.GetAncestor(h, 2) or h if h else None
+    if not root or (hwnd and root != hwnd):
+        raise UIError("target is covered or moved; physical input not sent")
+    _check(root)
+    return root
 
 
 def set_overlay_config(*, enabled=None, mode=None, speed=None, takeover_guard=None, idle_timeout_sec=None) -> None:
@@ -55,8 +216,6 @@ def _ov():
 
 
 def _ctx_mode() -> str:
-    if _ov() is None:
-        return "control"
     return getattr(_CTX, "mode", "control") or "control"
 
 
@@ -84,6 +243,14 @@ class UIError(Exception):
     pass
 
 
+class _ElementNotFound(UIError):
+    """Provider explicitly reports lookup failed BEFORE any mutation."""
+
+
+class _WindowNotFound(UIError):
+    """No matching visible top-level window; distinct from policy denial."""
+
+
 _PORTABLE_DATA = Path(__file__).resolve().parent.parent / "data"
 _HAS_PORTABLE = (_PORTABLE_DATA / "config.json").is_file()
 STATE_DIR = Path(
@@ -99,7 +266,19 @@ DEFAULT_BLOCK = [
     "bank", "банк", "paypal", "wallet", "кошел", "credential", "учётные данные",
     "windows security", "безопасность windows", "regedit",
 ]
-MAX_ACTIONS = 40
+MAX_ACTIONS = 128
+MAX_KEY_TAPS = 512
+MAX_ATOMIC_WAIT = 8.0
+MAX_ATOMIC_SECONDS = 20.0
+
+# A foreground macro holds the existing cross-window hardware gate. Keep
+# slow provider searches/dynamic target binding outside such a transaction.
+_ATOMIC_ACTIONS = frozenset(("move","hover","click","double_click","triple_click",
+    "right_click","middle_click","drag","scroll","key","type","paste","focus","wait"))
+_ACTIONS = _ATOMIC_ACTIONS | frozenset(("click_el","click_text","invoke","set_value",
+    "toggle","select","expand","collapse","focus_el","scroll_to","get","maximize",
+    "minimize","restore","close","wait_for","highlight","arrow","annotate","clear_overlay"))
+
 MAX_TYPE = 2000
 CREATE_NO_WINDOW = 0x08000000
 
@@ -142,6 +321,9 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("u", _INPUT_U)]
 
 
+user32.IsWindow.argtypes = [HWND]
+user32.IsWindow.restype = wintypes.BOOL
+user32.GetClientRect.argtypes = [HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetForegroundWindow.restype = HWND
 user32.GetWindowTextLengthW.argtypes = [HWND]
 user32.GetWindowTextW.argtypes = [HWND, wintypes.LPWSTR, ctypes.c_int]
@@ -173,9 +355,15 @@ user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
 user32.SendInput.restype = wintypes.UINT
 user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
 user32.VkKeyScanW.argtypes = [wintypes.WCHAR]
+user32.GetKeyboardLayout.argtypes = [wintypes.DWORD]
+user32.GetKeyboardLayout.restype = ctypes.c_void_p
+user32.VkKeyScanExW.argtypes = [wintypes.WCHAR,ctypes.c_void_p]
+user32.VkKeyScanExW.restype = ctypes.c_short
 user32.VkKeyScanW.restype = ctypes.c_short
 user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
 user32.MapVirtualKeyW.restype = wintypes.UINT
+user32.MapVirtualKeyExW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
+user32.MapVirtualKeyExW.restype = wintypes.UINT
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -224,37 +412,46 @@ def _win_bounds(hwnd) -> wintypes.RECT:
     return r
 
 
+def _window_info(hwnd, fg=None) -> dict | None:
+    """Read one current, visible top-level HWND; never trust a cached geometry."""
+    if not hwnd or not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
+        return None
+    if (user32.GetAncestor(hwnd, 2) or hwnd) != hwnd:
+        return None
+    title = _title(hwnd)
+    if not title or title == "Program Manager":
+        return None
+    ex = user32.GetWindowLongW(hwnd, -20)
+    if ex & 0x80 and not ex & 0x40000:
+        return None
+    cloaked = ctypes.c_int(0)
+    dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), 4)
+    if cloaked.value:
+        return None
+    r = _win_bounds(hwnd)
+    if fg is None:
+        fg = user32.GetForegroundWindow()
+    return {"hwnd": hwnd, "title": title, "proc": _proc(hwnd), "active": hwnd == fg,
+            "min": bool(user32.IsIconic(hwnd)), "l": r.left, "t": r.top,
+            "w": r.right-r.left, "h": r.bottom-r.top}
+
+
 def _windows() -> list[dict]:
-    """Видимые окна верхнего уровня в порядке Z (сверху вниз)."""
+    """Visible top-level windows in z-order."""
     res: list[dict] = []
     fg = user32.GetForegroundWindow()
 
     def cb(hwnd, _lparam):
         try:
-            if not user32.IsWindowVisible(hwnd):
-                return True
-            title = _title(hwnd)
-            if not title or title == "Program Manager":
-                return True
-            ex = user32.GetWindowLongW(hwnd, -20)
-            if ex & 0x80 and not ex & 0x40000:              # TOOLWINDOW без APPWINDOW
-                return True
-            cloaked = ctypes.c_int(0)
-            dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), 4)
-            if cloaked.value:                               # скрытые окна UWP / других рабочих столов
-                return True
-            r = _win_bounds(hwnd)
-            res.append({"hwnd": hwnd, "title": title, "proc": _proc(hwnd), "active": hwnd == fg,
-                        "min": bool(user32.IsIconic(hwnd)),
-                        "l": r.left, "t": r.top, "w": r.right - r.left, "h": r.bottom - r.top})
-        except Exception:  # noqa: BLE001
+            w = _window_info(hwnd, fg)
+            if w is not None:
+                res.append(w)
+        except Exception:  # an app may close while enumerating
             pass
         return True
 
-    proc = WNDENUMPROC(cb)
-    user32.EnumWindows(proc, 0)
+    user32.EnumWindows(WNDENUMPROC(cb), 0)
     return res
-
 
 def _fmt_win(w: dict) -> str:
     mark = "*" if w["active"] else ("_" if w["min"] else "")
@@ -270,29 +467,29 @@ def list_windows(args: dict | None = None) -> str:
 
 
 def _resolve(spec) -> dict:
-    ws = _windows()
     if spec in (None, ""):
         fg = user32.GetForegroundWindow()
-        for w in ws:
-            if w["hwnd"] == fg:
-                return w
-        raise UIError("нет активного окна: укажи window")
+        w = _window_info(fg, fg)
+        if w is not None:
+            return w
+        raise _WindowNotFound("нет активного окна: укажи window")
     s = str(spec).strip()
     if s.lower().startswith("0x"):
         try:
             h = int(s, 16)
+            if not 0 < h < 1 << (8 * ctypes.sizeof(ctypes.c_void_p)):
+                raise ValueError()
         except ValueError:
             raise UIError(f"плохой id окна: {s}")
-        for w in ws:
-            if w["hwnd"] == h:
-                return w
-        raise UIError(f"окна {s} нет (см. list_windows)")
+        w = _window_info(h)
+        if w is not None:
+            return w
+        raise _WindowNotFound(f"окна {s} нет (см. list_windows)")
     low = s.lower()
-    for w in ws:
+    for w in _windows():
         if low in w["title"].lower() or low in w["proc"].lower():
             return w
-    raise UIError(f"окно «{s}» не найдено (см. list_windows)")
-
+    raise _WindowNotFound(f"окно «{s}» не найдено (см. list_windows)")
 
 def _block_terms() -> list[str]:
     try:
@@ -361,22 +558,60 @@ _NAMED = {"return": 0x0D, "enter": 0x0D, "tab": 0x09, "escape": 0x1B, "esc": 0x1
 _EXTENDED = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C}
 
 
-def _vk(name: str) -> tuple[int, bool]:
-    """Имя клавиши -> (виртуальный код, нужен ли shift)."""
+# Named physical key to the left of 1; literal symbols still use target HKL.
+_SCAN_ALIASES = {"grave": 0x29, "backtick": 0x29, "oem_3": 0x29}
+
+def _keyboard_layout():
+    expected = getattr(_CTX, "target", None)
+    hwnd = expected[0] if expected else user32.GetForegroundWindow()
+    tid = user32.GetWindowThreadProcessId(hwnd, None) if hwnd else 0
+    layout = user32.GetKeyboardLayout(tid) if tid else None
+    if not layout:
+        raise UIError("target keyboard layout unavailable; no input sent")
+    return tid, layout
+
+
+def _validate_key_token(name: str) -> None:
+    n = name.strip().lower()
+    m = re.fullmatch(r"f(\d{1,2})", n)
+    if n in _NAMED or n in _SCAN_ALIASES or (m and 1 <= int(m.group(1)) <= 24):
+        return
+    if n == "plus" or (len(name) == 1 and name.isprintable()):
+        return
+    raise UIError(f"неизвестная клавиша: {name}")
+
+
+def _key_plan(name: str, layout=None) -> tuple[int, bool, int]:
+    """Return VK, implicit Shift, and optional physical scan code."""
+    _validate_key_token(name)
     n = name.strip().lower()
     if n in _NAMED:
-        return _NAMED[n], False
+        return _NAMED[n], False, 0
     m = re.fullmatch(r"f(\d{1,2})", n)
     if m and 1 <= int(m.group(1)) <= 24:
-        return 0x6F + int(m.group(1)), False
+        return 0x6F + int(m.group(1)), False, 0
     if len(n) == 1 and ("a" <= n <= "z" or "0" <= n <= "9"):
-        return ord(n.upper()), False
-    ch = "+" if n == "plus" else (name if len(name) == 1 else "")
-    if ch:
-        r = user32.VkKeyScanW(ch)
-        if r != -1:
-            return r & 0xFF, bool(r & 0x100)
-    raise UIError(f"неизвестная клавиша: {name}")
+        return ord(n.upper()), False, 0
+    if layout is None:
+        _, layout = _keyboard_layout()
+    if n in _SCAN_ALIASES:
+        scan = _SCAN_ALIASES[n]
+        vk = user32.MapVirtualKeyExW(scan, 3, layout)
+        if not 0 < vk <= 0xFF:
+            raise UIError(f"physical key unavailable in target layout: {name}")
+        return vk, False, scan
+    ch = "+" if n == "plus" else name
+    if len(ch.encode("utf-16-le")) != 2:
+        raise UIError("key: use type for text outside one BMP character")
+    r = user32.VkKeyScanExW(ch, layout)
+    if r == -1 or ((r >> 8) & 0xFF) not in (0, 1):
+        raise UIError(f"key {name!r} cannot be mapped in target layout without Ctrl/Alt; use type for literal text")
+    return r & 0xFF, bool(r & 0x100), 0
+
+
+def _vk(name: str) -> tuple[int, bool]:
+    vk, shift, _ = _key_plan(name)
+    return vk, shift
 
 
 def _kb(vk=0, scan=0, flags=0) -> INPUT:
@@ -401,33 +636,199 @@ def _ku(vk: int) -> INPUT:
     return _kb(vk, user32.MapVirtualKeyW(vk, 0), (1 if vk in _EXTENDED else 0) | 2)
 
 
+_HELD_INPUTS = frozenset((1,2,4,5,6,0x10,0x11,0x12,0x5b,0x5c))
+
+
+def _raw_send(events):
+    for ev in events:
+        if ev.type == 1:
+            ev.u.ki.dwExtraInfo = INPUT_TAG
+        elif ev.type == 0:
+            ev.u.mi.dwExtraInfo = INPUT_TAG
+    arr=(INPUT*len(events))(*events)
+    mon=getattr(_CTX,"physical",None)
+    before=mon.own_generation if mon is not None else None
+    n=int(user32.SendInput(len(events),arr,ctypes.sizeof(INPUT)))
+    if n and before is not None:
+        _CTX.last_own_before=before
+    return n
+
+
+def _track_accepted(outstanding, events):
+    mouse_ups = {2:4,8:16,32:64}
+    for ev in events:
+        if ev.type == 1:
+            v=ev.u.ki
+            key=("k",v.wVk,v.wScan,v.dwFlags&~2)
+            if v.dwFlags&2:
+                outstanding.pop(key,None)
+            else:
+                outstanding[key]=_kb(v.wVk,v.wScan,v.dwFlags|2)
+        elif ev.type == 0:
+            flag=ev.u.mi.dwFlags
+            for dn,up in mouse_ups.items():
+                if flag&dn:
+                    outstanding[("m",up)]=_ms(up)
+                if flag&up:
+                    outstanding.pop(("m",up),None)
+
+
+def _release_owned():
+    outstanding=getattr(_CTX,"owned_input",None)
+    if not outstanding:
+        return
+    ups=list(reversed(list(outstanding.values())))
+    accepted=_raw_send(ups)
+    _track_accepted(outstanding,ups[:accepted])
+    if outstanding:
+        # One bounded cleanup retry only, restricted to our accepted DOWNs.
+        ups=list(reversed(list(outstanding.values())))
+        accepted=_raw_send(ups)
+        _track_accepted(outstanding,ups[:accepted])
+    if outstanding:
+        _owner_takeover("synthetic input cleanup failed; inspect desktop")
+        raise UIError("could not release all synthetic inputs; stop desktop control")
+
+
 def _send(events: list[INPUT]) -> None:
     if not events:
         return
-    arr = (INPUT * len(events))(*events)
-    n = user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
-    if n != len(events):
-        raise UIError("ввод не принят (окно запущено от администратора или заблокирован экран)")
-
+    # The sole-UP cleanup path remains legal after cancellation. Moves, wheel
+    # and DOWNs must never operate while the owner holds competing input.
+    injects=any((e.type==1 and not e.u.ki.dwFlags&2) or
+                (e.type==0 and e.u.mi.dwFlags&(1|2|8|32|0x800|0x1000)) for e in events)
+    if injects and getattr(_CTX,"lease",None):
+        _ensure_running()
+        pressed=set(_HELD_INPUTS)
+        pressed.update(e.u.ki.wVk for e in events if e.type==1 and e.u.ki.wVk)
+        # Drag motion while holding our own synthetic DOWN is expected.
+        held=getattr(_CTX,"owned_input",{})
+        for mouse_up,vk in ((4,1),(16,2),(64,4)):
+            if ("m",mouse_up) in held:
+                pressed.discard(vk)
+        _physical_check(pressed,pointer=any(e.type==0 for e in events))
+    outstanding=getattr(_CTX,"owned_input",None)
+    local=outstanding is None
+    if local:
+        outstanding={}
+    n=_raw_send(events)
+    _track_accepted(outstanding,events[:n])
+    if n!=len(events):
+        try:
+            if local:
+                _CTX.owned_input=outstanding
+            _release_owned()
+        finally:
+            if local:
+                del _CTX.owned_input
+        raise UIError("input partially accepted; synthetic DOWNs released; do not replay")
+    if injects and _observed_owner():
+        if local:
+            _CTX.owned_input=outstanding
+        try:
+            _release_owned()
+        finally:
+            if local:
+                del _CTX.owned_input
+        _owner_takeover("external keyboard or mouse activity")
+        raise _TakeoverAborted("external keyboard or mouse activity")
 
 def _mods(spec: str) -> list[int]:
-    return [_vk(p)[0] for p in re.split(r"[+\s,]+", spec or "") if p]
+    out = []
+    for part in re.split(r"[+\s,]+", spec or ""):
+        if not part:
+            continue
+        vk, shift, scan = _key_plan(part)
+        if shift or scan:
+            raise UIError("mouse modifiers must use explicit modifier key names")
+        out.append(vk)
+    return out
+
+
+def _chord_events(combo: str, layout) -> list[INPUT]:
+    parts = [p for p in combo.split("+") if p != ""] or ["+"]
+    mods = [_key_plan(p, layout) for p in parts[:-1]]
+    final = _key_plan(parts[-1], layout)
+    if any(p[1] for p in mods):
+        raise UIError("implicit Shift is not allowed on a held chord key")
+    if final[1] and not any(p[0] == 0x10 for p in mods):
+        mods.append((0x10, False, 0))
+
+    def down(plan):
+        vk, _, scan = plan
+        return _kb(vk, scan, 0x8) if scan else _kd(vk)
+
+    def up(plan):
+        vk, _, scan = plan
+        return _kb(vk, scan, 0x8 | 0x2) if scan else _ku(vk)
+
+    return [down(p) for p in mods] + [down(final), up(final)] + [up(p) for p in reversed(mods)]
 
 
 def _combo(combo: str) -> None:
-    parts = [p for p in combo.split("+") if p != ""] or ["+"]
-    mods = [_vk(p)[0] for p in parts[:-1]]
-    vk, need_shift = _vk(parts[-1])
-    if need_shift and 0x10 not in mods:
-        mods.append(0x10)
-    _send([_kd(m) for m in mods] + [_kd(vk), _ku(vk)] + [_ku(m) for m in reversed(mods)])
+    tid, layout = _keyboard_layout()
+    events = _chord_events(combo, layout)
+    if user32.GetKeyboardLayout(tid) != layout:
+        raise UIError("target keyboard layout changed; no input sent")
+    _send(events)
 
 
 def _keys(spec: str, repeat: int = 1) -> None:
-    for _ in range(max(1, min(repeat, 50))):
-        for combo in spec.split():
-            _combo(combo)
-            time.sleep(0.03)
+    combos = spec.split()*max(1,min(repeat,50))
+    speed = _ctx_speed() or (_ov().mouse_speed if _ov() is not None else "fast")
+    delay = {"instant":.004,"turbo":.006,"fast":.010}.get(speed,.03)
+    _ensure_running()
+    _check_target(foreground=True)
+    tid, layout = _keyboard_layout()
+    planned = [_chord_events(combo, layout) for combo in combos]
+    for i, events in enumerate(planned):
+        _ensure_running()
+        _check_target(foreground=True)
+        if user32.GetKeyboardLayout(tid) != layout:
+            raise UIError("target keyboard layout changed during key action; do not replay")
+        _send(events)
+        if i+1<len(planned):
+            time.sleep(delay)
+
+
+def _type_hardware(text: str):
+    """Explicit real-key ASCII fallback for apps ignoring KEYEVENTF_UNICODE.
+    Preflight the entire string against the target's keyboard layout.
+    """
+    if len(text)>MAX_TYPE:
+        raise UIError(f"type: limit {MAX_TYPE} characters")
+    expected=getattr(_CTX,"target",None)
+    hwnd=expected[0] if expected else user32.GetForegroundWindow()
+    tid=user32.GetWindowThreadProcessId(hwnd,None)
+    layout=user32.GetKeyboardLayout(tid)
+    sequence=[]
+    for ch in text:
+        if ch=="\r":
+            continue
+        if ch in "\n\t":
+            sequence.append((0x0d if ch=="\n" else 0x09,False))
+            continue
+        if not 32<=ord(ch)<=126:
+            raise UIError("hardware type supports printable ASCII and newline/tab only")
+        vk=user32.VkKeyScanExW(ch,layout)
+        if vk==-1 or ((vk>>8)&0xff) not in (0,1):
+            raise UIError("hardware type: text cannot be mapped using target layout without Ctrl/Alt")
+        sequence.append((vk&0xff,bool(vk&0x100)))
+    for start in range(0,len(sequence),12):
+        _ensure_running()
+        _check_target(foreground=True)
+        if user32.GetKeyboardLayout(tid)!=layout:
+            raise UIError("target keyboard layout changed during hardware type")
+        events=[]
+        for vk,shift in sequence[start:start+12]:
+            if shift:
+                events.append(_kd(0x10))
+            events.extend((_kd(vk),_ku(vk)))
+            if shift:
+                events.append(_ku(0x10))
+        _send(events)
+        if start+12<len(sequence):
+            time.sleep(.005)
 
 
 def _type(text: str) -> None:
@@ -446,6 +847,8 @@ def _type(text: str) -> None:
             unit = int.from_bytes(b[i:i + 2], "little")
             evs += [_kb(0, unit, 0x4), _kb(0, unit, 0x4 | 0x2)]
     for i in range(0, len(evs), 60):
+        _ensure_running()
+        _check_target(foreground=True)
         _send(evs[i:i + 60])
         time.sleep(0.005)
 
@@ -462,17 +865,87 @@ def _get_real_cursor() -> tuple[int, int] | None:
     return None
 
 
-def _with_real_mouse_restore(fn):
-    """Сохраняет физическую мышь пользователя, выполняет аппаратное действие и сразу возвращает мышь назад."""
-    orig = _get_real_cursor()
-    if _OVERLAY is not None:
-        _OVERLAY.set_drag_guard(False)
-    try:
-        return fn()
-    finally:
-        if orig is not None:
-            user32.SetCursorPos(orig[0], orig[1])
+def _near_pointer(actual, expected):
+    return actual is not None and expected is not None and max(
+        abs(actual[0]-expected[0]),abs(actual[1]-expected[1])) <= 1
 
+
+def _verify_pointer(expected):
+    _ensure_running()
+    _physical_check(pointer=True)
+    actual=_get_real_cursor()
+    if not _near_pointer(actual,expected):
+        # A cursor clip, target-app warp, or delayed positioning is not proof
+        # of physical owner activity. Refuse to click/restore; don't latch.
+        raise UIError("pointer not at the requested location; no further input sent")
+    return actual
+
+
+def _move_physical(x,y):
+    sx,sy,w,h=(user32.GetSystemMetrics(i) for i in (76,77,78,79))
+    if w<=0 or h<=0 or not (sx<=x<sx+w and sy<=y<sy+h):
+        raise UIError("pointer destination outside virtual desktop")
+    event=_ms(0x1|0x8000|0x4000)  # MOVE, ABSOLUTE, VIRTUALDESK, own marker in _raw_send
+    event.u.mi.dx=min(65535,((x-sx)*65536+w-1)//w)
+    event.u.mi.dy=min(65535,((y-sy)*65536+h-1)//h)
+    _send([event])
+    end=time.monotonic()+.04
+    while True:
+        _ensure_running()
+        _physical_check(pointer=True)
+        actual=_get_real_cursor()
+        if _near_pointer(actual,(x,y)):
+            return actual
+        if time.monotonic()>=end:
+            raise UIError("Windows did not place the pointer at the requested location")
+        time.sleep(.002)
+
+
+def _with_real_mouse_restore(fn):
+    # Restore only when our own pointer is still in place. App/OS warps and
+    # genuine external activity never get overwritten by a restore.
+    with _input_gate():
+        mon=getattr(_CTX,"physical",None)
+        if mon is not None:
+            _CTX.ambiguous_baseline=mon.ambiguous_generation
+        orig=_get_real_cursor()
+        _CTX.anchor=orig
+        _CTX.placed=None
+        try:
+            return fn()
+        finally:
+            try:
+                if orig is not None and _CTX.placed is not None and not _stopped():
+                    if _near_pointer(_get_real_cursor(),_CTX.placed):
+                        try:
+                            _move_physical(*orig)
+                        except (UIError,_TakeoverAborted):
+                            # The action might already have succeeded. Never
+                            # retry it just because restoration wasn't possible.
+                            pass
+            finally:
+                _CTX.placed=_CTX.anchor=None
+
+
+def _place_cursor(x,y):
+    expected=getattr(_CTX,"placed",None) or getattr(_CTX,"anchor",None)
+    if expected is None:
+        raise UIError("physical pointer location unavailable")
+    _verify_pointer(expected)
+    _CTX.placed=_move_physical(x,y)
+
+
+def _owner_takeover(reason):
+    if _OVERLAY is not None:
+        _OVERLAY.trigger_abort(reason)
+    _SCHED.interrupt_all()
+
+
+def _require_cursor(x,y,hwnd):
+    actual=_verify_pointer((x,y))
+    # The *observed* coordinates must hit the pinned window even after rounding.
+    _point_target(x,y,hwnd)
+    _point_target(*actual,hwnd)
 
 def _is_bg_host_window(hwnd) -> bool:
     if not hwnd:
@@ -490,62 +963,79 @@ def _is_bg_host_window(hwnd) -> bool:
     return False
 
 
-def _deep_child_at(x: int, y: int):
-    h = user32.WindowFromPoint(wintypes.POINT(x, y))
+def _deep_child_at(x: int, y: int, root=None):
+    # For a named target, descend from its HWND, not from the top window under
+    # the physical pointer. A background post must never reach a covering app.
+    h = root or user32.WindowFromPoint(wintypes.POINT(x, y))
     if not h:
         return None
-    while True:
-        pt = wintypes.POINT(x, y)
-        if not user32.ScreenToClient(h, ctypes.byref(pt)):
-            break
-        nxt = user32.ChildWindowFromPointEx(h, pt, 0x0001 | 0x0002)  # SKIPINVISIBLE | SKIPDISABLED
+    for _ in range(32):
+        pt, rc = wintypes.POINT(x, y), wintypes.RECT()
+        if not user32.ScreenToClient(h, ctypes.byref(pt)) or not user32.GetClientRect(h, ctypes.byref(rc)):
+            return None
+        if not (rc.left <= pt.x < rc.right and rc.top <= pt.y < rc.bottom):
+            return None
+        nxt = user32.ChildWindowFromPointEx(h, pt, 1 | 2 | 4)
         if not nxt or nxt == h:
-            break
+            return h
         h = nxt
-    return h
+    return None
 
 
 def _bg_post_click(x: int, y: int, button: str = "left", count: int = 1, hwnd=None) -> bool:
-    """Фоновый клик PostMessageW для классических Win32-окон (0 движения реальной мыши)."""
-    target = _deep_child_at(x, y) or hwnd
-    if not target or _is_bg_host_window(target):
-        return False
-    pt = wintypes.POINT(x, y)
-    if not user32.ScreenToClient(target, ctypes.byref(pt)):
-        return False
-    lp = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
-    msgs = {
-        "left": (0x0201, 0x0202, 0x0203, 0x0001),
-        "right": (0x0204, 0x0205, 0x0206, 0x0002),
-        "middle": (0x0207, 0x0208, 0x0209, 0x0010),
-    }
-    dn, up, dbl, wp = msgs[button]
-    if not user32.PostMessageW(target, 0x0200, 0, lp):  # WM_MOUSEMOVE
-        return False
-    for i in range(max(1, min(count, 3))):
-        msg_dn = dbl if i == 1 else dn
-        if not user32.PostMessageW(target, msg_dn, wp, lp):
+    with _input_gate(shared=True):
+        target = _deep_child_at(x, y, hwnd)
+        if not target or _is_bg_host_window(target):
             return False
-        time.sleep(0.015)
-        user32.PostMessageW(target, up, 0, lp)
-        if i + 1 < count:
-            time.sleep(0.03)
-    return True
+        pt = wintypes.POINT(x, y)
+        if not user32.ScreenToClient(target, ctypes.byref(pt)):
+            return False
+        lp = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+        msgs = {
+            "left": (0x0201, 0x0202, 0x0203, 1),
+            "right": (0x0204, 0x0205, 0x0206, 2),
+            "middle": (0x0207, 0x0208, 0x0209, 16),
+        }
+        dn, up, dbl, wp = msgs[button]
+        child_pid = _window_pid(target)
+        if not child_pid or not user32.PostMessageW(target, 0x0200, 0, lp):
+            return False
+        for i in range(max(1, min(count, 3))):
+            _ensure_running()
+            _check_target()
+            if child_pid != _window_pid(target) or (hwnd and (user32.GetAncestor(target, 2) or target) != hwnd):
+                raise UIError("background target was replaced")
+            if not user32.PostMessageW(target, dbl if i == 1 else dn, wp, lp):
+                raise UIError("target rejected mouse down; not retrying")
+            try:
+                time.sleep(.015)
+            finally:
+                if not child_pid or _window_pid(target) != child_pid:
+                    raise UIError("background target closed before release; no retry")
+                if not user32.PostMessageW(target, up, 0, lp):
+                    raise UIError("target rejected mouse up; not retrying")
+            if i + 1 < count:
+                _wait_interruptible(.03)
+        return True
 
 
-def _bg_post_scroll(x: int, y: int, direction: str, amount: int) -> bool:
-    target = _deep_child_at(x, y)
-    if not target or _is_bg_host_window(target):
-        return False
-    msg = 0x020E if direction in ("left", "right") else 0x020A  # WM_MOUSEHWHEEL / WM_MOUSEWHEEL
-    delta = 120 if direction in ("up", "right") else -120
-    wp = ((delta & 0xFFFF) << 16)
-    lp = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
-    for _ in range(max(1, min(amount, 50))):
-        if not user32.PostMessageW(target, msg, wp, lp):
+def _bg_post_scroll(x: int, y: int, direction: str, amount: int, hwnd=None) -> bool:
+    with _input_gate(shared=True):
+        target = _deep_child_at(x, y, hwnd)
+        if not target or _is_bg_host_window(target):
             return False
-        time.sleep(0.012)
-    return True
+        msg = 0x020E if direction in ("left", "right") else 0x020A
+        delta = 120 if direction in ("up", "right") else -120
+        wp = ((delta & 0xFFFF) << 16)
+        lp = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+        for _ in range(max(1, min(amount, 50))):
+            _ensure_running()
+            _check_target()
+            if hwnd and (user32.GetAncestor(target, 2) or target) != hwnd:
+                raise UIError("background target was replaced")
+            if not user32.PostMessageW(target, msg, wp, lp):
+                raise UIError("target rejected scroll; not retrying")
+        return True
 
 
 def _click(x: int, y: int, button: str = "left", count: int = 1, mods: str = "",
@@ -578,23 +1068,19 @@ def _click(x: int, y: int, button: str = "left", count: int = 1, mods: str = "",
         if strat == "background":
             raise UIError("фоновый клик (PostMessageW) не поддерживается этим окном; используй strategy='auto' или 'uia'")
 
-    # Hardware fallback with instant physical mouse restore!
+    if strat not in ("auto", "hardware"):
+        raise UIError("requested strategy has no safe coordinate fallback")
     def _hw():
-        user32.SetCursorPos(int(x), int(y))
+        _point_target(x, y, hwnd)
+        _place_cursor(x, y)
         mv = _mods(mods)
-        _send([_kd(m) for m in mv])
-        try:
-            time.sleep(0.012)
-            down, up = _BTN[button]
-            for _ in range(count):
-                if _OVERLAY is not None:
-                    _OVERLAY.check_abort()
-                _send([_ms(down), _ms(up)])
-                if count > 1:
-                    time.sleep(0.045)
-        finally:
-            _send([_ku(m) for m in reversed(mv)])
-
+        down, up = _BTN[button]
+        for i in range(count):
+            _require_cursor(x, y, hwnd)
+            # SendInput array is ordered atomically relative to other input.
+            _send([_kd(m) for m in mv] + [_ms(down), _ms(up)] + [_ku(m) for m in reversed(mv)])
+            if i + 1 < count:
+                _wait_interruptible(.045)
     _with_real_mouse_restore(_hw)
     return "hw+restore"
 
@@ -603,34 +1089,38 @@ def _drag(x1: int, y1: int, x2: int, y2: int) -> None:
     _check_point(x1, y1)
     _check_point(x2, y2)
     is_guide = _ctx_mode() == "guide"
-    if _OVERLAY is not None:
-        _OVERLAY.update_hud("Перетаскивание" if not is_guide else "Подсказка: перетащи", "Перетаскивание")
     _move_cursor(x1, y1, label="Захват", move_real_cursor=False)
     if is_guide:
-        if _OVERLAY is not None:
+        if _ov() is not None:
             _OVERLAY.add_arrow(x2, y2, from_x=x1, from_y=y1, label="Перетащи сюда", color="emerald", duration=4.5)
-        _move_cursor(x2, y2, label="Отпустить", straight=True, move_real_cursor=False)
+        _move_cursor(x2, y2, label="Отпустить", straight=True)
         return
-    orig = _get_real_cursor()
-    aborted = False
-    user32.SetCursorPos(int(x1), int(y1))
-    time.sleep(0.03)
-    _send([_ms(0x2)])
-    time.sleep(0.03)
-    try:
-        _move_cursor(x2, y2, label="Перетаскивание", straight=True, move_real_cursor=True)
-        time.sleep(0.04)
-    except _TakeoverAborted:
-        aborted = True
-        raise
-    finally:
-        _send([_ms(0x4)])
-        time.sleep(0.02)
-        if not aborted and orig is not None:
-            user32.SetCursorPos(orig[0], orig[1])
+    expected = getattr(_CTX, "target", None)
+    hwnd = expected[0] if expected else None
+    def _hw():
+        _point_target(x1, y1, hwnd)
+        _point_target(x2, y2, hwnd)
+        _place_cursor(x1, y1)
+        _require_cursor(x1, y1, hwnd)
+        _send([_ms(0x2)])
+        try:
+            for n in range(1, 13):
+                _require_cursor(*_CTX.placed, hwnd)
+                x = round(x1 + (x2 - x1) * n / 12)
+                y = round(y1 + (y2 - y1) * n / 12)
+                _point_target(x, y, hwnd)
+                _place_cursor(x, y)
+                _wait_interruptible(.008)
+            _require_cursor(x2, y2, hwnd)
+        finally:
+            _send([_ms(0x4)])
+    _with_real_mouse_restore(_hw)
+    _move_cursor(x2, y2, label="Отпустить", straight=True)
 
 
 def _scroll(x, y, direction: str, amount: int, strategy: str = "auto") -> str:
+    expected = getattr(_CTX, "target", None)
+    hwnd = expected[0] if expected else None
     is_guide = _ctx_mode() == "guide"
     arrow_sym = {"up": "↑", "down": "↓", "left": "←", "right": "→"}.get(direction, "↓")
     if _OVERLAY is not None:
@@ -644,20 +1134,28 @@ def _scroll(x, y, direction: str, amount: int, strategy: str = "auto") -> str:
         return "guide"
     strat = (strategy or "auto").lower()
     if x is not None and y is not None and strat in ("auto", "background"):
-        if _bg_post_scroll(x, y, direction, amount):
+        if _bg_post_scroll(x, y, direction, amount, hwnd):
             return "bg"
     flag = 0x1000 if direction in ("left", "right") else 0x0800
     delta = 120 if direction in ("up", "right") else -120
 
+    if strat not in ("hardware", "auto"):
+        raise UIError("requested background scroll is unavailable; no hardware fallback")
     def _hw():
         if x is not None and y is not None:
-            user32.SetCursorPos(int(x), int(y))
-            time.sleep(0.012)
+            _point_target(x, y, hwnd)
+            _place_cursor(x, y)
         for _ in range(max(1, min(amount, 50))):
-            if _OVERLAY is not None:
-                _OVERLAY.check_abort()
+            if x is not None and y is not None:
+                _require_cursor(x, y, hwnd)
+            else:
+                _ensure_running()
+                xy = _get_real_cursor()
+                if xy is None:
+                    raise UIError("physical pointer location unavailable")
+                _point_target(*xy, hwnd)
             _send([_ms(flag, delta)])
-            time.sleep(0.016)
+            _wait_interruptible(.016)
 
     _with_real_mouse_restore(_hw)
     return "hw+restore"
@@ -709,6 +1207,22 @@ Add-Type -Namespace W -Name D -MemberDefinition '[DllImport("user32.dll")] publi
 Add-Type -Namespace NC -Name U -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint f);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+[StructLayout(LayoutKind.Sequential)] public struct RECT { public int L,T,R,B; }
+[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+[DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, uint a, out RECT r, uint size);
+public static bool Exposed(IntPtr h, int x, int y, int w, int height) {
+  RECT r;
+  if (GetForegroundWindow()!=h || (DwmGetWindowAttribute(h,9,out r,16)!=0 && !GetWindowRect(h,out r)) || r.L!=x || r.T!=y || r.R!=x+w || r.B!=y+height) return false;
+  IntPtr p=h;
+  for(int i=0;i<512;i++) {
+    p=GetWindow(p,3); if(p==IntPtr.Zero) return true;
+    if(IsWindowVisible(p) && (!GetWindowRect(p,out r) || (r.L<x+w && r.R>x && r.T<y+height && r.B>y))) return false;
+  }
+  return false;
+}
 '@
 $null = [W.D]::SetProcessDPIAware()
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
@@ -782,14 +1296,15 @@ class _PSWorker:
             return
         t = threading.Timer(self.IDLE_SEC, self._on_idle)
         t.daemon = True
-        t.start()
         self._idle_timer = t
+        t.start()
 
     def _on_idle(self) -> None:
         if self._lock.acquire(blocking=False):
             try:
-                self._idle_timer = None
-                self._close_unlocked()
+                if self._idle_timer is threading.current_thread():
+                    self._idle_timer = None
+                    self._close_unlocked()
             finally:
                 self._lock.release()
 
@@ -855,7 +1370,8 @@ class _PSWorker:
 
         threading.Thread(target=_drain_err, daemon=True, name="ncodex-win-ps-err").start()
 
-    def run(self, script: str, timeout: int = 25) -> str:
+    def run(self, script: str, timeout: float = 25, *, retry_safe=True) -> str:
+        deadline = time.monotonic() + timeout
         with self._lock:
             self._cancel_idle()
             for attempt in range(2):
@@ -865,6 +1381,12 @@ class _PSWorker:
                     self._seq += 1
                     req_id = str(self._seq)
                     b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+                    if getattr(_CTX, "lease", None):
+                        _ensure_running()
+                        _check_target()
+                    if deadline <= time.monotonic():
+                        self._arm_idle()
+                        raise UIError("UI Automation: timeout before request")
                     self._proc.stdin.write(f"{req_id}|{b64}\n")
                     self._proc.stdin.flush()
 
@@ -897,10 +1419,15 @@ class _PSWorker:
 
                     rt = threading.Thread(target=_reader, daemon=True, name="ncodex-win-ps-rd")
                     rt.start()
-                    rt.join(timeout)
-                    if rt.is_alive():
-                        self._close_unlocked()
-                        raise UIError("UI Automation: таймаут (слишком большое дерево окна)")
+                    while rt.is_alive():
+                        if getattr(_CTX, "lease", None) and _stopped():
+                            self._close_unlocked()
+                            raise _TakeoverAborted("desktop action canceled")
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            self._close_unlocked()
+                            raise UIError("UI Automation: таймаут (слишком большое дерево окна)")
+                        rt.join(min(.1, left))
                     if err:
                         raise err[0]
                     if not box:
@@ -910,21 +1437,40 @@ class _PSWorker:
                     if not res.get("ok"):
                         raise UIError("UI Automation: " + str(res.get("err") or "ошибка")[:240])
                     return str(res.get("out") or "").lstrip("\ufeff")
-                except UIError:
+                except (UIError, _TakeoverAborted):
                     raise
                 except Exception as exc:
                     self._close_unlocked()
-                    if attempt == 0:
+                    if attempt == 0 and retry_safe and time.monotonic() < deadline:
                         continue
                     raise UIError(f"PowerShell worker ошибка: {exc}")
             raise UIError("PowerShell не ответил")
 
 
+# LIFO keeps solo workloads on the same warm STA; extra processes start lazily.
 _PS_WORKER = _PSWorker()
+_PS_POOL = queue.LifoQueue(6)
+for _worker in [*(_PSWorker() for _ in range(5)), _PS_WORKER]:
+    _PS_POOL.put_nowait(_worker)
 
 
-def _ps(script: str, timeout: int = 25) -> str:
-    return _PS_WORKER.run(script, timeout=timeout)
+def _ps(script: str, timeout: int = 25, *, retry_safe=True) -> str:
+    deadline = min(time.monotonic() + timeout, getattr(_CTX, "deadline", float("inf")), getattr(_CTX, "macro_deadline", float("inf")))
+    while True:
+        if getattr(_CTX, "lease", None):
+            _ensure_running()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise UIError("timed out waiting for a UI Automation worker")
+        try:
+            worker = _PS_POOL.get(timeout=min(.1, left))
+            break
+        except queue.Empty:
+            continue
+    try:
+        return worker.run(script, timeout=max(.01, deadline-time.monotonic()), retry_safe=retry_safe)
+    finally:
+        _PS_POOL.put_nowait(worker)
 
 
 def _uia(hwnd) -> list[tuple[str, int, int, str]]:
@@ -1037,6 +1583,10 @@ def _do(a) -> str:
         button = {"right_click": "right", "middle_click": "middle"}.get(k, str(a.get("button", "left")))
         count = {"double_click": 2, "triple_click": 3}.get(k, _int(a, "count", 1))
         hwnd = _resolve(a.get("window"))["hwnd"] if a.get("window") else None
+        if hwnd is None and _ctx_mode() != "guide":
+            hwnd = _point_target(x, y, None)
+            _CTX.target = (hwnd, _window_pid(hwnd))
+            _check_target()
         via = _click(x, y, button, max(1, min(count, 3)), str(a.get("modifiers", "")),
                      label=str(a.get("label") or ""), strategy=str(a.get("strategy") or "auto"), hwnd=hwnd)
         return f"{k} [{via}] {x},{y}"
@@ -1064,10 +1614,14 @@ def _do(a) -> str:
         _move_cursor(x, y, label=str(a.get("label") or "Наведение"), move_real_cursor=False)
         if k == "hover":
             sec = float(a.get("seconds") or 0.3)
-            time.sleep(max(0.0, min(sec, 10.0)))
+            _wait_interruptible(max(0.0, min(sec, 10.0)))
         return f"{k} {x},{y}"
     if k == "drag":
         x, y, tx, ty = _int(a, "x"), _int(a, "y"), _int(a, "to_x"), _int(a, "to_y")
+        if not getattr(_CTX, "target", None) and _ctx_mode() != "guide":
+            hwnd = _point_target(x, y, None)
+            _CTX.target = (hwnd, _window_pid(hwnd))
+            _check_target()
         _drag(x, y, tx, ty)
         return f"drag {x},{y}->{tx},{ty}"
     if k == "scroll":
@@ -1077,6 +1631,15 @@ def _do(a) -> str:
         amount = _int(a, "amount", 3)
         x = _int(a, "x") if a.get("x") is not None else None
         y = _int(a, "y") if a.get("y") is not None else None
+        if (x is None) != (y is None):
+            raise UIError("scroll: specify both x and y, or neither")
+        if not getattr(_CTX, "target", None) and _ctx_mode() != "guide":
+            xy = (x,y) if x is not None else _get_real_cursor()
+            if xy is None:
+                raise UIError("physical pointer location unavailable")
+            hwnd = _point_target(*xy, None)
+            _CTX.target = (hwnd, _window_pid(hwnd))
+            _check_target()
         via = _scroll(x, y, d, amount, strategy=str(a.get("strategy") or "auto"))
         return f"scroll {d} {amount} [{via}]"
     if k == "type":
@@ -1086,6 +1649,9 @@ def _do(a) -> str:
         if _ctx_mode() == "guide":
             return f"guide: предложил ввести {len(text)} симв."
         _check_fg()
+        if str(a.get("strategy") or "auto").lower()=="hardware":
+            _type_hardware(text)
+            return f"type {len(text)} симв. [physical keys]"
         _type(text)
         return f"type {len(text)} симв."
     if k == "key":
@@ -1116,21 +1682,185 @@ def _do(a) -> str:
             sec = float(a.get("seconds", 1))
         except (TypeError, ValueError):
             raise UIError("seconds: нужно число")
-        time.sleep(max(0.0, min(sec, 30.0)))
+        _wait_interruptible(max(0.0, min(sec, 30.0)))
         return f"wait {sec:g}"
     raise UIError(f"неизвестное действие «{k}»")
 
 
 def _stopped() -> bool:
-    if STOP_FILE.exists() or bool(user32.GetAsyncKeyState(0x13) & 0x8000):  # Pause/Break
+    lease = getattr(_CTX, "lease", None)
+    event = getattr(_CTX, "cancel", None)
+    if (lease is not None and lease.cancel.is_set()) or (event is not None and event.is_set()):
         return True
-    ov = _ov()
+    if STOP_FILE.exists():
+        return True
+    reason = take_emergency()
+    pause = physical_key_down(0x13)
+    if reason or pause or bool(user32.GetAsyncKeyState(0x13)&0x8000):
+        _owner_takeover(reason or "Pause/Break")
+        return True
+    if _observed_owner():
+        _owner_takeover("external keyboard or mouse activity")
+        return True
+    ov = _OVERLAY  # The owner's emergency latch does not depend on visual effects.
     if ov is not None and ov.is_aborted():
         return True
     return False
 
 
+def _preflight_keys(action: dict) -> int:
+    spec = action.get("keys")
+    if not isinstance(spec, str) or not spec.strip() or len(spec) > 4096:
+        raise UIError("key: keys must be a non-empty string of at most 4096 characters")
+    repeat = max(1, min(_int(action, "repeat", 1), 50))
+    combos = spec.split()
+    for combo in combos:
+        parts = [part for part in combo.split("+") if part != ""] or ["+"]
+        if len(parts) > 8:
+            raise UIError("key: at most 8 keys in one chord")
+        for part in parts:
+            _validate_key_token(part)
+    return len(combos) * repeat
+
+
+def _preflight_batch(acts: list, atomic: bool) -> None:
+    # Never begin applying a macro whose later key cannot be parsed or whose
+    # action/strategy is unknown. Keep the count of expanded physical taps
+    # bounded, even when a caller uses the legacy multi-key/repeat syntax.
+    taps = 0
+    idle = 0.0
+    for i, a in enumerate(acts, 1):
+        if not isinstance(a, dict):
+            raise UIError(f"action {i}: action must be an object")
+        kind = str(a.get("action") or "").lower()
+        if kind not in _ACTIONS:
+            raise UIError(f"action {i}: unknown desktop action {kind!r}; no input sent")
+        if a.get("strategy") is not None and str(a["strategy"]).lower() not in ("auto","uia","background","hardware"):
+            raise UIError(f"action {i}: unknown input strategy; no input sent")
+        if kind == "key":
+            try:
+                taps += _preflight_keys(a)
+            except UIError as e:
+                raise UIError(f"action {i}: {e}; no input sent") from e
+            if taps > MAX_KEY_TAPS:
+                raise UIError(f"expanded keyboard sequence exceeds {MAX_KEY_TAPS} taps; no input sent")
+        if not atomic:
+            continue
+        if kind not in _ATOMIC_ACTIONS:
+            raise UIError(f"atomic_input: action {i} ({kind}) is not a foreground macro action")
+        if kind != "wait" and not a.get("window"):
+            raise UIError("atomic_input: every input action needs the same explicit window")
+        if kind in ("wait","hover"):
+            try:
+                seconds = float(a.get("seconds", 1 if kind == "wait" else .3))
+            except (ValueError, TypeError):
+                raise UIError("atomic_input: wait/hover seconds must be a finite number")
+            if not math.isfinite(seconds) or seconds < 0:
+                raise UIError("atomic_input: wait/hover seconds must be finite and nonnegative")
+            idle += seconds
+            if idle > MAX_ATOMIC_WAIT:
+                raise UIError(f"atomic_input: total wait/hover budget is {MAX_ATOMIC_WAIT:g}s")
+
+
 def win_act(args: dict) -> str:
+    """Admit the WHOLE transaction; multi-window batches never deadlock each other."""
+    agent = _agent(args)
+    # Fence this request before slow preflight. An owner stop invalidates
+    # the scope even if the owner subsequently resumes control.
+    scope = _OVERLAY.cursor_scope(agent) if _OVERLAY is not None else nullcontext()
+    with scope:
+        return _win_act_scoped(args, agent)
+
+
+def _win_act_scoped(args: dict, agent: str) -> str:
+    look_val = args.get("look")
+    look_mode = str(args.get("look_mode") or (look_val if isinstance(look_val, str) else "")).strip().lower()
+    if look_mode not in ("", "fast", "diff", "full", *_MODES):
+        raise UIError("look_mode: fast/diff/full/controls/all/text/ocr")
+    acts = args.get("actions")
+    if not isinstance(acts, list) or not acts:
+        raise UIError("actions: нужен непустой список")
+    if len(acts) > MAX_ACTIONS:
+        raise UIError(f"не больше {MAX_ACTIONS} действий за вызов")
+    atomic = args.get("atomic_input", False)
+    if not isinstance(atomic, bool):
+        raise UIError("atomic_input must be a boolean")
+    if atomic and str(args.get("mode") or "").lower() == "guide":
+        raise UIError("atomic_input is for control mode, not guide")
+    _preflight_batch(acts, atomic)
+    targets, bound, handles = {}, [], set()
+    observable = set()
+    exclusive = False
+    for a in acts:
+        signal = args.get("_cursor_cancel")
+        if isinstance(signal, threading.Event) and signal.is_set():
+            raise UIError("desktop request disconnected")
+        if not isinstance(a, dict):
+            raise UIError("action must be an object")
+        a = dict(a)
+        _exact_match(a)  # reject typos before running any part of the transaction
+        kind, spec = str(a.get("action", "")).lower(), a.get("window")
+        if kind == "wait_for" and str(a.get("state") or "present").lower() not in (
+            "present", "absent", "ready", "disabled", "focused"
+        ):
+            raise UIError("wait_for state: present/absent/ready/disabled/focused")
+        a.pop("_wait_target", None)  # caller cannot supply an internal target binding
+        if spec and kind == "wait_for" and str(a.get("state") or "present").lower() != "absent":
+            observable.add(str(spec))
+        if spec and kind not in {"wait", "wait_for"}:
+            key = str(spec)
+            if key in observable:
+                # The earlier wait may be for a window which does not exist yet.
+                # Reserve the whole desktop lane and bind only to its observed HWND.
+                a.pop("_target_hint", None)
+                a["_wait_target"] = key
+                exclusive = True
+                bound.append(a)
+                continue
+            if key not in targets:
+                w = _resolve(spec)
+                _check(w)
+                h = int(w["hwnd"])
+                pid = _window_pid(h)
+                if not pid:
+                    raise UIError("target window closed")
+                targets[key] = (h, pid)
+                handles.add(h)
+            a["window"] = hex(targets[key][0])
+            a["_target_hint"] = targets[key]
+        else:
+            a.pop("_target_hint", None)
+            if not spec and kind not in {"wait", "wait_for", "clear_overlay", "highlight", "annotate", "arrow", "move", "hover"}:
+                # Legacy active-window flow (e.g. open a modal, then type in it).
+                # Never allow another batch to redirect this implicit target.
+                exclusive = True
+        bound.append(a)
+    if atomic and len(handles) != 1:
+        raise UIError("atomic_input: all input actions must resolve to exactly one explicit HWND")
+    old = vars(_CTX).copy()
+    signal = args.get("_cursor_cancel")
+    _CTX.cancel = signal if isinstance(signal, threading.Event) else None
+    try:
+        with _SCHED.batch(agent, handles, exclusive=exclusive, stopped=_stopped) as lease:
+            _CTX.lease = lease
+            _CTX.agent_id = agent
+            if atomic:
+                # Same-window lease above protects application state;
+                # this separate reentrant gate protects foreground
+                # focus and physical input across different windows.
+                # Never wait for a batch lease while already holding it.
+                with _input_gate():
+                    _CTX.macro_deadline = time.monotonic() + MAX_ATOMIC_SECONDS
+                    return _win_act_batch({**args, "actions": bound})
+            return _win_act_batch({**args, "actions": bound})
+    except (SchedulingError, ValueError) as e:
+        raise UIError(str(e)) from e
+    finally:
+        vars(_CTX).clear()
+        vars(_CTX).update(old)
+
+
+def _win_act_batch(args: dict) -> str:
     acts = args.get("actions")
     if not isinstance(acts, list) or not acts:
         raise UIError("actions: нужен непустой список")
@@ -1144,26 +1874,68 @@ def win_act(args: dict) -> str:
     if ov is not None:
         eff_mode = ov.begin_session(mode=req_mode)
     else:
+        if req_mode == "guide":
+            raise UIError("guide requires an enabled overlay; no input sent")
         eff_mode = "control"
         req_speed = None
     _CTX.mode = eff_mode
     _CTX.speed = req_speed
+    _CTX.observed = {}
     out: list[str] = []
+    interrupted = False
+    completed = 0
+    failed_step = None
+    failure = None
+    last_pinned = None
     try:
         for i, a in enumerate(acts, 1):
             if _stopped():
                 reason = (ov._abort_reason if (ov is not None and ov._abort_reason) else "Pause/Break или STOP_WIN")
                 out.append(f"{i}. ПРЕРВАНО ({reason}), остальное не выполнено")
+                interrupted = True
+                failed_step, failure = i, "cancelled"
                 break
             try:
+                if args.get("atomic_input"):
+                    _ensure_running()
+                _CTX.target = a.get("_target_hint")
+                if a.get("_wait_target"):
+                    pin = _CTX.observed.get(a["_wait_target"])
+                    if not pin:
+                        raise UIError("window has not been observed since wait_for; input not sent")
+                    _CTX.target = pin
+                    a = {**a,"window":hex(pin[0])}
+                if _CTX.target:
+                    _check_target()
+                    last_pinned = _CTX.target
                 out.append(f"{i}. {_do(a)}")
+                completed += 1
+                last_pinned = (getattr(_CTX,"target",None) or
+                               _CTX.observed.get(str(a.get("window") or "")) or last_pinned)
             except _TakeoverAborted as e:
                 out.append(f"{i}. ПРЕРВАНО пользователем ({e}); управление возвращено человеку")
+                interrupted = True
+                failed_step, failure = i, "cancelled"
                 break
             except UIError as e:
                 out.append(f"{i}. ОШИБКА: {e}; остальное не выполнено")
+                interrupted = True
+                failed_step, failure = i, "action_failed"
                 break
-            if str(a.get("action", "")).lower() not in ("wait", "wait_for"):
+            # Settle after a mutation only when another observation/action follows.
+            # A single read-only/last action should not pay an inter-step delay.
+            more = i < len(acts) or bool(args.get("look") or args.get("look_mode"))
+            kind = str(a.get("action", "")).lower()
+            sync_value = kind == "set_value" and "[uia:set]" in out[-1]
+            follows_wait = i < len(acts) and str(acts[i].get("action","")).lower() in ("wait","wait_for")
+            # _keys already settles each physical tap. Atomic contiguous key
+            # actions share one pinned foreground target and can omit the
+            # redundant outer delay without collapsing completion accounting.
+            next_key = (args.get("atomic_input") and kind == "key" and i < len(acts)
+                        and str(acts[i].get("action", "")).lower() == "key"
+                        and a.get("_target_hint") == acts[i].get("_target_hint"))
+            if more and not sync_value and not follows_wait and not next_key and kind not in ("wait", "wait_for", "get",
+                    "move", "hover", "highlight", "annotate", "arrow", "clear_overlay"):
                 eff_spd = req_speed or (ov.mouse_speed if ov is not None else "fast")
                 step_pause = 0.015 if eff_spd in ("turbo", "fast", "instant") else 0.045
                 time.sleep(step_pause)
@@ -1172,22 +1944,50 @@ def win_act(args: dict) -> str:
         _CTX.speed = None
         if ov is not None:
             ov.end_session(keep_thinking=True)
+    _CTX.target = None
     if eff_mode == "guide":
         out.append("mode: guide (только визуальные подсказки, реальные клики и ввод не выполнялись)")
     out.append(_active_line())
     look_val = args.get("look")
     look_mode = str(args.get("look_mode") or (look_val if isinstance(look_val, str) else "")).strip().lower()
-    if look_val or look_mode:
+    if (look_val or look_mode) and not interrupted and not _stopped():
         try:
-            lk_args: dict = {"limit": 40}
+            lk_args: dict = {"limit": 40, "agent_id": getattr(_CTX, "agent_id", "default")}
+            if all(a.get("window") for a in acts if a.get("action") not in {"wait", "wait_for"}) and last_pinned:
+                _CTX.target = last_pinned
+                _check_target()
+                lk_args["window"] = hex(last_pinned[0])
             if look_mode == "diff":
                 lk_args.update({"fast": True, "diff": True})
             elif look_mode in ("fast", ""):
                 lk_args["fast"] = True
+            elif look_mode == "full":
+                lk_args["mode"] = "controls"  # legacy public non-fast controls view
+            elif look_mode in _MODES:
+                lk_args["mode"] = look_mode
+            else:
+                raise UIError("look_mode: fast/diff/full/controls/all/text/ocr")
             out.append(win_look(lk_args))
         except UIError as e:
             out.append(f"look: {e}")
-    return "\n".join(out)
+            failure = "post_observation_failed"
+        except _TakeoverAborted:
+            out.append("look: interrupted")
+            failure = "post_observation_cancelled"
+        finally:
+            _CTX.target = None
+    elif (look_val or look_mode) and not interrupted:
+        failure = "post_observation_cancelled"
+        out.append("look: interrupted")
+    ok = failure is None
+    if not ok:
+        # A provider can fail after an external action has already occurred.
+        # Never tell a client to replay the packet, even if completed=0.
+        out.append(f"completed: {completed}/{len(acts)}; inspect current state before retrying; do not replay this batch")
+    return DesktopActionOutput("\n".join(out), {
+        "ok": ok, "actions_completed": completed, "actions_total": len(acts),
+        **({"failed_step": failed_step, "failure": failure, "retry_safe": False} if not ok else {}),
+    })
 
 import re
 
@@ -1201,7 +2001,7 @@ user32.SendMessageTimeoutW.argtypes = [HWND, wintypes.UINT, wintypes.WPARAM, win
 user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
 
 _A11Y_CLASSES = ("Chrome_RenderWidgetHostHWND", "Chrome_WidgetWin_0", "Chrome_WidgetWin_1", "MozillaWindowClass")
-_WOKEN: dict[int, float] = {}
+_WOKEN: dict[tuple, float] = {}
 _ABBR2 = dict(_ABBR, Slider="slider", Spinner="spin", Document="doc", Text="text", Image="img",
               DataItem="cell", HeaderItem="hdr", Header="hdr")
 
@@ -1215,6 +2015,10 @@ def _cls(h) -> str:
 def _wake(hwnd) -> bool:
     """Chromium/Electron/Firefox отдают дерево веб-страницы только после запроса доступности.
     Шлём WM_GETOBJECT (OBJID_CLIENT и UiaRootObjectId). True — окно будили впервые (надо подождать)."""
+    key, now = (int(hwnd), _window_pid(hwnd)), time.monotonic()
+    with _CACHE_LOCK:
+        if now - _WOKEN.get(key, float("-inf")) < 60:
+            return False
     hs = [hwnd]
 
     def cb(h, _lp):
@@ -1225,38 +2029,38 @@ def _wake(hwnd) -> bool:
             pass
         return True
     user32.EnumChildWindows(hwnd, WNDENUMPROC(cb), 0)
+    with _CACHE_LOCK:
+        if len(_WOKEN) >= 256:
+            _WOKEN.pop(next(iter(_WOKEN)))
+        _WOKEN[key] = now
     if len(hs) == 1 and _cls(hwnd) not in _A11Y_CLASSES:
         return False
-    fresh, now = False, time.time()
+    deadline = min(now + .5, getattr(_CTX, "deadline", float("inf")))
     for h in hs:
         res = ULONG_PTR(0)
         for lp in (-4, -25):
-            user32.SendMessageTimeoutW(h, 0x003D, 0, lp, 0x0002, 300, ctypes.byref(res))
-        if now - _WOKEN.get(int(h or 0), 0) > 600:
-            fresh = True
-        _WOKEN[int(h or 0)] = now
-    return fresh
+            if getattr(_CTX, "lease", None):
+                _ensure_running()
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return True
+            user32.SendMessageTimeoutW(h, 0x003D, 0, lp, 0x0002, min(90,max(1,int(left*1000))), ctypes.byref(res))
+    return True
 
 
 def _focus(hwnd) -> bool:
+    # One legitimate focus request; never manufacture input to defeat a denied
+    # foreground change or fight a user who selected another window.
+    _ensure_running()
+    _check_target()
     if user32.IsIconic(hwnd):
-        user32.ShowWindow(hwnd, 9)                          # SW_RESTORE
-    for attempt in range(3):
-        fg = user32.GetForegroundWindow()
-        if fg == hwnd:
-            return True
-        tid_fg = user32.GetWindowThreadProcessId(fg, None) if fg else 0
-        tid_me = kernel32.GetCurrentThreadId()
-        attached = bool(tid_fg) and user32.AttachThreadInput(tid_me, tid_fg, True)
-        try:
-            if attempt:
-                _send([_ms(0x0001)])     # пустое движение мыши: Windows разрешает смену фокуса после ввода
-            user32.BringWindowToTop(hwnd)
-            user32.SetForegroundWindow(hwnd)
-        finally:
-            if attached:
-                user32.AttachThreadInput(tid_me, tid_fg, False)
-        time.sleep(0.15)
+        user32.ShowWindow(hwnd, 9)
+    if user32.GetForegroundWindow() == hwnd:
+        return True
+    user32.SetForegroundWindow(hwnd)
+    deadline = time.monotonic() + .12
+    while user32.GetForegroundWindow() != hwnd and time.monotonic() < deadline:
+        _wait_interruptible(.01)
     return user32.GetForegroundWindow() == hwnd
 
 
@@ -1270,7 +2074,16 @@ $AE=[System.Windows.Automation.AutomationElement]
 $CT=[System.Windows.Automation.ControlType]
 $TSD=[System.Windows.Automation.TreeScope]::Descendants
 $root=$AE::FromHandle([IntPtr]__HWND__)
-function OrTypes($names){$c=@(foreach($t in $names){New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty,$CT::$t)});New-Object System.Windows.Automation.OrCondition([System.Windows.Automation.Condition[]]$c)}
+function OrTypes($names){
+ $c=@(foreach($t in $names){New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty,$CT::$t)})
+ if($c.Count -eq 1){return $c[0]}
+ New-Object System.Windows.Automation.OrCondition([System.Windows.Automation.Condition[]]$c)
+}
+function RestrictCondition($cond,$property,$val){
+ if(-not $val){return $cond}
+ $p=New-Object System.Windows.Automation.PropertyCondition($property,$val,[System.Windows.Automation.PropertyConditionFlags]::IgnoreCase)
+ New-Object System.Windows.Automation.AndCondition([System.Windows.Automation.Condition[]]@($cond,$p))
+}
 """
 
 _CTRL_TYPES = ("'Button','CheckBox','ComboBox','Edit','Hyperlink','ListItem','MenuItem','RadioButton','TabItem',"
@@ -1279,7 +2092,14 @@ _TEXT_TYPES = "'Text','Image','DataItem','HeaderItem'"
 
 _UIA2_PS = _PS_HEAD + r"""
 $types=@(__TYPES__)
+$q=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__Q__'))
+$aidQ=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__AID__'))
+$exact='__EXACT__' -eq '1'
 $cond=OrTypes $types
+if($exact){
+ $cond=RestrictCondition $cond $AE::NameProperty $q
+ $cond=RestrictCondition $cond $AE::AutomationIdProperty $aidQ
+}
 $VP=[System.Windows.Automation.ValuePattern]::ValueProperty
 $TS=[System.Windows.Automation.TogglePattern]::ToggleStateProperty
 $cr=New-Object System.Windows.Automation.CacheRequest
@@ -1297,8 +2117,10 @@ foreach($e in $all){
  $t=$c.ControlType.ProgrammaticName -replace '^ControlType\.',''
  $nm=([string]$c.Name -replace '[\r\n|\t]+',' ').Trim()
  $aid=([string]$c.AutomationId -replace '[\r\n|\t]+',' ').Trim()
+ if($aidQ -and -not $exact -and -not ($aid -replace '\s+',' ').ToLowerInvariant().Contains($aidQ.ToLowerInvariant())){continue}
  if(($t -eq 'Text' -or $t -eq 'Image') -and $nm -eq '' -and $aid -eq ''){continue}
  $v='';try{$o=$e.GetCachedPropertyValue($VP);if($o -is [string]){$v=($o -replace '[\r\n|\t]+',' ').Trim()}}catch{}
+ if($q -and -not $exact -and -not (($nm -replace '\s+',' ').ToLowerInvariant().Contains($q.ToLowerInvariant()) -or ($v -replace '\s+',' ').ToLowerInvariant().Contains($q.ToLowerInvariant()))){continue}
  $s='';try{if($e.GetCachedPropertyValue($AE::IsTogglePatternAvailableProperty) -eq $true){$o=$e.GetCachedPropertyValue($TS);if($o -is [System.Windows.Automation.ToggleState]){$s=[string]$o}}}catch{}
  $f='';if(-not $c.IsEnabled){$f+='d'};if($c.HasKeyboardFocus){$f+='f'}
  '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}' -f $t,[int]$r.X,[int]$r.Y,[int]$r.Width,[int]$r.Height,$f,$s,$v,$aid,$nm
@@ -1332,7 +2154,15 @@ $aidQ=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__AID__')).To
 $ctQ=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__CTYPE__')).ToLower()
 $val=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__V__'))
 $act='__ACT__';$idx=__IDX__
-$cond=OrTypes @('Button','CheckBox','ComboBox','Edit','Hyperlink','ListItem','MenuItem','RadioButton','TabItem','TreeItem','SplitButton','Slider','Spinner','Document','Text','Image','DataItem','HeaderItem','List','Tree','Tab','Menu','Group','Custom','Table')
+$types=@('Button','CheckBox','ComboBox','Edit','Hyperlink','ListItem','MenuItem','RadioButton','TabItem','TreeItem','SplitButton','Slider','Spinner','Document','Text','Image','DataItem','HeaderItem','List','Tree','Tab','Menu','Group','Custom','Table')
+if($ctQ){$types=@($types|Where-Object{$_.ToLowerInvariant() -eq $ctQ})}
+if($types.Count -eq 0){'MISS|неизвестный control_type';return}
+$cond=OrTypes $types
+$exact='__EXACT__' -eq '1'
+if($exact){
+ $cond=RestrictCondition $cond $AE::NameProperty $q
+ $cond=RestrictCondition $cond $AE::AutomationIdProperty $aidQ
+}
 $cr=New-Object System.Windows.Automation.CacheRequest
 foreach($p in @($AE::NameProperty,$AE::ControlTypeProperty,$AE::BoundingRectangleProperty,$AE::IsOffscreenProperty,$AE::AutomationIdProperty)){$cr.Add($p)}
 $null=$cr.Activate()
@@ -1342,8 +2172,9 @@ foreach($e in $all){
  $ct=($e.Cached.ControlType.ProgrammaticName -replace '^ControlType\.','').ToLower()
  if($ctQ -and $ct -ne $ctQ){continue}
  $aid=([string]$e.Cached.AutomationId -replace '\s+',' ').Trim().ToLower()
- if($aidQ -and $aid -ne $aidQ -and -not $aid.Contains($aidQ)){continue}
+ if(-not $exact -and $aidQ -and $aid -ne $aidQ -and -not $aid.Contains($aidQ)){continue}
  $nm=([string]$e.Cached.Name -replace '\s+',' ').Trim().ToLower()
+ if($exact){$null=$ex.Add($e);continue}
  if($q){
   if(-not $nm){continue}
   if($nm -eq $q){$null=$ex.Add($e)}elseif($nm.Contains($q)){$null=$part.Add($e)}
@@ -1353,7 +2184,7 @@ foreach($e in $all){
 }
 $hits=@($ex)+@($part)
 $hits=@($hits|Where-Object{-not $_.Cached.IsOffscreen})+@($hits|Where-Object{$_.Cached.IsOffscreen})
-if($hits.Count -eq 0){'ERR|элемент не найден: посмотри win_look mode=all';return}
+if($hits.Count -eq 0){'MISS|элемент не найден: посмотри win_look mode=all';return}
 if($idx -lt 1 -or $idx -gt $hits.Count){'ERR|index '+$idx+': найдено только '+$hits.Count;return}
 $e=$hits[$idx-1];$c=$e.Cached;$r=$c.BoundingRectangle
 $t=$c.ControlType.ProgrammaticName -replace '^ControlType\.',''
@@ -1370,7 +2201,7 @@ $res='none';$body=$null
 try{
  switch($act){
   'invoke'{if($p=P $IP){$p.Invoke();$res='invoke'}elseif($p=P $TP){$p.Toggle();$res='toggle'}elseif($p=P $SP){$p.Select();$res='select'}elseif($p=P $XP){if($p.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed){$p.Expand()}else{$p.Collapse()};$res='expand/collapse'}}
-  'set_value'{$p=P $VAP;if($p -and -not $p.Current.IsReadOnly){$p.SetValue($val);$res='set'}else{try{$e.SetFocus()}catch{};$res='focus'}}
+  'set_value'{$p=P $VAP;if($p -and -not $p.Current.IsReadOnly){$p.SetValue($val);$res='set'}else{$res='focus'}}
   'toggle'{if($p=P $TP){$p.Toggle();$res=[string]$p.Current.ToggleState}}
   'select'{if($p=P $SP){$p.Select();$res='select'}}
   'expand'{if($p=P $XP){$p.Expand();$res='expand'}}
@@ -1393,6 +2224,22 @@ if(-not ('NC.U' -as [type])){
 Add-Type -Namespace NC -Name U -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint f);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+[StructLayout(LayoutKind.Sequential)] public struct RECT { public int L,T,R,B; }
+[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+[DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, uint a, out RECT r, uint size);
+public static bool Exposed(IntPtr h, int x, int y, int w, int height) {
+  RECT r;
+  if (GetForegroundWindow()!=h || (DwmGetWindowAttribute(h,9,out r,16)!=0 && !GetWindowRect(h,out r)) || r.L!=x || r.T!=y || r.R!=x+w || r.B!=y+height) return false;
+  IntPtr p=h;
+  for(int i=0;i<512;i++) {
+    p=GetWindow(p,3); if(p==IntPtr.Zero) return true;
+    if(IsWindowVisible(p) && (!GetWindowRect(p,out r) || (r.L<x+w && r.R>x && r.T<y+height && r.B>y))) return false;
+  }
+  return false;
+}
 '@
 }
 $null=[NC.U]::SetProcessDPIAware()
@@ -1404,7 +2251,14 @@ $hdc=$g.GetHdc();$ok=[NC.U]::PrintWindow([IntPtr]__HWND__,$hdc,2);$g.ReleaseHdc(
 $dark=0
 for($i=1;$i -le 24;$i++){$p=$bmp.GetPixel([int]($W*((($i*5)%24)+0.5)/24),[int]($H*($i-0.5)/24));if(($p.R+$p.G+$p.B) -lt 12){$dark++}}
 $how='print'
-if(-not $ok -or $dark -ge 23){$g.CopyFromScreen(__X__,__Y__,0,0,$bmp.Size);$how='screen'}
+if(-not $ok -or $dark -ge 23){
+ try {
+  if(-not [NC.U]::Exposed([IntPtr]__HWND__,__X__,__Y__,$W,$H)){throw 'Window covered or not foreground; screen fallback refused'}
+  $g.CopyFromScreen(__X__,__Y__,0,0,$bmp.Size)
+  if(-not [NC.U]::Exposed([IntPtr]__HWND__,__X__,__Y__,$W,$H)){throw 'Window changed during capture'}
+  $how='screen'
+ }catch{$g.Dispose();$bmp.Dispose();throw}
+}
 $g.Dispose()
 if(__RW__ -gt 0){$src=$bmp.Clone((New-Object System.Drawing.Rectangle(__RX__,__RY__,__RW__,__RH__)),$bmp.PixelFormat)}else{$src=$bmp}
 $sc=[double]__SCALE__
@@ -1426,23 +2280,55 @@ if('__OCR__' -eq '1'){
  $dst.Save($ms,[System.Drawing.Imaging.ImageFormat]::Png)
  $bytes=$ms.ToArray()
  $sha=[System.Security.Cryptography.SHA256]::Create()
- $hHex=([BitConverter]::ToString($sha.ComputeHash($bytes),0,8) -replace '-','')
+ $hHex=([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-','')
  'HASH|'+$hHex
- $ms.Position=0
- $ras=[System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
- $dec=Aw ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
- $sb=Aw ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
- foreach($tag in '__LANG__'.Split(',')){
-  $eng=$script:OcrEngines[$tag]
-  if(-not $eng){try{$eng=[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage((New-Object Windows.Globalization.Language($tag)));if($eng){$script:OcrEngines[$tag]=$eng}}catch{}}
-  if(-not $eng){continue}
-  $res=Aw ($eng.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult])
-  'E|'+$tag
-  foreach($ln in $res.Lines){'L';foreach($wd in $ln.Words){$b=$wd.BoundingRect;'W|{0}|{1}|{2}|{3}|{4}' -f [int]$b.X,[int]$b.Y,[int]$b.Width,[int]$b.Height,$wd.Text}}
+ $sha.Dispose()
+ # Reuse results only for identical freshly captured pixels and same OCR config.
+ # The cache holds relative coordinates and text, never stale absolute GUI targets.
+ $cacheKey='__LANG__'+'|'+$hHex
+ if($script:NcOcrKey -eq $cacheKey -and $null -ne $script:NcOcrRows){
+  'OCR_CACHE|hit'
+  $script:NcOcrRows
+ }else{
+  $ms.Position=0
+  $ras=[System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
+  $sb=$null
+  try{
+   $dec=Aw ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+   $sb=Aw ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+   $rows=New-Object System.Collections.Generic.List[string]
+   foreach($tag in '__LANG__'.Split(',')){
+    $eng=$script:OcrEngines[$tag]
+    if(-not $eng){try{$eng=[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage((New-Object Windows.Globalization.Language($tag)));if($eng){$script:OcrEngines[$tag]=$eng}}catch{}}
+    if(-not $eng){continue}
+    $res=Aw ($eng.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult])
+    $rows.Add('E|'+$tag)
+    foreach($ln in $res.Lines){$rows.Add('L');foreach($wd in $ln.Words){$b=$wd.BoundingRect;$rows.Add(('W|{0}|{1}|{2}|{3}|{4}' -f [int]$b.X,[int]$b.Y,[int]$b.Width,[int]$b.Height,$wd.Text))}}
+   }
+   if($rows.Count -gt 0 -and $rows.Count -le 12000){
+    $script:NcOcrKey=$cacheKey
+    $script:NcOcrRows=$rows.ToArray()
+   }
+   $rows.ToArray()
+  }finally{
+   if($null -ne $sb){try{$sb.Dispose()}catch{}}
+   try{$ras.Dispose()}catch{}
+  }
  }
- try{$ras.Dispose()}catch{};try{$ms.Dispose()}catch{};try{$sha.Dispose()}catch{}
+ $ms.Dispose()
 }
 if('__FMT__' -eq 'jpg'){
+ # Preserve compact JPEG dimensions when OCR used an upscaled bitmap.
+ $isc=[double]__IMG_SCALE__
+ if($isc -ne $sc){
+  if($dst -ne $src){$dst.Dispose()}
+  $sc=$isc
+  if($sc -eq 1){$dst=$src}else{
+   $nw=[Math]::Max(1,[int]($src.Width*$sc));$nh=[Math]::Max(1,[int]($src.Height*$sc))
+   $dst=New-Object System.Drawing.Bitmap($nw,$nh);$g3=[System.Drawing.Graphics]::FromImage($dst)
+   try{$g3.InterpolationMode=[System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic;$g3.DrawImage($src,0,0,$nw,$nh)}finally{$g3.Dispose()}
+  }
+ }
  if('__GRID__' -eq '1'){
   $gg=[System.Drawing.Graphics]::FromImage($dst)
   $gg.TextRenderingHint=[System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
@@ -1472,7 +2358,7 @@ if('__FMT__' -eq 'jpg'){
  $ep.Param[0]=New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality,[long]70)
  $dst.Save('__OUT__',$jpg,$ep)
 }
-$dst.Dispose()
+if($dst -ne $src){$dst.Dispose()}
 if($src -ne $bmp){$src.Dispose()}
 $bmp.Dispose()
 """
@@ -1482,12 +2368,30 @@ def _b64(s: str) -> str:
     return base64.b64encode(s.encode("utf-8")).decode("ascii")
 
 
-def _uia2(hwnd, mode: str = "controls", maxn: int = 1500) -> list[dict]:
-    if _wake(hwnd):
-        time.sleep(0.8)
+def _uia2(hwnd, mode: str = "controls", maxn: int = 1500, *,
+          text="", automation_id="", control_type="", exact=False) -> list[dict]:
     types = _CTRL_TYPES + ("," + _TEXT_TYPES if mode == "all" else "")
-    out = _ps(_UIA2_PS.replace("__HWND__", str(int(hwnd))).replace("__TYPES__", types)
-              .replace("__MAX__", str(int(maxn))), 40)
+    if not exact:
+        text,automation_id = (" ".join(s.split()) for s in (text,automation_id))
+    ct = _norm_ctype(control_type)
+    if ct:
+        known = [t for t in types.split(",") if t.strip("'").lower() == ct]
+        if not known:
+            return []
+        types = known[0]
+    fresh = _wake(hwnd)
+    if fresh:
+        _wait_interruptible(.12)
+    script = (_UIA2_PS.replace("__HWND__", str(int(hwnd))).replace("__TYPES__", types)
+              .replace("__Q__", _b64(text)).replace("__AID__", _b64(automation_id))
+              .replace("__EXACT__", "1" if exact else "0")
+              .replace("__MAX__", str(int(maxn))))
+    out = _ps(script, 40)
+    if fresh and not out.strip():
+        # Accessibility initialization can lag on a cold browser. Only retry
+        # this read-only lookup when the first result really had no rows.
+        _wait_interruptible(.4)
+        out = _ps(script, 40)
     items, seen = [], set()
     for ln in out.splitlines():
         p = ln.rstrip("\r").split("|", 9)
@@ -1548,13 +2452,17 @@ def _norm_ctype(ct: str) -> str:
     return rev.get(c, c)
 
 
-def _match(items: list[dict], text: str = "", automation_id: str = "", control_type: str = "") -> list[dict]:
+def _match(items: list[dict], text: str = "", automation_id: str = "", control_type: str = "",
+           *, exact=False) -> list[dict]:
     ct_q = _norm_ctype(control_type)
     aid_q = " ".join((automation_id or "").lower().split())
     q = " ".join((text or "").lower().split())
     pool = items
     if ct_q:
         pool = [i for i in pool if i["t"].lower() == ct_q]
+    if exact:
+        return [i for i in pool if (not q or " ".join(i["name"].lower().split()) == q)
+                and (not aid_q or " ".join((i.get("aid") or "").lower().split()) == aid_q)]
     if aid_q:
         ex_a = [i for i in pool if (i.get("aid") or "").lower() == aid_q]
         part_a = [i for i in pool if i not in ex_a and aid_q in (i.get("aid") or "").lower()]
@@ -1591,6 +2499,7 @@ def _cap(w: dict, region=None, fmt: str = "png", ocr: bool = False, scale: float
     if scale is None:
         scale = (2.0 if cw * ch <= 600_000 else 1.0) if ocr else min(1.0, 1000 / cw)
     scale = min(scale, 9500 / max(cw, ch))
+    img_scale = min(1.0, 1000 / cw, 9500 / max(cw,ch)) if fmt=="jpg" and ocr else scale
     ox, oy = w["l"] + rx, w["t"] + ry
     gstep = max(50, min(int(grid_step or 100), 400))
     need_file = fmt == "jpg"
@@ -1601,6 +2510,7 @@ def _cap(w: dict, region=None, fmt: str = "png", ocr: bool = False, scale: float
     script = _CAP_PS
     for k, v in (("__W__", W), ("__H__", H), ("__X__", w["l"]), ("__Y__", w["t"]), ("__HWND__", int(w["hwnd"])),
                  ("__RX__", rx), ("__RY__", ry), ("__RW__", rw), ("__RH__", rh), ("__SCALE__", f"{scale:.4f}"),
+                 ("__IMG_SCALE__", f"{img_scale:.4f}"),
                  ("__FMT__", fmt), ("__OUT__", path), ("__OCR__", "1" if ocr else "0"), ("__LANG__", lang),
                  ("__GRID__", "1" if grid else "0"), ("__GRID_STEP__", gstep), ("__OX__", ox), ("__OY__", oy)):
         script = script.replace(k, str(v))
@@ -1633,17 +2543,20 @@ def _cap(w: dict, region=None, fmt: str = "png", ocr: bool = False, scale: float
                 continue
             cur.append((p[5], int(ox + bx / scale), int(oy + by / scale), max(1, int(bw / scale)),
                         max(1, int(bh / scale))))
-    cache_key = (int(w["hwnd"]), tuple(region or ()), img_hash) if img_hash else None
+    cache_key = (int(w["hwnd"]), ox, oy, cw, ch, lang, scale, img_hash) if img_hash else None
     now = time.monotonic()
-    if cache_key and cache_key in _OCR_CACHE and (now - _OCR_CACHE[cache_key][0]) <= 0.8 and not engines:
-        lines = _OCR_CACHE[cache_key][1]
+    with _CACHE_LOCK:
+        entry = _OCR_CACHE.get(cache_key)
+    if entry and now - entry[0] <= .8 and not engines:
+        lines = entry[1]
     else:
         lines = _merge_ocr(engines)
         if cache_key and lines:
-            if len(_OCR_CACHE) > 24:
-                _OCR_CACHE.clear()
-            _OCR_CACHE[cache_key] = (now, lines)
-    return {"how": how, "items": lines, "data": data, "scale": scale, "ox": ox, "oy": oy, "grid": bool(grid)}
+            with _CACHE_LOCK:
+                if len(_OCR_CACHE) >= 24:
+                    _OCR_CACHE.pop(next(iter(_OCR_CACHE)))
+                _OCR_CACHE[cache_key] = (now, lines)
+    return {"how": how, "items": lines, "data": data, "scale": img_scale, "ox": ox, "oy": oy, "grid": bool(grid)}
 
 
 def _line_item(words) -> dict:
@@ -1718,7 +2631,7 @@ def _ocr_text(items: list[dict], limit: int) -> str:
     return "\n".join(out)
 
 
-def _ocr_find(items: list[dict], query: str) -> list[dict]:
+def _ocr_find(items: list[dict], query: str, *, exact_match=False) -> list[dict]:
     q = " ".join(query.lower().split())
     if not q:
         return []
@@ -1740,7 +2653,7 @@ def _ocr_find(items: list[dict], query: str) -> list[dict]:
         for i, j in spans:
             found.append(_line_item(ws[i:j + 1]))
     exact = [f for f in found if f["text"].lower() == q]
-    return exact + [f for f in found if f not in exact]
+    return exact if exact_match else exact + [f for f in found if f not in exact]
 
 
 # ---------------------------------------------------------------- просмотр
@@ -1769,13 +2682,15 @@ def _doc_text(w: dict, offset: int, max_chars: int, visible: bool) -> str:
     return head + "\n" + chunk + tail
 
 
-_LAST_LOOK: dict[int, list[str]] = {}
+_LAST_LOOK = OrderedDict()  # bounded per-agent, per-view baselines
 
 
 def win_look(args: dict):
+    _exact_match(args)
     ov = _ov()
     if ov is not None:
-        ov.touch_session()
+        with ov.cursor_scope(_agent(args)):
+            ov.touch_session()
     w = _resolve(args.get("window"))
     _check(w)
     fast = bool(args.get("fast"))
@@ -1796,13 +2711,17 @@ def win_look(args: dict):
         raise UIError("limit/offset/max_chars: нужны числа")
     find = str(args.get("find") or "").strip()
     parts = [_fmt_win(w)]
+    combined_capture = None
     if mode == "text":
         parts.append(_doc_text(w, offset, max_chars, bool(args.get("visible"))))
     elif mode == "ocr":
-        c = _cap(w, args.get("region"), ocr=True)
+        if args.get("image"):
+            combined_capture = _cap(w, args.get("region"), fmt="jpg", ocr=True,
+                                    grid=want_grid, grid_step=grid_step)
+        c = combined_capture or _cap(w, args.get("region"), ocr=True)
         items = c["items"]
         if find:
-            hits = _ocr_find(items, find)
+            hits = _ocr_find(items, find, exact_match=_exact_match(args))
             parts.append("\n".join(f'({h["x"]},{h["y"]}) {h["text"]}' for h in hits[:limit])
                          or f"«{find}» не найдено на снимке")
         else:
@@ -1810,17 +2729,23 @@ def win_look(args: dict):
         if c["how"] == "screen":
             parts.append("(снимок с экрана: окно должно быть сверху)")
     else:
-        items = _uia2(w["hwnd"], mode)
+        exact = _exact_match(args)
+        if find or aid_filter or ctype_filter:
+            items = _uia2(w["hwnd"], mode, text=find, automation_id=aid_filter,
+                          control_type=ctype_filter, exact=exact)
+        else:
+            items = _uia2(w["hwnd"], mode)
         if fast and not find and not aid_filter and not ctype_filter:
             items = [i for i in items if "d" not in i["flags"] and (i["name"] or i["value"] or i.get("aid"))]
         if find or aid_filter or ctype_filter:
-            items = _match(items, find, automation_id=aid_filter, control_type=ctype_filter)
+            items = _match(items, find, automation_id=aid_filter, control_type=ctype_filter, exact=exact)
         max_name = 45 if fast else 80
         lines = [_fmt_item(i, 200 if (i["t"] == "Text" and not fast) else max_name) for i in items[:limit]]
         if len(items) > limit:
             lines.append(f"(+{len(items) - limit} ещё: уточни find= / automation_id= / control_type= или подними limit)")
-        hwnd_key = int(w["hwnd"])
-        prev = _LAST_LOOK.get(hwnd_key)
+        hwnd_key = (_agent(args), int(w["hwnd"]), _window_pid(w["hwnd"]), mode, fast, limit)
+        with _CACHE_LOCK:
+            prev = _LAST_LOOK.get(hwnd_key)
         is_filtered = bool(find or aid_filter or ctype_filter)
         if diff and not is_filtered and prev is not None:
             prev_set = set(prev)
@@ -1839,12 +2764,18 @@ def win_look(args: dict):
         else:
             parts += lines
         if not is_filtered:
-            if len(_LAST_LOOK) > 16:
-                _LAST_LOOK.clear()
-            _LAST_LOOK[hwnd_key] = list(lines)
+            with _CACHE_LOCK:
+                _LAST_LOOK[hwnd_key] = tuple(lines)
+                _LAST_LOOK.move_to_end(hwnd_key)
+                if len(_LAST_LOOK) > 128:
+                    _LAST_LOOK.popitem(last=False)
         if not items and not is_filtered:
             try:
-                c = _cap(w, None, ocr=True)
+                if args.get("image") and not args.get("region"):
+                    combined_capture = _cap(w, None, fmt="jpg", ocr=True, grid=want_grid, grid_step=grid_step)
+                    c = combined_capture
+                else:
+                    c = _cap(w, None, ocr=True)
                 parts.append("UI Automation пусто — текст через OCR:\n" + (_ocr_text(c["items"], max_chars) or "(пусто)"))
             except UIError as e:
                 parts.append(f"элементов нет, OCR тоже не вышел: {e}")
@@ -1854,7 +2785,7 @@ def win_look(args: dict):
     text = "\n".join(parts)
     if not args.get("image"):
         return text
-    c = _cap(w, args.get("region"), fmt="jpg", grid=want_grid, grid_step=grid_step)
+    c = combined_capture or _cap(w, args.get("region"), fmt="jpg", grid=want_grid, grid_step=grid_step)
     grid_note = f", grid={grid_step}px (метки в экранных координатах)" if want_grid else ""
     text += (f"\nimg: scale={c['scale']:.3f}, экранные x,y = {c['ox']},{c['oy']} + пиксель/scale{grid_note}")
     return text, [("image/jpeg", c["data"])]
@@ -1869,6 +2800,9 @@ _do_v1 = _do
 def _win_for(a: dict, focus: bool) -> dict:
     w = _resolve(a.get("window"))
     _check(w)
+    if getattr(_CTX, "lease", None) and not getattr(_CTX, "target", None):
+        _CTX.target = (w["hwnd"], _window_pid(w["hwnd"]))
+        _check_target()
     if focus and not w["active"]:
         _focus(w["hwnd"])
         w = _resolve(f'{w["hwnd"]:#x}')
@@ -1883,28 +2817,34 @@ def _el_action(k: str, a: dict) -> str:
         raise UIError(f"{k}: нужен text или automation_id (из win_look)")
     w = _win_for(a, False)
     if w["min"]:
-        user32.ShowWindow(w["hwnd"], 9)
-        time.sleep(0.25)
-    if _wake(w["hwnd"]):
-        time.sleep(0.7)
+        raise UIError("target is minimized: restore it explicitly first")
+    fresh = _wake(w["hwnd"])
+    if fresh:
+        _wait_interruptible(.12)
     val = str(a.get("value", ""))
     strat = str(a.get("strategy") or "auto").lower()
-    script = (_EL_PS.replace("__HWND__", str(int(w["hwnd"]))).replace("__Q__", _b64(text))
-              .replace("__AID__", _b64(aid)).replace("__CTYPE__", _b64(ctype))
+    exact = _exact_match(a)
+    script = (_EL_PS.replace("__HWND__", str(int(w["hwnd"]))).replace("__Q__", _b64(text if not exact else str(a.get("text") or "")))
+              .replace("__AID__", _b64(aid if not exact else str(a.get("automation_id") or ""))).replace("__CTYPE__", _b64(ctype))
+              .replace("__EXACT__", "1" if exact else "0")
               .replace("__V__", _b64(val)).replace("__ACT__", k).replace("__IDX__", str(_int(a, "index", 1))))
     lines = []
     pos = None
     for attempt in range(2):
-        lines = _ps(script, 45).replace("\r", "").split("\n")
-        pos = next((n for n, ln in enumerate(lines) if ln.startswith(("OK|", "ERR|"))), None)
+        with _input_gate(shared=k != "focus_el"):
+            _ensure_running()
+            lines = _ps(script, 45, retry_safe=k == "get").replace("\r", "").split("\n")
+        pos = next((n for n, ln in enumerate(lines) if ln.startswith(("OK|", "ERR|", "MISS|"))), None)
         if pos is not None and lines[pos].startswith("OK|"):
             break
-        if attempt == 0 and pos is not None and "не найден" in lines[pos]:
-            time.sleep(0.12)
+        if attempt == 0 and pos is not None and lines[pos].startswith("MISS|"):
+            _wait_interruptible(.4 if fresh else .08)
             continue
         break
     if pos is None:
         raise UIError("UI Automation: пустой ответ")
+    if lines[pos].startswith("MISS|"):
+        raise _ElementNotFound(f"{k} «{text or aid}»: {lines[pos][5:]}")
     if lines[pos].startswith("ERR|"):
         raise UIError(f"{k} «{text or aid}»: {lines[pos][4:]}")
     _ok, res, t, cx, cy, cw, ch, cnt, nm = lines[pos].split("|", 8)
@@ -1931,11 +2871,18 @@ def _el_action(k: str, a: dict) -> str:
     if res == "focus" and k == "set_value":
         if _ctx_mode() == "guide":
             return f"guide: предложил ввести {len(val)} симв. в {label}"
-        _focus(w["hwnd"])
-        if cx and cy:
-            _click(cx, cy, strategy=strat, hwnd=w["hwnd"])
-        _combo("ctrl+a")
-        _type(val)
+        if strat not in ("auto", "hardware") or not cx or not cy:
+            raise UIError("element does not support safe set_value with this strategy")
+        if len(val) > MAX_TYPE:
+            raise UIError(f"set_value fallback: limit {MAX_TYPE} characters")
+        with _input_gate():
+            if not _focus(w["hwnd"]):
+                raise UIError("target did not receive focus")
+            _click(cx, cy, strategy="hardware", hwnd=w["hwnd"])
+            _ensure_running()
+            _check_target(foreground=True)
+            _combo("ctrl+a")
+            _type(val)
         return f"set_value {label} [hw+type] {len(val)} симв.{extra}"
     return f"{k} {label} [uia:{res}] ({cx},{cy}){extra}"
 
@@ -1956,16 +2903,17 @@ def _click_el2(a: dict) -> str:
         try:
             r = _el_action("invoke", {**a, "strategy": strat})
             return r.replace("invoke ", "click_el ", 1)
-        except UIError as e:
+        except _ElementNotFound:
+            # Only an explicit pre-mutation lookup miss is retryable.
             if strat == "uia":
                 raise
-            # Fall through to visual/coordinate lookup below
-            _ = e
 
     w = _win_for(a, False)
     hits = []
     for attempt in range(2):
-        hits = _match(_uia2(w["hwnd"], "all"), text, automation_id=aid, control_type=ctype)
+        exact = _exact_match(a)
+        hits = _match(_uia2(w["hwnd"], "all", text=text, automation_id=aid, control_type=ctype, exact=exact),
+                      text, automation_id=aid, control_type=ctype, exact=exact)
         if hits or attempt == 1:
             break
         time.sleep(0.12)
@@ -1988,7 +2936,10 @@ def _click_text(a: dict) -> str:
     if not text:
         raise UIError("click_text: нужен text — надпись на экране")
     w = _win_for(a, False)
-    hits = _ocr_find(_cap(w, a.get("region"), ocr=True)["items"], text)
+    hits = _ocr_find(_cap(w, a.get("region"), ocr=True)["items"], text, exact_match=_exact_match(a))
+    after = _resolve(hex(w["hwnd"]))
+    if any(w[k] != after[k] for k in ("l", "t", "w", "h")):
+        raise UIError("target moved during OCR; inspect again")
     idx = _int(a, "index", 1)
     if not hits:
         raise UIError(f"надпись «{text}» не найдена (OCR); посмотри win_look mode=ocr")
@@ -2008,7 +2959,7 @@ def _overlay_action(k: str, a: dict) -> str:
     if _OVERLAY is None:
         raise UIError("визуальный оверлей недоступен")
     if k == "clear_overlay":
-        _OVERLAY.clear_all()
+        _OVERLAY.clear_cursor()
         return "clear_overlay ok"
     dur = float(a.get("seconds") or (4.5 if k in ("arrow", "annotate") else 3.5))
     label = str(a.get("label") or a.get("text") or "").strip()
@@ -2018,7 +2969,7 @@ def _overlay_action(k: str, a: dict) -> str:
         if not q:
             raise UIError(f"{k}: укажи x,y или text (имя элемента из win_look)")
         w = _win_for(a, False)
-        hits = _match(_uia2(w["hwnd"], "all"), q)
+        hits = _match(_uia2(w["hwnd"], "all", text=q, exact=_exact_match(a)), q, exact=_exact_match(a))
         if not hits:
             raise UIError(f"{k}: элемент «{q}» не найден")
         h = hits[max(0, min(_int(a, "index", 1) - 1, len(hits) - 1))]
@@ -2052,68 +3003,156 @@ def _paste(a: dict) -> str:
         _OVERLAY.update_hud(f"Вставка текста ({len(text)} симв.)", "Вставка…")
     if _ctx_mode() == "guide":
         return f"guide: предложил вставить {len(text)} симв."
-    if a.get("window"):
-        _win_for(a, True)
-    _check_fg()
-    prev_b64 = ""
+    from ncodex_win_clipboard import ClipboardError, paste
+    def validate():
+        _ensure_running()
+        _check_target(foreground=True)
     try:
-        prev_b64 = _ps(
-            "$p = Get-Clipboard -Raw -ErrorAction SilentlyContinue; "
-            "if ($null -ne $p -and $p.Length -gt 0 -and $p.Length -le 200000) { "
-            "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($p)) }",
-            10,
-        ).strip()
-    except Exception:
-        prev_b64 = ""
-    _ps("Set-Clipboard -Value ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('"
-        + _b64(text) + "')))", 15)
-    try:
-        _combo("ctrl+v")
-        time.sleep(0.08)
-    finally:
-        if prev_b64:
-            try:
-                _ps("Set-Clipboard -Value ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('"
-                    + prev_b64 + "')))", 10)
-            except Exception:
-                pass
-    return f"paste {len(text)} симв. (через буфер обмена, буфер восстановлен)"
+        restored = paste(text, validate, lambda: _combo("ctrl+v"))
+    except ClipboardError as e:
+        raise UIError(str(e)) from e
+    info = "буфер восстановлен" if restored else "новый буфер пользователя сохранён"
+    return f"paste {len(text)} симв. ({info})"
+
+
+_WAIT_PS = _PS_HEAD + r"""
+$q=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__Q__'))
+$aid=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__AID__'))
+$exact='__EXACT__' -eq '1'
+$state='__STATE__'
+$cond=OrTypes @(__TYPES__)
+if($exact){
+ $cond=RestrictCondition $cond $AE::NameProperty $q
+ $cond=RestrictCondition $cond $AE::AutomationIdProperty $aid
+}
+$condition=New-Object System.Windows.Automation.PropertyCondition($AE::IsOffscreenProperty,$false)
+$cond=New-Object System.Windows.Automation.AndCondition([System.Windows.Automation.Condition[]]@($cond,$condition))
+$cr=New-Object System.Windows.Automation.CacheRequest
+$vp=[System.Windows.Automation.ValuePattern]::ValueProperty
+foreach($p in @($AE::NameProperty,$AE::AutomationIdProperty,$AE::IsEnabledProperty,$AE::HasKeyboardFocusProperty,$AE::BoundingRectangleProperty,$vp)){$cr.Add($p)}
+$cr.AutomationElementMode=[System.Windows.Automation.AutomationElementMode]::None
+$null=$cr.Activate()
+try{$all=$root.FindAll($TSD,$cond)}finally{$cr.Pop()}
+foreach($e in $all){
+ $c=$e.Cached
+ if($state -eq 'ready' -and -not $c.IsEnabled){continue}
+ if($state -eq 'disabled' -and $c.IsEnabled){continue}
+ if($state -eq 'focused' -and -not $c.HasKeyboardFocus){continue}
+ $r=$c.BoundingRectangle
+ if($r.IsEmpty -or $r.Width -lt 2 -or $r.Height -lt 2){continue}
+ $name=([string]$c.Name -replace '[\r\n|\t]+',' ').Trim()
+ if(-not $exact){
+  $id=([string]$c.AutomationId -replace '\s+',' ').Trim().ToLowerInvariant()
+  if($aid -and -not $id.Contains($aid)){continue}
+  if($q -and -not ( ($name -replace '\s+',' ').ToLowerInvariant().Contains($q) )){
+   $v=$e.GetCachedPropertyValue($vp)
+   if(-not ($v -is [string]) -or -not ($v -replace '\s+',' ').ToLowerInvariant().Contains($q)){continue}
+  }
+ }
+ 'MATCH|{0}|{1}|{2}' -f [int]($r.X+$r.Width/2),[int]($r.Y+$r.Height/2),$name
+ return
+}
+'MISS|'
+"""
+
+
+def _wait_probe(hwnd, text, aid, ctype, state, exact):
+    types = _CTRL_TYPES + "," + _TEXT_TYPES
+    if ctype:
+        chosen = [t for t in types.split(",") if t.strip("'").lower() == ctype]
+        if not chosen:
+            raise UIError(f"wait_for: unknown control_type {ctype}")
+        types = chosen[0]
+    script = (_WAIT_PS.replace("__HWND__",str(int(hwnd))).replace("__TYPES__",types)
+              .replace("__EXACT__","1" if exact else "0").replace("__STATE__",state)
+              .replace("__Q__",_b64(text)).replace("__AID__",_b64(aid)))
+    result = _ps(script, 20).strip()
+    for ln in result.splitlines():
+        if ln.startswith("MATCH|"):
+            _,x,y,name = ln.split("|", 3)
+            return (int(x),int(y),name)
+        if ln == "MISS|":
+            return None
+    raise UIError("wait_for: provider did not return a valid observation")
 
 
 def _wait_for(a: dict) -> str:
-    """Smart polling wait for a window and/or UIA element to appear (50-80ms ticks)."""
+    """Wait for a real, freshly observed condition; never resubmit mutations."""
     win_spec = a.get("window")
-    el_text = str(a.get("text") or "").strip()
-    if not win_spec and not el_text:
-        raise UIError("wait_for: укажи window и/или text (имя элемента из win_look)")
+    exact = _exact_match(a)
+    text, aid = str(a.get("text") or ""), str(a.get("automation_id") or "")
+    if not exact:
+        text, aid = (" ".join(s.lower().split()) for s in (text, aid))
+    ctype = _norm_ctype(str(a.get("control_type") or ""))
+    state = str(a.get("state") or "present").lower()
+    if state not in ("present", "absent", "ready", "disabled", "focused"):
+        raise UIError("wait_for state: present/absent/ready/disabled/focused")
+    is_element = bool(text or aid or ctype)
+    if not win_spec and not is_element:
+        raise UIError("wait_for: укажи window и/или text/automation_id")
+    if not is_element and state not in ("present", "absent", "focused"):
+        raise UIError("wait_for: ready/disabled needs an element selector")
     try:
-        timeout = max(0.2, min(float(a.get("seconds") or a.get("timeout") or 5.0), 20.0))
+        timeout = float(a.get("seconds", a.get("timeout", 5.0)))
+        if not float("-inf") < timeout < float("inf"):
+            raise ValueError()
+        timeout = max(.2,min(timeout,20.0))
     except (TypeError, ValueError):
-        raise UIError("wait_for: seconds должен быть числом")
+        raise UIError("wait_for: seconds должен быть числом 0.2..20")
     if _OVERLAY is not None:
-        lbl = f"{win_spec or ''} {el_text}".strip()
+        lbl = f"{win_spec or ''} {text or aid or ctype}".strip()
         _OVERLAY.update_hud(f"Ожидание: {lbl[:40]}", "Жду…")
     t0 = time.monotonic()
-    deadline = t0 + timeout
-    while True:
-        if _stopped():
-            raise _TakeoverAborted(
-                _OVERLAY._abort_reason if (_OVERLAY is not None and _OVERLAY._abort_reason) else "остановлено"
-            )
-        try:
-            w = _resolve(win_spec)
-            _check(w)
-            if not el_text:
-                return f'wait_for ok ({time.monotonic() - t0:.2f}s): окно {w["proc"]} "{w["title"][:40]}"'
-            hits = _match(_uia2(w["hwnd"], "controls"), el_text)
-            if hits:
-                h = hits[0]
-                return f'wait_for ok ({time.monotonic() - t0:.2f}s): «{h["name"][:30]}» {h["x"]},{h["y"]}'
-        except UIError:
-            pass
-        if time.monotonic() >= deadline:
-            raise UIError(f"wait_for timeout ({timeout:g}s): не дождался {win_spec or ''} {el_text}".strip())
-        time.sleep(0.06 if not el_text else 0.12)
+    deadline = min(t0 + timeout, getattr(_CTX,"deadline",float("inf")))
+    old_deadline, old_target = getattr(_CTX,"deadline",float("inf")),getattr(_CTX,"target",None)
+    _CTX.deadline = deadline
+    if win_spec and getattr(_CTX,"observed",None) is not None:
+        _CTX.observed.pop(str(win_spec),None)
+    delay = .035
+    last_error = ""
+    try:
+        while time.monotonic() < deadline:
+            _ensure_running()
+            try:
+                w = _resolve(win_spec)
+            except _WindowNotFound:
+                if state == "absent":
+                    return f"wait_for ok ({time.monotonic()-t0:.2f}s): окно отсутствует"
+            else:
+                _check(w)  # Blocklist denial must never count as an absent element.
+                _CTX.target = (w["hwnd"],_window_pid(w["hwnd"]))
+                _check_target()
+                if not is_element:
+                    if state == "present" or (state == "focused" and w["active"]):
+                        if win_spec and getattr(_CTX,"observed",None) is not None:
+                            _CTX.observed[str(win_spec)] = _CTX.target
+                        return f'wait_for ok ({time.monotonic()-t0:.2f}s): окно {w["proc"]} "{w["title"][:40]}"'
+                elif not w["min"]:
+                    _wake(w["hwnd"])
+                    try:
+                        hit = _wait_probe(w["hwnd"],text,aid,ctype,"present" if state=="absent" else state,exact)
+                        last_error = ""
+                    except UIError as e:
+                        # A failed provider observation is not proof of absence.
+                        last_error = str(e)
+                    else:
+                        if time.monotonic() <= deadline:
+                            if state=="absent" and hit is None:
+                                return f"wait_for ok ({time.monotonic()-t0:.2f}s): элемент отсутствует"
+                            if hit is not None and state!="absent":
+                                if win_spec and getattr(_CTX,"observed",None) is not None:
+                                    _CTX.observed[str(win_spec)] = _CTX.target
+                                x,y,name = hit
+                                return f"wait_for ok ({time.monotonic()-t0:.2f}s): «{name[:30]}» {x},{y} [{state}]"
+            _CTX.target = old_target
+            remaining = deadline-time.monotonic()
+            if remaining > 0:
+                _wait_interruptible(min(delay, remaining))
+            delay = min(.25, delay*1.5)
+    finally:
+        _CTX.deadline, _CTX.target = old_deadline,old_target
+    detail = f"; последняя ошибка: {last_error[:100]}" if last_error else ""
+    raise UIError(f"wait_for timeout ({timeout:g}s): {win_spec or ''} {text or aid or ctype} [{state}]{detail}".strip())
 
 
 def _do(a) -> str:
@@ -2126,16 +3165,36 @@ def _do(a) -> str:
         if _ov() is None:
             raise UIError(f"неизвестное действие «{k}»")
         return _overlay_action(k, a)
+    window_ops = {"focus", "maximize", "minimize", "restore", "close"}
+    guide = _ctx_mode() == "guide"
+    if guide and (k in window_ops or (k in _EL_ACTIONS and k != "get")):
+        label = f"{k}: {str(a.get('text') or a.get('window') or '')[:48]}"
+        if _ov() is not None:
+            _OVERLAY.update_hud(label, "Подсказка")
+        return f"guide: {label} (без ввода)"
     if k in _EL_ACTIONS:
         return _el_action(k, a)
     if k == "click_el":
         return _click_el2(a)
     if k == "click_text":
         return _click_text(a)
-    if k == "paste":
-        return _paste(a)
-    if k in ("type", "key") and a.get("window"):
-        w = _win_for(a, _ctx_mode() != "guide")
-        if _ctx_mode() != "guide" and not w["active"]:
-            raise UIError(f'Windows не дал фокус окну {w["proc"]}: используй set_value')
+    if k in window_ops or k in ("type", "key", "paste"):
+        if guide:
+            return _paste(a) if k == "paste" else _do_v1(a)
+        with _input_gate():
+            prev = getattr(_CTX, "target", None)
+            try:
+                w = _win_for(a, False)
+                if prev is None:
+                    _CTX.target = (w["hwnd"], _window_pid(w["hwnd"]))
+                _check_target()
+                _ensure_running()
+                if k in window_ops:
+                    return _do_v1({**a, "window": hex(w["hwnd"])})
+                if a.get("window") and not w["active"] and not _focus(w["hwnd"]):
+                    raise UIError("Windows did not grant target keyboard focus")
+                _check_target(foreground=True)
+                return _paste(a) if k == "paste" else _do_v1(a)
+            finally:
+                _CTX.target = prev
     return _do_v1(a)

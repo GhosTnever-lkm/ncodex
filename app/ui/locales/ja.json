@@ -552,5 +552,18 @@
   "swarm.write_btn": "送信",
   "web3d.srv_alive": "稼働中",
   "web3d.srv_ready": "待機",
-  "web3d.srv_off": "無効"
+  "web3d.srv_off": "無効",
+  "act.mcp_groups": "MCP グループ",
+  "act.mcp_groups_empty": "MCP アクティビティグループはまだありません",
+  "act.mcp_groups_active": "アクティブな MCP グループ: {n}",
+  "act.mcp_groups_help": "同じクライアントの {gap} 分以内の呼び出しはグループ化される場合があります。エージェントやチャットの数ではありません。実行中または過去150秒以内の活動をアクティブとします。",
+  "act.mcp_group_name": "MCP グループ {n}",
+  "act.mcp_group_unknown": "MCP グループ",
+  "act.mcp_protocol_version": "MCP プロトコルバージョン: {version}",
+  "act.mcp_group_created": "グループ作成: {time}",
+  "act.mcp_group_last": "最終アクティビティ: {time}",
+  "act.mcp_connections_observed": "観測された MCP 接続: {n}",
+  "web3d.leg_mcp_groups": "MCP グループ",
+  "web3d.groups_live": "アクティブな MCP グループ: {groups} · ノード: {nodes}",
+  "act.active_calls": "実行中の操作: {n}"
 }

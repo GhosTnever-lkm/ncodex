@@ -552,5 +552,18 @@
   "swarm.write_btn": "Mensaje",
   "web3d.srv_alive": "activo",
   "web3d.srv_ready": "listo",
-  "web3d.srv_off": "desactivado"
+  "web3d.srv_off": "desactivado",
+  "act.mcp_groups": "Grupos MCP",
+  "act.mcp_groups_empty": "Aún no hay grupos de actividad MCP",
+  "act.mcp_groups_active": "Grupos MCP activos: {n}",
+  "act.mcp_groups_help": "Las llamadas del mismo cliente en {gap} min pueden agruparse. No es el número de agentes ni de chats. Activo = ocupado o actividad en los últimos 150 s.",
+  "act.mcp_group_name": "Grupo MCP {n}",
+  "act.mcp_group_unknown": "Grupo MCP",
+  "act.mcp_protocol_version": "Versión del protocolo MCP: {version}",
+  "act.mcp_group_created": "Grupo creado: {time}",
+  "act.mcp_group_last": "Última actividad: {time}",
+  "act.mcp_connections_observed": "Conexiones MCP observadas: {n}",
+  "web3d.leg_mcp_groups": "Grupos MCP",
+  "web3d.groups_live": "Grupos MCP activos: {groups} · Nodos: {nodes}",
+  "act.active_calls": "Operaciones activas: {n}"
 }

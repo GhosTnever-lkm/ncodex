@@ -59,6 +59,8 @@ import ncodex_sculta as SCULTA
 import ncodex_mcp_hub as MCP_HUB
 import ncodex_swarm as SWARM_MOD
 SWARM = SWARM_MOD.SWARM
+import ncodex_api_subagents as API_SUB_MOD
+API_SUBAGENTS = API_SUB_MOD.API_SUBAGENTS
 try:
     import ncodex_tray as TRAY
 except Exception:
