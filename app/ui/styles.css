@@ -711,3 +711,35 @@ details.adv summary{cursor:pointer;color:var(--muted);padding:4px 0;font-weight:
   .set-row{flex-direction:column}.set-row .ctl{max-width:100%;justify-content:flex-start}
   .pad{padding:12px}.web3d-legend{display:none}
 }
+
+/* UI polish: layout dimensions and existing preset colours remain unchanged. */
+body {
+  --faint: color-mix(in srgb,var(--text) 68%,var(--bg));
+}
+.btn,.sw-stab,.fpill,.sw-cf-pill,.chip,.set-tab-btn,.dr-tab {
+  transition: background .12s,border-color .12s,color .12s,opacity .12s;
+}
+.switch input:focus-visible + span {outline:2px solid var(--accent);outline-offset:3px}
+.chip {color:var(--text);font-family:inherit}
+.chip:focus-visible,.sw-cf-pill:focus-visible,.fpill:focus-visible {outline:2px solid var(--accent);outline-offset:1px}
+/* Keep the complete group picker and filters on separate rows when the available panel is narrow. */
+.sess-title-inline {flex:1 1 300px;min-width:min(100%,300px)}
+.sess-title-inline .chips {min-width:0;flex:1 1 auto}
+#activity-group-select {flex:0 1 140px;max-width:140px;min-width:64px;font-size:11.5px}
+.act-controls {min-width:0}
+.settings-find {display:flex;align-items:center;gap:8px;margin-bottom:8px}
+#settings-card-search {flex:1;min-width:0}
+.settings-jump {display:flex;gap:5px;flex-wrap:wrap;margin-bottom:12px}
+#settings .card {scroll-margin-top:60px}
+#settings .card:focus-visible {outline:2px solid var(--accent);outline-offset:2px}
+#settings .ctl input,#settings .ctl select,#settings .ctl textarea {max-width:100%}
+#settings .set-row .lab {overflow-wrap:anywhere}
+#settings .set-row .ctl {min-width:0}
+#settings .err-text {overflow-wrap:anywhere}
+.sw-side,.card,.drawer-body {min-width:0}
+.swarm-top,.sw-goal-bar,.sw-chat-bar,.scr-top,.drawer-head {flex-wrap:wrap}
+.sw-chat-foot textarea,#msg-text {min-width:0}
+.swarm-list,.swarm-chat,#feed,#logbox {scrollbar-gutter:stable}
+@media (prefers-reduced-motion: reduce) {
+  *,*::before,*::after {scroll-behavior:auto!important;transition-duration:0.01ms!important;animation-duration:0.01ms!important;animation-iteration-count:1!important}
+}

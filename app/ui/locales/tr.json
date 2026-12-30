@@ -565,5 +565,19 @@
   "act.mcp_connections_observed": "Gözlemlenen MCP bağlantıları: {n}",
   "web3d.leg_mcp_groups": "MCP grupları",
   "web3d.groups_live": "Etkin MCP grupları: {groups} · Düğümler: {nodes}",
-  "act.active_calls": "Etkin işlemler: {n}"
+  "act.active_calls": "Etkin işlemler: {n}",
+  "tool.smart_context": "Proje bağlamı aranıyor",
+  "settings.search_label": "Ayarları ara",
+  "settings.search_empty": "Eşleşen ayar bulunamadı.",
+  "settings.quick_jump": "Bölüme git",
+  "settings.search_clear": "Aramayı temizle",
+  "act.groups_select": "MCP etkinlik grupları",
+  "settings.api_subagents_title": "Sürü API alt ajanları (salt okunur)",
+  "act.revoke_title": "Mesajı geri çek",
+  "act.revoke_action": "Geri çek",
+  "act.revoke_cancel": "İptal",
+  "act.revoke_confirm": "Mesaj silinsin ve teslim iptal edilsin mi?",
+  "act.revoke_confirm_delivered": "Yeni alıcılar mesajı görmez; yapay zekânın daha önce aldığı bağlam silinemez.",
+  "act.revoke_queued": "Mesaj teslimden önce silindi.",
+  "act.revoke_delivered": "Mesaj geri çekildi. Yapay zekânın aldığı bağlam silinemez."
 }

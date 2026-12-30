@@ -643,6 +643,8 @@ class Job:
         except Exception:  # noqa: BLE001
             pass
         self.poll()
+        with JOBS_LOCK:
+            _compact_job_locked(self)
 
     def poll(self):
         rc = self.proc.poll()
@@ -700,6 +702,46 @@ class Job:
                 kill_tree(self.proc, signal.SIGKILL)
                 self.proc.wait(timeout=5)
         self.poll()
+
+
+class CompletedJob:
+    """Compact read-only record. No process handles or buffered file objects."""
+    __slots__ = ("id", "command", "cwd", "kind", "started", "ended", "log_path", "returncode")
+
+    def __init__(self, job, rc: int) -> None:
+        self.id, self.command, self.cwd, self.kind = job.id, job.command, job.cwd, job.kind
+        self.started, self.ended, self.log_path = job.started, job.ended, job.log_path
+        self.returncode = rc
+
+    # Existing registry consumers ask j.proc.poll() for running status.
+    @property
+    def proc(self):
+        return self
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def stop(self) -> None:
+        pass
+
+    info = Job.info
+    describe = Job.describe
+    read = Job.read
+
+
+def _compact_job_locked(job):
+    """Caller holds JOBS_LOCK; only replace completed objects, never touch a live process."""
+    if not isinstance(job, Job) or job.ended is None or JOBS.get(job.id) is not job:
+        return job
+    rc = job.proc.poll()
+    if rc is None:
+        return job
+    archived = CompletedJob(job, rc)
+    JOBS[job.id] = archived
+    return archived
 
 
 def stop_all_jobs() -> None:
@@ -833,6 +875,7 @@ def tool_run_command(args: dict) -> str:
         job = Job(command, cwd, user_desktop=user_desktop)
         with JOBS_LOCK:
             JOBS[job.id] = job
+            _compact_job_locked(job)
         track_job(job, _trk)
         BUS.emit("job", job.info())
         time.sleep(1.5)
@@ -851,10 +894,12 @@ def tool_run_command(args: dict) -> str:
     return out + _trk.finish(int(m_rc.group(1)) if m_rc else None)
 
 
-def _get_job(args: dict) -> Job:
+def _get_job(args: dict) -> Job | CompletedJob:
     job_id = str(args.get("job_id") or "").strip()
     with JOBS_LOCK:
         job = JOBS.get(job_id)
+        if job is not None:
+            job = _compact_job_locked(job)
         known = ", ".join(JOBS) or "none"
     if not job:
         raise ToolError(f"Unknown job_id {job_id!r}. Known jobs: {known}")

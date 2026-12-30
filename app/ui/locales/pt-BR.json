@@ -565,5 +565,19 @@
   "act.mcp_connections_observed": "Conexões MCP observadas: {n}",
   "web3d.leg_mcp_groups": "Grupos MCP",
   "web3d.groups_live": "Grupos MCP ativos: {groups} · Nós: {nodes}",
-  "act.active_calls": "Operações ativas: {n}"
+  "act.active_calls": "Operações ativas: {n}",
+  "tool.smart_context": "Buscando contexto do projeto",
+  "settings.search_label": "Pesquisar configurações",
+  "settings.search_empty": "Nenhuma configuração correspondente.",
+  "settings.quick_jump": "Ir para seção",
+  "settings.search_clear": "Limpar pesquisa",
+  "act.groups_select": "Grupos de atividade MCP",
+  "settings.api_subagents_title": "Subagentes API do enxame (somente leitura)",
+  "act.revoke_title": "Retirar mensagem",
+  "act.revoke_action": "Retirar",
+  "act.revoke_cancel": "Cancelar",
+  "act.revoke_confirm": "Excluir a mensagem e cancelar a entrega?",
+  "act.revoke_confirm_delivered": "Novos destinatários não a verão, mas o contexto já recebido pela IA não pode ser apagado.",
+  "act.revoke_queued": "Mensagem excluída antes da entrega.",
+  "act.revoke_delivered": "Mensagem retirada. O contexto já recebido pela IA não pode ser apagado."
 }

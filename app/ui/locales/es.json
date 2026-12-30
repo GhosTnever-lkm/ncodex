@@ -565,5 +565,19 @@
   "act.mcp_connections_observed": "Conexiones MCP observadas: {n}",
   "web3d.leg_mcp_groups": "Grupos MCP",
   "web3d.groups_live": "Grupos MCP activos: {groups} · Nodos: {nodes}",
-  "act.active_calls": "Operaciones activas: {n}"
+  "act.active_calls": "Operaciones activas: {n}",
+  "tool.smart_context": "Buscar contexto del proyecto",
+  "settings.search_label": "Buscar ajustes",
+  "settings.search_empty": "No hay ajustes coincidentes.",
+  "settings.quick_jump": "Ir a la sección",
+  "settings.search_clear": "Borrar búsqueda",
+  "act.groups_select": "Grupos de actividad MCP",
+  "settings.api_subagents_title": "Subagentes API del enjambre (solo lectura)",
+  "act.revoke_title": "Retirar mensaje",
+  "act.revoke_action": "Retirar",
+  "act.revoke_cancel": "Cancelar",
+  "act.revoke_confirm": "¿Eliminar el mensaje y cancelar la entrega?",
+  "act.revoke_confirm_delivered": "Los nuevos destinatarios no lo verán, pero el contexto ya recibido por la IA no se puede borrar.",
+  "act.revoke_queued": "Mensaje eliminado antes de la entrega.",
+  "act.revoke_delivered": "Mensaje retirado. No se puede borrar el contexto ya recibido por la IA."
 }

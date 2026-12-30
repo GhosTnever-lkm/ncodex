@@ -77,6 +77,7 @@ _CORE_MODULES = (
     "core/platform_config.py",
     "core/journal.py",
     "tools/files.py",
+    "tools/smart_context_tool.py",
     "tools/shell.py",
     "screen/x11_screen.py",
     "transport/network_mcp.py",

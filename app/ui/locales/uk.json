@@ -565,5 +565,19 @@
   "act.mcp_connections_observed": "Зафіксовано підключень MCP: {n}",
   "web3d.leg_mcp_groups": "Групи MCP",
   "web3d.groups_live": "Активні групи MCP: {groups} · Вузлів: {nodes}",
-  "act.active_calls": "Активні операції: {n}"
+  "act.active_calls": "Активні операції: {n}",
+  "tool.smart_context": "Пошук контексту проєкту",
+  "settings.search_label": "Пошук налаштувань",
+  "settings.search_empty": "Налаштувань не знайдено.",
+  "settings.quick_jump": "Перейти до розділу",
+  "settings.search_clear": "Очистити пошук",
+  "act.groups_select": "Групи активності MCP",
+  "settings.api_subagents_title": "API-субагенти рою (лише читання)",
+  "act.revoke_title": "Відкликати повідомлення",
+  "act.revoke_action": "Відкликати",
+  "act.revoke_cancel": "Скасувати",
+  "act.revoke_confirm": "Видалити повідомлення та скасувати доставку?",
+  "act.revoke_confirm_delivered": "Нові одержувачі його не побачать, але вже отриманий контекст ШІ не можна стерти.",
+  "act.revoke_queued": "Повідомлення видалено до доставки.",
+  "act.revoke_delivered": "Повідомлення відкликано. Уже отриманий контекст ШІ не можна стерти."
 }

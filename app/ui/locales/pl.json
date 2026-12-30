@@ -565,5 +565,19 @@
   "act.mcp_connections_observed": "Zaobserwowane połączenia MCP: {n}",
   "web3d.leg_mcp_groups": "Grupy MCP",
   "web3d.groups_live": "Aktywne grupy MCP: {groups} · Węzły: {nodes}",
-  "act.active_calls": "Aktywne operacje: {n}"
+  "act.active_calls": "Aktywne operacje: {n}",
+  "tool.smart_context": "Wyszukiwanie kontekstu projektu",
+  "settings.search_label": "Szukaj ustawień",
+  "settings.search_empty": "Brak pasujących ustawień.",
+  "settings.quick_jump": "Przejdź do sekcji",
+  "settings.search_clear": "Wyczyść wyszukiwanie",
+  "act.groups_select": "Grupy aktywności MCP",
+  "settings.api_subagents_title": "Podagenci API roju (tylko odczyt)",
+  "act.revoke_title": "Wycofaj wiadomość",
+  "act.revoke_action": "Wycofaj",
+  "act.revoke_cancel": "Anuluj",
+  "act.revoke_confirm": "Usunąć wiadomość i anulować dostarczenie?",
+  "act.revoke_confirm_delivered": "Nowi odbiorcy jej nie zobaczą, ale kontekstu otrzymanego przez AI nie można usunąć.",
+  "act.revoke_queued": "Wiadomość usunięta przed dostarczeniem.",
+  "act.revoke_delivered": "Wiadomość wycofana. Kontekstu otrzymanego przez AI nie można usunąć."
 }

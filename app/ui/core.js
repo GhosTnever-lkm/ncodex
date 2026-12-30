@@ -158,6 +158,7 @@ const TOOL = {
   write_file: ['file-plus', 'Пишет файл', a => a.path],
   edit_file: ['file-edit', 'Правит файл', a => a.path],
   apply_patch: ['layers', 'Применяет патч', (a, c) => c.summary],
+  smart_context: ['map', 'Ищет контекст в проекте', a => a.query],
   file_outline: ['map', 'Карта кода', a => a.path],
   move_path: ['move', 'Перемещает', a => (a.source || '') + ' → ' + (a.destination || '')],
   delete_path: ['trash', 'Удаляет', a => a.path],
@@ -185,9 +186,9 @@ const TOOL = {
   swarm_read: ['swarm', 'Рой (чтение)', a => [a.action || 'status', a.since_ver ? 'v' + a.since_ver : ''].filter(Boolean).join(' · ')],
   swarm: ['swarm', 'Рой агентов', a => [a.action || 'status', a.op, a.task_id || a.target || a.title || a.role].filter(Boolean).join(' · ')],
 };
-const FILE_TOOLS = new Set(['read_file', 'write_file', 'edit_file', 'file_outline', 'delete_path', 'list_dir', 'make_dir']);
-const READ_GROUP_TOOLS = new Set(['read_file', 'search_text', 'find_files', 'list_dir', 'file_outline', 'swarm_read']);
-const CAT_FILES_TOOLS = new Set(['list_dir', 'read_file', 'find_files', 'search_text', 'file_outline', 'write_file', 'edit_file', 'apply_patch', 'move_path', 'delete_path', 'make_dir', 'list_changes', 'undo_change', 'undo_all']);
+const FILE_TOOLS = new Set(['read_file', 'write_file', 'edit_file', 'file_outline', 'smart_context', 'delete_path', 'list_dir', 'make_dir']);
+const READ_GROUP_TOOLS = new Set(['read_file', 'search_text', 'find_files', 'list_dir', 'file_outline', 'smart_context', 'swarm_read']);
+const CAT_FILES_TOOLS = new Set(['list_dir', 'read_file', 'find_files', 'search_text', 'file_outline', 'smart_context', 'write_file', 'edit_file', 'apply_patch', 'move_path', 'delete_path', 'make_dir', 'list_changes', 'undo_change', 'undo_all']);
 const CAT_CMD_TOOLS = new Set(['run_command', 'batch_run', 'job_output', 'job_kill', 'command_history']);
 const CAT_SWARM_TOOLS = new Set(['swarm', 'swarm_read']);
 function actList(a) {
@@ -287,14 +288,33 @@ function renderSessions() {
   }
   cap.title = mcpLabelText('act.mcp_groups_help', {gap:gapMin()}, 'Calls from the same client within {gap} min can share one group. This is not the number of agents or chats. Active = busy or recent activity within 150 s.');
   const kids = [];
-  if (list.length > 1) kids.push(h('span', {class: 'chip' + (S.filter ? '' : ' sel'), onclick: () => setFilter(null)}, _t('common.all')));
-  for (const s of list.slice(0, 12)) {
+  if (list.length > 1) kids.push(h('button', {type:'button', class: 'chip' + (S.filter ? '' : ' sel'), 'aria-pressed':String(!S.filter), onclick: () => setFilter(null)}, _t('common.all')));
+  // Keep the compact chip rail but let the user select any MCP group, including older ones.
+  const groupList = list.length <= 12 ? list : list.filter((entry,index) => index < 12 || entry.id === S.filter);
+  for (const s of groupList) {
     const dot = s.busy ? 'busy' : sessActive(s) ? 'on' : '';
     const sub = (s.client || 'MCP') + ' · ' + (s.busy ? toolTitle(s.busy).toLowerCase() : when(s.last)) +
       ' · ' + s.calls + (isRu ? ' ' + plural(s.calls, 'действие', 'действия', 'действий') : ' calls');
-    kids.push(h('span', {class: 'chip' + (S.filter === s.id ? ' sel' : ''), title: sessTitle(s),
+    kids.push(h('button', {type:'button', class: 'chip' + (S.filter === s.id ? ' sel' : ''), 'aria-pressed':String(S.filter === s.id), title: sessTitle(s),
       onclick: () => setFilter(S.filter === s.id ? null : s.id)},
       h('span', {class: 'dot ' + dot}), h('b', {text: sessLabel(s.id)}), h('span', {class: 'sub', text: sub})));
+  }
+  // Stable native selector lives outside the chip rail, so SSE updates don't close it.
+  let groupSelect = document.getElementById('activity-group-select');
+  if (!groupSelect && list.length > 12) {
+    groupSelect = h('select', {id:'activity-group-select', 'aria-label':_t('act.groups_select'), title:_t('act.groups_select'), onchange:ev=>setFilter(ev.target.value || null)});
+    box.insertAdjacentElement('afterend',groupSelect);
+  }
+  if (groupSelect) {
+    groupSelect.classList.toggle('hidden', list.length <= 12);
+    const all = _t('common.all');
+    const names = [['',all], ...list.map(s=>[String(s.id),sessLabel(s.id)])];
+    const sig = JSON.stringify(names);
+    if (groupSelect.dataset.signature !== sig) {
+      groupSelect.replaceChildren(...names.map(([id,label])=>h('option',{value:id,text:label})));
+      groupSelect.dataset.signature = sig;
+    }
+    groupSelect.value = S.filter || '';
   }
   box.replaceChildren(...kids);
   box.classList.toggle('hidden', !kids.length);
@@ -353,10 +373,11 @@ function feedItems() {
 }
 const FEED_LIMIT = 300;
 const MAP_MAX_ITEMS = 1500;
-function _trimMap(map, max) {
+function _trimMap(map, max, keep = () => false) {
   if (map.size <= max) return;
   let drop = map.size - max;
-  for (const k of map.keys()) {
+  for (const [k, v] of map) {
+    if (keep(v)) continue;
     map.delete(k);
     if (--drop <= 0) break;
   }
@@ -387,6 +408,8 @@ function renderReadGroup(batch, multi) {
   return wrap;
 }
 function renderFeed() {
+  if (S.tab !== 'chat' || document.hidden) { S.feedDirty = true; return; }
+  S.feedDirty = false;
   const feed = $('#feed');
   const allItems = feedItems();
   const cap = S.feedCap || FEED_LIMIT;
@@ -431,9 +454,27 @@ function renderFeed() {
   feed.replaceChildren(...out);
   if (S.stick) scrollFeed();
 }
-function upsert(it) {
-  _trimMap(S.calls, MAP_MAX_ITEMS);
-  _trimMap(S.msgs, MAP_MAX_ITEMS);
+function upsert(it, isNew = true) {
+  _trimMap(S.calls, MAP_MAX_ITEMS, c => c.ok == null && !c.history);
+  if (S.msgs.size > MAP_MAX_ITEMS) {
+    // Preserve live pending broadcasts and tombstones in the server's recent 400-message window.
+    const recentIds = new Set([...S.msgs.keys()].slice(-400));
+    _trimMap(S.msgs, MAP_MAX_ITEMS, m => m.from === 'user' &&
+      (m.status === 'queued' || (recentIds.has(m.id) &&
+      (m.status === 'revoked' || (m.status === 'delivered' && !m.target)))));
+  }
+  for (const id of S.open) if (!S.calls.has(id)) S.open.delete(id);
+  if (S.openGroups.size > MAP_MAX_ITEMS) S.openGroups.clear();
+  if (S.tab !== 'chat' || document.hidden) {
+    S.feedDirty = true;
+    if (isNew && S.tab !== 'chat' && passes(it)) {
+      S.chatUnseen++;
+      const bc = $('#b-chat');
+      if (bc) { bc.textContent = S.chatUnseen > 99 ? '99+' : String(S.chatUnseen); bc.classList.add('hot'); }
+    }
+    return;
+  }
+  if (S.feedDirty) { S.feedDirty = false; renderFeed(); return; }
   const feed = $('#feed');
   const old = feed.querySelector('[data-key="' + it.k + '"]');
   if (old) { old.replaceWith(renderItem(it)); if (S.stick) scrollFeed(); return; }
@@ -608,16 +649,37 @@ function renderAttachments(atts, hasText) {
 }
 function renderMsg(m) {
   if (m.from === 'user') {
+    const tr = (key, fallback) => {
+      const v = window.I18N && typeof window.I18N.t === 'function' ? window.I18N.t(key) : null;
+      return v && v !== key ? v : fallback;
+    };
+    if (m.status === 'revoked') {
+      return h('div', {class: 'item msg user revoked', dataset: {key: 'm' + m.id}},
+        h('div', {class: 'mstat', text: m.was_delivered ?
+          tr('act.revoke_delivered', 'Сообщение отозвано. Уже полученный контекст ИИ не стирается.') :
+          tr('act.revoke_queued', 'Сообщение удалено до доставки.')}));
+    }
+    const revoke = () => {
+      const delivered = m.status === 'delivered' || (m.delivered_to || []).length > 0;
+      const prompt = delivered ?
+        tr('act.revoke_confirm_delivered', 'Отозвать сообщение? Новые получатели его не увидят, но уже полученный контекст ИИ не стирается.') :
+        tr('act.revoke_confirm', 'Удалить сообщение и отменить доставку?');
+      modal(tr('act.revoke_title', 'Отозвать сообщение'), [h('p', {text: prompt})], [
+        h('button', {class: 'btn sm primary', text: tr('act.revoke_action', 'Отозвать'), onclick: async () => {
+          try { const r = await api('/api/message/revoke', {id: m.id, boot: S.boot}); onMsg(r.message); closeModal(); }
+          catch(e) { toast(e.message, true); }
+        }}),
+        h('button', {class: 'btn sm', text: tr('act.revoke_cancel', 'Отмена'), onclick: closeModal})
+      ]);
+    };
     const isBroadcast = !m.target;
     const dt = Array.isArray(m.delivered_to) ? m.delivered_to : [];
     let stat = null;
-    if (m.status === 'queued') stat = h('div', {class: 'mstat'}, '⏳ ждёт следующего действия ИИ-агента · ',
-      h('a', {text: 'отменить', onclick: () => api('/api/message/cancel', {id: m.id}).catch(e => toast(e.message, true))}));
+    if (m.status === 'queued') stat = h('div', {class: 'mstat'}, '⏳ ждёт следующего действия ИИ-агента');
     else if (m.status === 'delivered') {
       if (isBroadcast && dt.length) {
         const names = dt.map(id => sessLabel(id)).join(', ');
-        stat = h('div', {class: 'mstat'}, '✓ доставлено (' + dt.length + '): ' + names + ' · ',
-          h('a', {text: 'остановить рассылку', onclick: () => api('/api/message/cancel', {id: m.id}).catch(e => toast(e.message, true))}));
+        stat = h('div', {class: 'mstat'}, '✓ доставлено (' + dt.length + '): ' + names);
       } else {
         const c = m.call && S.calls.get(m.call);
         stat = h('div', {class: 'mstat', text: '✓ доставлено в ' + hm(m.delivered || m.time) + (c ? ' — вместе с «' + toolTitle(c.tool).toLowerCase() + '»' : '')});
@@ -633,7 +695,8 @@ function renderMsg(m) {
     if (attNode) bubbleParts.push(attNode);
     return h('div', {class: 'item msg user ' + m.status, dataset: {key: 'm' + m.id}},
       whoLabel ? h('div', {class: 'who', text: whoLabel}) : null,
-      h('div', {class: 'bubble'}, bubbleParts), stat);
+      h('div', {class: 'bubble'}, bubbleParts), stat,
+      h('button', {class: 'btn xs ghost', text: tr('act.revoke_action', 'Отозвать'), onclick: revoke}));
   }
   const multi = visibleSess().length > 1;
   return h('div', {class: 'item msg agent k-' + (m.kind || 'info'), dataset: {key: 'm' + m.id}},
@@ -786,19 +849,30 @@ function sendInline(c) {
   console.log('ncodex-gui:' + JSON.stringify({cmd:'inline-call', call:{id: String(S.boot) + ':' + String(c.id),
     icon:t.icon, title:t.title, arg:t.arg, detail, result:String(c.result || '').slice(0,6000), ok:c.ok, ms:c.ms}}));
 }
-function onCall(c) { S.calls.set(c.id, c); upsert({k: 'c' + c.id, t: c.start, c}); renderSessionsSoon(); sendInline(c); if (window._w3d) window._w3d.onCall(c); }
+function onCall(c) { const isNew = !S.calls.has(c.id); S.calls.set(c.id, c); upsert({k: 'c' + c.id, t: c.start, c}, isNew); renderSessionsSoon(); sendInline(c); if (window._w3d) window._w3d.onCall(c); }
 function onMsg(m) {
+  if (!m) return;
+  const old = S.msgs.get(m.id);
+  if (old && ((old.rev || 0) > (m.rev || 0) || (old.status === 'revoked' && m.status !== 'revoked'))) return;
+  const isNew = !old;
   S.msgs.set(m.id, m);
-  upsert({k: 'm' + m.id, t: m.time, m});
-  if (m.call && S.calls.has(m.call)) { const c = S.calls.get(m.call); upsert({k: 'c' + c.id, t: c.start, c}); }
+  upsert({k: 'm' + m.id, t: m.time, m}, isNew);
+  if (m.call && S.calls.has(m.call)) { const c = S.calls.get(m.call); upsert({k: 'c' + c.id, t: c.start, c}, false); }
   renderHint();
   if (m.from === 'agent' && window.NCODEX_GUI) console.log('ncodex-gui:' + JSON.stringify({cmd:'inline-call', call:{id:String(S.boot) + ':m' + String(m.id), icon:'💬', title:'Сообщение агента', arg:String(m.text || '').slice(0,400), detail:String(m.text || '').slice(0,4000), ok:true}}));
   if (m.from === 'agent' && S.tab !== 'chat') toast('ИИ-агент: ' + m.text.slice(0, 140));
 }
-function onSession(s) { S.sess.set(s.id, s); renderSessionsSoon(); if (window._w3d) window._w3d.sync(); }
+function onSession(s) {
+  S.sess.set(s.id, s);
+  _trimMap(S.sess, MAP_MAX_ITEMS, v => v.busy || v.active_calls || v.id === S.filter);
+  renderSessionsSoon();
+  if (window._w3d && S.tab === 'web3d' && !document.hidden) window._w3d.sync();
+}
 function onLog(l) {
   S.logs.push(l);
   if (S.logs.length > 800) S.logs.splice(0, S.logs.length - 800);
+  if (S.drawerTab !== 'log' || document.hidden) { S.renderedLogCount = 0; return; }
+  if (!S.renderedLogCount) { renderLogs(); return; }
   S.renderedLogCount = S.logs.length;
   const box = $('#logbox');
   box.append(logLine(l));
@@ -894,8 +968,26 @@ function scheduleRetry() {
   }), 3000);
 }
 async function loadState(full) {
+  const requestedBoot = S.boot;
   const st = await api('/api/state');
-  const fresh = full || st.boot !== S.boot;
+  const sameBoot = st.boot === S.boot;
+  // A pending HTTP snapshot may be older than events already applied, or
+  // may belong to a boot superseded by another completed state request.
+  if ((sameBoot && Number(st.seq) < Number(S.seq)) ||
+      (!sameBoot && requestedBoot !== S.boot)) {
+    if (full || !sameBoot) scheduleRetry(); else refreshSoon();
+    return S.st;
+  }
+  // Also protect messages whose direct mutation response arrived before its
+  // SSE event. The sequence alone cannot establish a particular revision.
+  if (sameBoot && Array.isArray(st.messages)) {
+    st.messages = st.messages.map(m => {
+      const old = S.msgs.get(m.id);
+      return old && ((old.rev || 0) > (m.rev || 0) ||
+        (old.status === 'revoked' && m.status !== 'revoked')) ? old : m;
+    });
+  }
+  const fresh = full || !sameBoot;
   if (!fresh && S.st && S.st.activity_stats && st.activity_stats &&
       S.st.activity_stats.rev > st.activity_stats.rev) st.activity_stats = S.st.activity_stats;
   S.st = st;
@@ -1135,10 +1227,12 @@ document.addEventListener('click', ev => { if (ev.target && ev.target.closest &&
 
 // ── задачи ──
 function renderJobs() {
-  const jobs = [...S.jobs.values()].sort((a, b) => b.started - a.started);
-  const running = jobs.filter(j => j.running).length;
+  let running = 0;
+  for (const j of S.jobs.values()) if (j.running) running++;
   $('#b-jobs').textContent = running || '';
   $('#b-jobs').classList.toggle('hot', running > 0);
+  if (S.drawerTab !== 'jobs' || document.hidden) return;
+  const jobs = [...S.jobs.values()].sort((a, b) => b.started - a.started);
   const box = $('#jobs-list');
   if (!jobs.length) { box.replaceChildren(h('div', {class: 'muted', text: 'Фоновых задач нет.'})); return; }
   box.replaceChildren(...jobs.map(j => h('div', {class: 'list-item'},
@@ -1286,32 +1380,74 @@ async function setCtl(on) {
 }
 // живая картинка: кадры идут, только пока вкладка открыта; 204 — ничего не изменилось
 const scrVisible = () => S.tab === 'screen' && document.visibilityState === 'visible' && !!scrSt().running;
-function scrKick() { clearTimeout(SCR.timer); SCR.timer = setTimeout(scrFrame, 60); }
+function scrKick() {
+  if (!scrVisible()) return;
+  if (SCR.inflight) { SCR.kickPending = true; return; }
+  clearTimeout(SCR.timer); SCR.timer = setTimeout(scrFrame, 60);
+}
+function scrReleaseFrame() {
+  const img = $('#scr-img');
+  if (img) {
+    img.onload = img.onerror = null;
+    img.removeAttribute('src');
+    img.classList.add('hidden');
+  }
+  if (SCR.url) URL.revokeObjectURL(SCR.url);
+  SCR.url = null; SCR.fid = '';
+}
 function scrLoop() {
-  if (!scrVisible()) { clearTimeout(SCR.timer); SCR.timer = null; clearInterval(SCR.winTimer); SCR.winTimer = null; return; }
-  if (!SCR.timer) scrKick();
+  if (!scrVisible()) {
+    clearTimeout(SCR.timer); SCR.timer = null;
+    clearInterval(SCR.winTimer); SCR.winTimer = null;
+    if (SCR.inflight) SCR.inflight.abort();
+    SCR.inflight = null; SCR.kickPending = false;
+    scrReleaseFrame();
+    return;
+  }
+  if (!SCR.timer && !SCR.inflight) scrKick();
   if (!SCR.winTimer) SCR.winTimer = setInterval(() => { if (scrVisible()) scrInfo(); else scrLoop(); }, 3000);
 }
 async function scrFrame() {
   SCR.timer = null;
   if (!scrVisible()) { scrLoop(); return; }
+  if (SCR.inflight) { SCR.kickPending = true; return; }
+  const request = new AbortController();
+  SCR.inflight = request;
   let wait = SCR.ctl ? 200 : 700;
   try {
-    const r = await fetch('/api/screen/frame?since=' + encodeURIComponent(SCR.fid), {credentials: 'same-origin', cache: 'no-store'});
+    const r = await fetch('/api/screen/frame?since=' + encodeURIComponent(SCR.fid), {credentials: 'same-origin', cache: 'no-store', signal: request.signal});
+    if (SCR.inflight !== request || !scrVisible()) return;
     if (r.status === 200) {
       const blob = await r.blob();
+      if (SCR.inflight !== request || !scrVisible()) return;
+      const url = URL.createObjectURL(blob), img = $('#scr-img'), oldUrl = SCR.url;
       SCR.fid = r.headers.get('X-Frame-Id') || '';
-      const url = URL.createObjectURL(blob), img = $('#scr-img');
-      img.onload = () => { if (SCR.url && SCR.url !== url) URL.revokeObjectURL(SCR.url); SCR.url = url; };
+      SCR.url = url;
+      img.onload = null;
+      img.onerror = () => { if (SCR.url === url) scrReleaseFrame(); };
       img.src = url;
+      if (oldUrl) URL.revokeObjectURL(oldUrl);
       img.classList.remove('hidden');
       $('#scr-empty').classList.add('hidden');
-    } else if (r.headers.get('X-Screen') === 'off') { scrInfo(); return; }
+    } else if (r.headers.get('X-Screen') === 'off') { scrInfo(); wait = 2000; }
     else if (r.status !== 204) wait = 2000;
   } catch (e) { wait = 2000; }
-  if (!SCR.timer && scrVisible()) SCR.timer = setTimeout(scrFrame, wait);
+  finally {
+    if (SCR.inflight === request) {
+      SCR.inflight = null;
+      if (SCR.kickPending) { wait = 60; SCR.kickPending = false; }
+      if (!SCR.timer && scrVisible()) SCR.timer = setTimeout(scrFrame, wait);
+    }
+  }
 }
-document.addEventListener('visibilitychange', () => scrLoop());
+document.addEventListener('visibilitychange', () => {
+  scrLoop();
+  if (!document.hidden) {
+    if (S.tab === 'chat' && S.feedDirty) renderFeed();
+    if (S.drawerTab === 'log') renderLogs();
+    if (S.drawerTab === 'jobs') renderJobs();
+  }
+});
 // ввод, когда управление у пользователя
 function scrPos(e) {
   const img = $('#scr-img'), r = img.getBoundingClientRect(), size = scrSt().size || [1280, 800];
@@ -1402,6 +1538,7 @@ function keyCombo(e) {
 // ── журнал ──
 const logLine = l => h('div', null, h('span', {class: 't', text: hms(l.t)}), l.msg);
 function renderLogs() {
+  if (S.drawerTab !== 'log' || document.hidden) { S.renderedLogCount = 0; return; }
   const box = $('#logbox');
   if (!box) return;
   const prev = S.renderedLogCount || 0;
@@ -1464,6 +1601,7 @@ function openDrawer(paneName) {
     if (S.changesStale) { S.changesStale = false; loadState(false).catch(() => {}); } else renderChanges();
   }
   if (paneName === 'jobs') renderJobs();
+  if (paneName === 'log') renderLogs();
   if (paneName === 'log' && $('#log-follow') && $('#log-follow').checked) {
     const pane = $('#dr-log');
     if (pane) pane.scrollTop = 1e9;
@@ -1504,13 +1642,18 @@ function showTab(name) {
   }
   S.tab = name;
   localStorage.setItem('ncodex-tab', name);
-  for (const b of $$('#tabs button')) b.classList.toggle('active', b.dataset.tab === name);
+  for (const b of $$('#tabs button')) {
+    const selected = b.dataset.tab === name;
+    b.classList.toggle('active', selected);
+    if (selected) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  }
   for (const s of $$('.tab')) s.classList.toggle('active', s.id === 'tab-' + name);
   if (name === 'settings' && (S.settingsStale || !$('#settings').childElementCount)) renderSettings();
   if (name === 'chat') {
     S.chatUnseen = 0;
     const bc = $('#b-chat');
     if (bc) { bc.textContent = ''; bc.classList.remove('hot'); }
+    if (S.feedDirty) renderFeed();
     if (S.stick) scrollFeed();
   }
   if (name === 'screen') { renderScreen(); SCR.fid = ''; scrInfo(); }
@@ -1688,9 +1831,10 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
   for (const fp of $$('#feed-filters .fpill')) {
+    fp.setAttribute('aria-pressed', String(fp.classList.contains('active')));
     fp.addEventListener('click', () => {
       S.feedCat = fp.dataset.fcat || 'all';
-      for (const b of $$('#feed-filters .fpill')) b.classList.toggle('active', b === fp);
+      for (const b of $$('#feed-filters .fpill')) { b.classList.toggle('active', b === fp); b.setAttribute('aria-pressed', String(b === fp)); }
       renderFeed();
     });
   }

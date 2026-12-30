@@ -1,0 +1,46 @@
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
+const root=path.resolve(__dirname,'..');
+const src=fs.readFileSync(path.join(root,'app','ui','core.js'),'utf8');
+const extract=(a,b)=>{const start=src.indexOf(a),end=src.indexOf(b,start);assert.ok(start>=0&&end>start);return src.slice(start,end)};
+const code=extract('const FEED_LIMIT =','function isGroupableRead(')+extract('function upsert(','function scrollFeed(')+extract('function onMsg(','function onSession(')+extract('function connect(','function renderHeader(');
+const S={calls:new Map(),msgs:new Map(),sess:new Map(),open:new Set(),openGroups:new Set(),tab:'swarm',chatUnseen:0,boot:'fixture',seq:0,drawerTab:'log',logs:[]};
+class FakeES {constructor(url){this.url=url;this.listeners={};}addEventListener(n,fn){this.listeners[n]=fn;}close(){} emit(n,data,id){this.listeners[n]?.({data:typeof data==='string'?data:JSON.stringify(data),lastEventId:id});}}
+let dom=0, snapshotResolve, retryCalls=0, partialRefreshCalls=0;const badge={textContent:'',classList:{add(){}}};const noop=()=>{};
+const ctx={S,document:{hidden:false},window:{},EventSource:FakeES,clearTimeout:noop,setTimeout:(fn,ms)=>{assert.equal(ms,3000);retryCalls++;return 1;},renderHint:noop,toast:noop,setConn:noop,
+$:sel=>{if(sel==='#feed')dom++;return badge;},passes:()=>true,tryJson:s=>{try{return JSON.parse(s)}catch{return null}},onLog:noop,onCall:noop,onSession:noop,onJob:noop,onChange:noop,refreshSoon:()=>{partialRefreshCalls++},onFeedClear:noop,onScreen:noop,renderHeader:noop,renderSessionsSoon:noop,renderSessions:noop,renderFeed:noop,renderLogs:noop,renderChanges:noop,renderJobs:noop,renderScreen:noop,scrLoop:noop,isDirty:()=>false,maybeRenderSettings:noop,api:()=>new Promise(resolve=>{snapshotResolve=resolve;})};
+vm.createContext(ctx);vm.runInContext(code,ctx);
+const msg=(id,rev,status,text,from='user',target='t')=>({id,rev,status,text,from,target,time:id});
+const e=(source,seq,payload)=>source.emit('message',payload,'fixture-'+seq);
+(async()=>{
+ctx.connect();let es=S.es;
+e(es,1,msg(1,1,'queued','fixture-secret'));e(es,2,msg(1,2,'revoked',''));
+for(let i=3;i<=1603;i++)e(es,i,msg(i,1,'delivered','agent','agent'));
+assert.equal(S.msgs.size,1500);assert.ok(!S.msgs.has(1),'old tombstone evicted after window');
+e(es,1,msg(1,1,'queued','fixture-secret'));assert.ok(!S.msgs.has(1),'late sequence rejected even outside tombstone cache');
+es.emit('message','{not-json','fixture-1604');assert.equal(S.seq,1604);
+ctx.connect();let old=es;es=S.es;e(old,1605,msg(1605,1,'queued','wrong-source-secret'));assert.ok(!S.msgs.has(1605),'old SSE source rejected');
+e(es,1605,msg(1605,1,'queued','fixture-replay'));assert.equal(S.msgs.get(1605).status,'queued');
+let pending=ctx.loadState(true);
+e(es,1606,msg(1605,2,'revoked',''));assert.equal(S.msgs.get(1605).status,'revoked');
+snapshotResolve({boot:'fixture',seq:1605,calls:[],sessions:[],logs:[],jobs:[],messages:[msg(1605,1,'queued','fixture-replay')]});
+await pending;
+const staleResurrected=S.msgs.get(1605)?.status==='queued';
+assert.equal(staleResurrected,false,'late full snapshot resurrected revoked message');
+assert.equal(S.seq,1606);assert.equal(S.es,es);assert.equal(retryCalls,1,'stale full snapshot must request fresh resync');
+let partial=ctx.loadState(false);
+snapshotResolve({boot:'fixture',seq:1605,calls:[],sessions:[],logs:[],jobs:[],messages:[msg(1605,1,'queued','fixture-replay')]});
+await partial;assert.equal(S.msgs.get(1605).status,'revoked');assert.equal(partialRefreshCalls,1);
+let clean=ctx.loadState(true);
+snapshotResolve({boot:'fixture',seq:1607,calls:[],sessions:[],logs:[],jobs:[],messages:[msg(1605,1,'queued','fixture-replay'),msg(1607,1,'queued','new message')]});
+await clean;
+assert.equal(S.seq,1607);assert.equal(S.msgs.get(1605).status,'revoked','per-message stale revision cannot resurrect even in newer same-boot snapshot');
+assert.equal(S.msgs.get(1607).text,'new message');assert.notEqual(S.es,es);
+let staleBootResolve,newBootResolve;
+let staleBoot=ctx.loadState(true);staleBootResolve=snapshotResolve;
+let newBoot=ctx.loadState(true);newBootResolve=snapshotResolve;
+newBootResolve({boot:'next',seq:1,calls:[],sessions:[],logs:[],jobs:[],messages:[msg(1605,1,'queued','new boot message')]});
+await newBoot;assert.equal(S.boot,'next');assert.equal(S.msgs.get(1605).text,'new boot message');
+staleBootResolve({boot:'fixture',seq:1608,calls:[],sessions:[],logs:[],jobs:[],messages:[msg(1605,2,'revoked','')]});
+await staleBoot;assert.equal(S.boot,'next');assert.equal(S.msgs.get(1605).text,'new boot message');
+console.log('LATE EVENTS PASS',JSON.stringify({orderedLateReplayRejected:true,retiredSseRejected:true,malformedIgnored:true,bounded:true,staleHttpSnapshotRejected:true,partialRefreshRequested:true,retryCalls,newBootAccepted:true,oldBootResponseRejected:true}));
+})().catch(e=>{console.error(e);process.exitCode=1});

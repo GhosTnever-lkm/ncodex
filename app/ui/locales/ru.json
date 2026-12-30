@@ -565,5 +565,19 @@
   "act.mcp_connections_observed": "Наблюдалось подключений MCP: {n}",
   "web3d.leg_mcp_groups": "Группы MCP",
   "web3d.groups_live": "Активные группы MCP: {groups} · Узлов: {nodes}",
-  "act.active_calls": "Активные операции: {n}"
+  "act.active_calls": "Активные операции: {n}",
+  "tool.smart_context": "Ищет контекст в проекте",
+  "settings.search_label": "Поиск настроек",
+  "settings.search_empty": "Настройки не найдены.",
+  "settings.quick_jump": "Перейти к разделу",
+  "settings.search_clear": "Очистить поиск",
+  "act.groups_select": "Группы активности MCP",
+  "settings.api_subagents_title": "API-субагенты роя (только чтение)",
+  "act.revoke_title": "Отозвать сообщение",
+  "act.revoke_action": "Отозвать",
+  "act.revoke_cancel": "Отмена",
+  "act.revoke_confirm": "Удалить сообщение и отменить доставку?",
+  "act.revoke_confirm_delivered": "Отозвать сообщение? Новые получатели его не увидят, но уже полученный контекст ИИ не стирается.",
+  "act.revoke_queued": "Сообщение удалено до доставки.",
+  "act.revoke_delivered": "Сообщение отозвано. Уже полученный контекст ИИ не стирается."
 }

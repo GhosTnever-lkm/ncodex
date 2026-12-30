@@ -565,5 +565,19 @@
   "act.mcp_connections_observed": "관측된 MCP 연결: {n}",
   "web3d.leg_mcp_groups": "MCP 그룹",
   "web3d.groups_live": "활성 MCP 그룹: {groups} · 노드: {nodes}",
-  "act.active_calls": "활성 작업: {n}"
+  "act.active_calls": "활성 작업: {n}",
+  "tool.smart_context": "프로젝트 컨텍스트 검색",
+  "settings.search_label": "설정 검색",
+  "settings.search_empty": "일치하는 설정이 없습니다.",
+  "settings.quick_jump": "섹션으로 이동",
+  "settings.search_clear": "검색 지우기",
+  "act.groups_select": "MCP 활동 그룹",
+  "settings.api_subagents_title": "스웜 API 하위 에이전트(읽기 전용)",
+  "act.revoke_title": "메시지 철회",
+  "act.revoke_action": "철회",
+  "act.revoke_cancel": "취소",
+  "act.revoke_confirm": "메시지를 삭제하고 전송을 취소할까요?",
+  "act.revoke_confirm_delivered": "새 수신자는 볼 수 없지만 AI가 이미 받은 맥락은 지울 수 없습니다.",
+  "act.revoke_queued": "전송 전에 메시지를 삭제했습니다.",
+  "act.revoke_delivered": "메시지를 철회했습니다. AI가 받은 맥락은 지울 수 없습니다."
 }

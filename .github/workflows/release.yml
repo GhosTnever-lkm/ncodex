@@ -26,6 +26,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Verify release version and run regression tests
         shell: bash
         run: |
@@ -34,6 +37,11 @@ jobs:
           python -c "import sys; sys.path.insert(0, 'app'); import ncodex; assert ncodex.VERSION == sys.argv[1], (ncodex.VERSION, sys.argv[1])" "$ver"
           python -X utf8 -B -m unittest tests/test_i18n.py tests/test_cross_platform.py -v
           python -X utf8 -B -m unittest discover -s tests -p 'test_r2_*.py' -v
+          python -X utf8 -B -m unittest tests/test_hub_optimization.py tests/test_hub_stress_independent.py tests/test_smart_context_retrieval.py tests/test_message_revoke.py tests/test_ram_jobs.py tests/test_ui_accessibility_upgrade.py -v
+          node tests/test_ram_ui.cjs
+          node tests/test_ram_activity.cjs
+          node tests/test_activity_late_events.cjs
+          node tests/test_activity_combined.cjs
 
   build-windows:
     needs: verify

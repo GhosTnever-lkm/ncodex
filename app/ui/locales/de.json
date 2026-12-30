@@ -565,5 +565,19 @@
   "act.mcp_connections_observed": "Beobachtete MCP-Verbindungen: {n}",
   "web3d.leg_mcp_groups": "MCP-Gruppen",
   "web3d.groups_live": "Aktive MCP-Gruppen: {groups} · Knoten: {nodes}",
-  "act.active_calls": "Aktive Vorgänge: {n}"
+  "act.active_calls": "Aktive Vorgänge: {n}",
+  "tool.smart_context": "Projektkontext suchen",
+  "settings.search_label": "Einstellungen suchen",
+  "settings.search_empty": "Keine passenden Einstellungen.",
+  "settings.quick_jump": "Zum Abschnitt",
+  "settings.search_clear": "Suche löschen",
+  "act.groups_select": "MCP-Aktivitätsgruppen",
+  "settings.api_subagents_title": "Schwarm-API-Subagenten (nur Lesen)",
+  "act.revoke_title": "Nachricht zurückziehen",
+  "act.revoke_action": "Zurückziehen",
+  "act.revoke_cancel": "Abbrechen",
+  "act.revoke_confirm": "Nachricht löschen und Zustellung abbrechen?",
+  "act.revoke_confirm_delivered": "Neue Empfänger sehen sie nicht; bereits empfangener KI-Kontext kann nicht gelöscht werden.",
+  "act.revoke_queued": "Nachricht vor Zustellung gelöscht.",
+  "act.revoke_delivered": "Nachricht zurückgezogen. Empfangener KI-Kontext bleibt bestehen."
 }
