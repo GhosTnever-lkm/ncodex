@@ -15,7 +15,9 @@ Connect an MCP-capable AI client to a controlled workspace, automate desktop tas
 
 [Download](../../releases/latest) · [Русский](README.ru.md) · [Connect a client](docs/AI_CLIENTS.md) · [Configure access](docs/SETTINGS.md) · [Contribute](CONTRIBUTING.md)
 
-![Ncodex dashboard and Swarm visualization](docs/images/ncodex-demo.gif)
+![Ncodex 2.2.2 UI screenshot demonstration using synthetic test data](docs/images/ncodex-ui-demo.gif)
+
+*UI screenshot slideshow with synthetic data.* [MP4](docs/images/ncodex-ui-demo.mp4) · [Swarm demo](docs/images/ncodex-demo.gif)
 
 </div>
 
@@ -71,13 +73,15 @@ The Python core uses the standard library (Python 3.10+); the optional native ap
 
 | Agent coordination | Activity feed |
 |---|---|
-| ![Swarm command center](docs/images/swarm-en.png) | ![Activity and tool results](docs/images/activity.png) |
+| ![Swarm command center](docs/images/swarm-en.png) | ![Compact Activity feed (synthetic data)](docs/images/ncodex-ui-activity-compact.png) |
 
 | Command palette | Sculta Studio |
 |---|---|
 | ![Command palette](docs/images/cmdk-palette.png) | ![Sculta Studio](docs/images/sculta-3d.png) |
 
-The UI includes 12 languages, theme presets, a command palette and a tool activity feed. The activity feed distinguishes estimated MCP groups from actual active operations — an AI provider may create multiple connections for one chat, or share a connection among agents.
+![Settings search (synthetic test fixture)](docs/images/ncodex-ui-settings-ru.png)
+
+The UI includes 12 languages, theme presets, settings search, a command palette and a tool activity feed. The new Activity and settings screenshots use synthetic test data. The activity feed distinguishes estimated MCP groups from actual active operations — an AI provider may create multiple connections for one chat, or share a connection among agents.
 
 ## How the architecture works
 

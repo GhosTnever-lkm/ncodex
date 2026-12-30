@@ -2,6 +2,22 @@
 
 All notable changes to Ncodex are documented here.
 
+## [2.2.2] - 2026-12-31
+
+### Added
+- Local Smart Context for bounded, project-scoped code navigation with compact source evidence and optional native parsers.
+- Settings search, richer Activity filters, and owner-message withdrawal with honest delivered-context semantics.
+- Focused MCP discovery caches and optional server/tool profiles.
+
+### Fixed
+- Revocation races across delivery paths and stale UI snapshots.
+- Schema expiry, restart invalidation, mutable data-file fingerprints and concurrent MCP calls.
+- Narrow Activity layout, keyboard focus, hidden-view updates, image lifecycle, completed-job metadata, and desktop hide/show races.
+
+### Verification
+- Existing and new regression suites, mock MCP concurrency, and isolated UI fixtures.
+- Compact retrieval compared on real source projects; returned characters/bytes are not model token billing. Natural-language retrieval remains lexical; use code-language identifiers when possible.
+
 ## [2.2.1] - 2026-12-28
 
 ### Fixed

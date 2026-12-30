@@ -151,7 +151,7 @@ def win_open(target: str) -> bool:
         return False
 
 
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 APP = "ncodex"
 HOME = Path.home()
 if IS_WIN:
