@@ -129,14 +129,12 @@ For the complete configuration and vulnerability reporting guidance, see [Settin
 
 ## Testing and current reliability work
 
-**2.3.0 development candidate (not yet released).** This branch adds conflict-aware
+**Ncodex 2.3.0.** This version adds conflict-aware
 file transactions, truthful operation recovery, durable message acknowledgements,
 bounded project indexing, compact results and resource limits. See
 [Smart Context](docs/SMART_CONTEXT.md), [compact protocol](docs/COMPACT_PROTOCOL.md),
 [transport recovery](docs/TRANSPORT_RECOVERY.md) and
-[regression provenance](docs/UPSTREAM_TEST_PROVENANCE.md). Downloads still refer to
-the latest published release. A native clean-machine installer run and real
-provider interoperability remain to be verified; the source tests do not replace them.
+[regression provenance](docs/UPSTREAM_TEST_PROVENANCE.md). Download the current release from the Releases page. CI verified clean Windows installation, runtime and uninstall; physical desktop stress, real provider interoperability and usage billing remain outside those tests.
 
 
 This source update integrates Windows input, scheduling, timeout, session counter, file search, API-worker status and relay lifecycle improvements.
