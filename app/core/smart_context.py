@@ -477,6 +477,7 @@ def _packet(db,root,query,resolve,cap,limit,cache_note,mode='auto',fmt='text',cu
     t=_terms(query[:1200],24)
     if not t and mode!='overview':raise ValueError('query must include a searchable word')
     deadline=time.monotonic()+max(.1,max_ms/1000)
+    request_deadline=deadline
     fts=_schema(db)
     try:
         db.execute('BEGIN IMMEDIATE')
@@ -510,13 +511,25 @@ def _packet(db,root,query,resolve,cap,limit,cache_note,mode='auto',fmt='text',cu
             if len(parts)!=3 or parts[:2]!=[rev,tag] or not parts[2].isdigit() or not 0<=int(parts[2])<=72:
                 raise ValueError('stale/invalid context cursor; repeat without cursor')
             offset=int(parts[2])
-        return _render(db,root,query,t,resolve,cap,limit,fts,parsed,problems,cache_note,mode,fmt,rev,tag,offset,total,qsize,finished,deadline)
+        result=_render(db,root,query,t,resolve,cap,limit,fts,parsed,problems,cache_note,mode,fmt,rev,tag,offset,total,qsize,finished,deadline)
+        # On platforms without a native watcher, the short fallback TTL can
+        # select a cached entry whose live content changed. Never display the
+        # stale evidence. If time permits, reconcile once within the original
+        # budget rather than requiring a second model call. Existing cursors
+        # must not silently migrate to a different revision.
+        remaining=int((request_deadline-time.monotonic())*1000)
+        retry_stale=(not refresh and not cursor and watch is None and not pending
+                     and 'stale_candidate' in problems and remaining>=100)
     except sqlite3.OperationalError as e:
         if 'interrupted' not in str(e).lower():raise
         if fmt=='json':return json.dumps({'coverage':'partial','reason':['query_timeout'],'matches':[]},separators=(',',':'))
         return 'Smart Context: query time budget exhausted; narrow the project or use a more precise symbol.'[:cap]
     finally:
         db.set_progress_handler(None,0)
+    if retry_stale:
+        db.rollback()  # close the rendering read snapshot; index changes are already committed
+        return _packet(db,root,query,resolve,cap,limit,cache_note,mode,fmt,None,remaining,True)
+    return result
 
 
 def _render(db,root,query,t,resolve,cap,limit,fts,parsed,problems,cache_note,view,fmt,revision,tag,offset,total,qsize,finished,deadline):

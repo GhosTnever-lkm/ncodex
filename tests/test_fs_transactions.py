@@ -11,6 +11,9 @@ from pathlib import Path
 SOURCES = ["app/core/platform_config.py", "app/core/journal.py", "app/tools/files.py"]
 
 def load(source, work):
+    # Darwin temp roots are often lexical /var aliases for /private/var.
+    # Grant and use the canonical fixture root; keep mutation link rejection strict.
+    work = work.resolve()
     ns = dict(globals())
     ns.update(STATE_DIR=work/"state", HOME=work, UMASK=0o022, DEFAULT_BLOCKED=[],
               IS_WIN=os.name == "nt", IS_MAC=sys.platform == "darwin",

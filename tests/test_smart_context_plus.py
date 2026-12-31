@@ -73,6 +73,19 @@ class ContextPlus(unittest.TestCase):
             r=self.search('overflow_probe')
             self.assertIn('def overflow_probe',r)
             self.assertIn(str(self.root),[str(c.args[0]) for c in scan.call_args_list])
+    def test_fallback_ttl_stale_entry_refreshes_once(self):
+        # Exercise the no-native-watcher path on every OS, including Windows CI.
+        with patch.object(project_watcher,'changes',return_value=(None,set(),False)),patch.object(project_watcher,'pending',return_value=False),patch.object(sc,'_SNAPSHOT_TTL',60):
+            path=self.put('nested/service.py','def parse_probe():\n    return 3\n')
+            first=self.search('parse_probe')
+            self.assertIn('return 3',first)
+            path.write_text('def parse_probe():\n    return 8\n',encoding='utf-8')
+            with patch.object(sc,'_refresh',wraps=sc._refresh) as calls:
+                updated=self.search('parse_probe')
+                self.assertEqual(calls.call_count,2)
+            self.assertNotIn('return 3',updated)
+            self.assertIn('return 8',updated)
+
     def test_policy_key_and_live_overview(self):
         self.put('allowed/okay.py','def public_probe():pass\n')
         self.put('previously_allowed/hidden.py','def private_probe():pass\n')
