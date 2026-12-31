@@ -2,7 +2,7 @@
 
 All notable changes to Ncodex are documented here.
 
-## [2.3.0] — unreleased
+## [2.3.0] — 2027-01-01
 
 - Conflict-aware file revisions, serialized read-modify-write, recoverable multi-file patch journal and truthful per-file undo/rollback statuses.
 - Structured operation results, bounded batch/log output, cutoff after failed or unknown steps; isolated message delivery, acknowledgment, status receipts, paginated MCP catalogues, resource/structured output and profile refresh.
@@ -11,13 +11,13 @@ All notable changes to Ncodex are documented here.
 - Windows queue deadline/cancellation handling, crop bounds, text-only UIA work, consistent schemas, safer desktop single-instance/slow-start behavior.
 - Unified package version and CI tests built from the candidate itself; installer no longer kills unrelated processes by executable name.
 
-Follow-up correction pass (Plus, separate unreleased 2.3.0 candidate):
+Additional improvements:
 - Private durable recovery of issued-session inbox/ACK and operation receipts across daemon restart. Unknown or expired uncertain effects inhibit automatic provider switching; bounded authenticated SSE GET notifications and explicit stable configured fallback policy.
 - Optional Compact Code/Swarm catalogues with unchanged validation contracts and full active schema lookup; same-session fresh-read receipts prevent retransmitting an identical large result, without storing old source text.
 - Bounded Windows project watcher + conservative fallback reconciliation, stronger index redaction and policy-bound caches; new incremental and privacy fixtures.
 - Bounded background job admission, completed in-memory registry, private capped cursor sidecars, and bounded batch/diagnostic structures. No duplicate raw archived command text.
 
-Validation: staged, fixed isolated regression fixtures and benchmark; native compilation and package/smoke checks tracked outside source. The candidate is not an installed or published release. Live UI, external provider interoperability, real model usage and a full clean-system install/rollback are not inferred from mocks.
+Validation: fixed regression fixtures, repeatable benchmarks, native builds, package/smoke checks, and CI across Windows, Linux and macOS. Windows CI verified clean installation, runtime and uninstall. Live desktop stress, external provider interoperability, real model usage and rollback on a user's machine are not inferred from these tests.
 
 ## [2.2.2] - 2026-12-31
 
