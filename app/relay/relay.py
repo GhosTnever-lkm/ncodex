@@ -189,13 +189,18 @@ async def forward(request: web.Request) -> web.StreamResponse:
         agent.pending[rid] = fut
         phase = "send"
         await asyncio.wait_for(agent.send({"t": "req", "id": rid, "m": request.method, "p": request.path_qs, "h": headers,
-                                           "b": base64.b64encode(body).decode()}), remaining())
+                                           "b": base64.b64encode(body).decode(), "budget_ms": max(1,int(remaining()*1000))}), remaining())
         phase = "response"
         d = await asyncio.wait_for(fut, remaining())
     except asyncio.TimeoutError:
         log.warning("%s %s: deadline expired during %s", request.method, masked(request.path), phase)
         if phase == "read":
             return rpc_error(408, "Request timed out before dispatch; request was not sent.")
+        if phase == "response" and rid and not agent.ws.closed:
+            try:
+                await asyncio.wait_for(agent.send({"t":"cancel","id":rid}),0.2)
+            except (asyncio.TimeoutError,ConnectionError,RuntimeError):
+                pass
         return rpc_error(504, "Request timed out after dispatch began; outcome unknown. Do not automatically repeat state-changing requests.")
     except (ConnectionError, RuntimeError):
         if phase == "read":

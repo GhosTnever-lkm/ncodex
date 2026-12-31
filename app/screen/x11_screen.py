@@ -1747,6 +1747,10 @@ def screen_report(region=None, ocr: bool = True, image: bool = True, find: str =
             lines.append(_ocr_lines(items, limit))
         else:
             lines.append(f"Text on screen{where}: none recognized.")
+    # Text-only callers do not need cursor rendering, image encoding, or
+    # a retained screenshot in the journal. OCR above still observes pixels.
+    if not image and not save_path:
+        return "\n".join(lines), []
     rgb = _draw_cursor(fr)
     used_step = 0
     if grid:
@@ -1859,7 +1863,17 @@ def tool_screen_look(args: dict):
             rgb = _draw_cursor(fr)
             if grid:
                 _draw_grid(rgb, fr["w"], fr["h"], fr["x"], fr["y"], grid_step)
-            captured.append((fr["w"], fr["h"], bytes(rgb), f"+{time.time() - t0:.1f}s"))
+            # Store only tile-size RGB for a storyboard (up to 12 frames),
+            # instead of holding every full-resolution screen in RAM.
+            fw, fh = fr["w"], fr["h"]
+            if storyboard:
+                cols = 2 if n_frames <= 4 else (3 if n_frames <= 9 else 4)
+                tw = max(160, (1280 - 4 * (cols + 1)) // cols)
+                # Same first-frame geometry as _build_storyboard.
+                th = captured[0][1] if captured else max(90, int(round(tw * (fh / max(1, fw)))))
+                captured.append((tw, th, _resize_rgb(rgb, fw, fh, tw, th), f"+{time.time() - t0:.1f}s"))
+            else:
+                captured.append((fw, fh, bytes(rgb) if i < 4 else b"", f"+{time.time() - t0:.1f}s"))
         lines = [
             f"Captured {len(captured)} live frames from agent screen over {time.time() - t0:.1f}s "
             f"(interval {interval:g}s" + (f", region={list(region)}" if region else "") + ").",
@@ -2077,16 +2091,30 @@ def tool_screen_act(args: dict):
     save_path = str(args.get("save_path") or "").strip()
     done: list[str] = []
     failed = ""
+    failure = None
     with _XUse("act", timeout=60) as x:
         for i, a in enumerate(actions, 1):
-            if i > 1 and user_controls():
+            if user_controls():
                 failed = f"stopped before action {i}: the user took control of the agent screen"
                 break
             try:
                 done.append(f"{i}. {_screen_action(x, a)}")
             except ToolError as e:
+                failure = e
                 failed = f"action {i} ({a.get('action') or a.get('type')}) failed: {e}"
                 break
+    head = ("Sent (verify the resulting UI separately):\n" + "\n".join(done)) if done else ""
+    if failed:
+        head = (head + "\n" if head else "") + failed
+    if failed:
+        status = getattr(failure, "status", None) or {}
+        # A timed-out in-flight action is not safe to repeat. Don't risk
+        # another hanging capture or conceal the original failure.
+        if status.get("outcome_unknown") or status.get("error_code") == "screen_not_started":
+            raise ToolError(head, error_code=status.get("error_code") or "screen_failure",
+                            retryable=bool(status.get("retryable") and not done),
+                            outcome_unknown=bool(status.get("outcome_unknown")),
+                            completed_actions=len(done))
     default_settle = 0.15 if fast else 0.6
     try:
         settle = max(0.0, min(10.0, float(args.get("settle") if args.get("settle") is not None else default_settle)))
@@ -2094,18 +2122,20 @@ def tool_screen_act(args: dict):
         settle = default_settle
     if settle > 0:
         time.sleep(settle)
-    if _bool(args, "look", True) and settle > 0 and not fast:
+    if not failed and _bool(args, "look", True) and settle > 0 and not fast:
         screen_settle(2.5, 0.5)         # страница ещё грузится — подождать, пока картинка не успокоится
-    head = ("Done:\n" + "\n".join(done)) if done else ""
-    if failed:
-        head = (head + "\n" if head else "") + failed
     if not _bool(args, "look", True):
         if failed:
-            raise ToolError(head)
+            raise ToolError(head, retryable=False, completed_actions=len(done))
         return head
     default_ocr = False if fast else True
-    text, images = screen_report(region, _bool(args, "ocr", default_ocr), _screen_image_default(args),
-                                 grid=grid, grid_step=grid_step, fast=fast, save_path=save_path)
+    try:
+        text, images = screen_report(region, _bool(args, "ocr", default_ocr), _screen_image_default(args),
+                                     grid=grid, grid_step=grid_step, fast=fast, save_path=save_path)
+    except ToolError as e:
+        raise ToolError(head + "\nVerification failed: " + str(e),
+                        error_code="screen_verification_failed", retryable=False,
+                        outcome_unknown=bool(done), completed_actions=len(done)) from e
     if failed:
         raise ToolError(head + "\n\n" + text)
     return head + "\n\n" + text, images

@@ -258,6 +258,7 @@ def tool_list_dir(args: dict) -> str:
 
 
 def tool_read_file(args: dict) -> str:
+    import io
     path = WS.resolve(args.get("path"))
     if os.path.isdir(path):
         raise ToolError(f"{path} is a directory - use list_dir.")
@@ -265,54 +266,77 @@ def tool_read_file(args: dict) -> str:
         raise ToolError(f"File not found: {path}")
     if not os.path.isfile(path):
         raise ToolError(f"{path} is not a regular file (device, socket or pipe) - not reading it.")
-    size = os.path.getsize(path)
-    if size == 0:
-        return f"{path} - empty file"
     offset = _int(args, "offset", 1, 1)
     limit = _int(args, "limit", 800, 1, 5000)
-    count_total = _bool(args, "count_total", True)
-    with open(path, "rb") as f:
-        head = f.read(8192)
-    if b"\x00" in head:
-        return (f"{path}: binary file ({human_size(size)}), not shown. "
-                "Inspect it with run_command (e.g. `file`, `xxd | head`).")
+    count_total = _bool(args, "count_total", "limit" not in args)
+    want_revision = _bool(args,"include_revision")
     budget = _out_limit()
-    shown: list[str] = []
+    shown = []
     used = 0
-    total: int | None = 0
+    total = 0
     last = offset - 1
     full = False
-    with open(path, "r", encoding="utf-8", errors="replace", newline="") as f:
-        for n, line in enumerate(f, 1):
-            total = n
-            if n < offset:
-                continue
-            if full or len(shown) >= limit:
-                full = True
-                if not count_total or size > 20 * 1024 * 1024:
-                    total = None
-                    break
-                continue
-            text = line.rstrip("\r\n")
-            if len(text) > 2000:
-                text = text[:2000] + f" ... [+{len(text) - 2000} chars]"
-            entry = f"{n:>6}\t{text}"
-            if shown and used + len(entry) > budget:
-                full = True
-                if not count_total:
-                    total = None
-                    break
-                continue
-            shown.append(entry)
-            used += len(entry) + 1
-            last = n
-    if total is not None and offset > total:
-        return f"{path} has only {total} lines (requested offset={offset})."
-    header = f"{path} - lines {offset}-{last} of {total if total is not None else '?'} ({human_size(size)})"
-    footer = ""
-    if total is None or last < total:
-        footer = f"\n[... more lines below; continue with offset={last + 1}]"
-    return header + "\n" + "\n".join(shown) + footer
+    revision = None
+    with open(path,"rb") as raw:
+        before = os.fstat(raw.fileno())
+        size = before.st_size
+        head = raw.read(8192)
+        if want_revision:
+            h = hashlib.sha256(head)
+            for chunk in iter(lambda:raw.read(1 << 20),b""):
+                h.update(chunk)
+            revision = h.hexdigest()
+        raw.seek(0)
+        if not size:
+            text = f"{path} - empty file"
+        elif b"\x00" in head:
+            total=None
+            text = (f"{path}: binary file ({human_size(size)}), not shown. "
+                    "Inspect it with run_command (e.g. file, xxd | head).")
+        else:
+            f = io.TextIOWrapper(raw,encoding="utf-8",errors="replace",newline="")
+            try:
+                for n,line in enumerate(f,1):
+                    total = n
+                    if n < offset:
+                        continue
+                    if full or len(shown) >= limit:
+                        full = True
+                        if not count_total or size > 20 * 1024 * 1024:
+                            total = None
+                            break
+                        continue
+                    body = line.rstrip("\r\n")
+                    if len(body)>2000:
+                        body=body[:2000]+f" ... [+{len(body)-2000} chars]"
+                    entry=f"{n:>6}\t{body}"
+                    if shown and used+len(entry)>budget:
+                        full=True
+                        if not count_total or size>20*1024*1024:
+                            total=None
+                            break
+                        continue
+                    shown.append(entry)
+                    used+=len(entry)+1
+                    last=n
+            finally:
+                f.detach()
+            if total is not None and offset>total:
+                text=f"{path} has only {total} lines (requested offset={offset})."
+            else:
+                text=f"{path} - lines {offset}-{last} of {total if total is not None else '?'} ({human_size(size)})\n"+"\n".join(shown)
+                if total is None or last<total:
+                    text+=f"\n[... more lines below; continue with offset={last+1}]"
+        after=os.fstat(raw.fileno())
+        def stamp(st): return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns
+        # Confirm the descriptor remains the current authorized path. No hash cost
+        # unless include_revision=true, and count_total is explicit for bounded reads.
+        if stamp(before)!=stamp(after) or stamp(after)!=stamp(os.stat(path)) or WS.resolve(args.get("path"))!=path:
+            raise ToolError(f"File changed during read: {path}. Read again.",error_code="revision_conflict",retryable=True)
+    if want_revision:
+        text+="\nrevision="+revision
+    return ToolOutcome(text, revision=revision, next_offset=(last+1 if size and b"\x00" not in head and (total is None or last<total) else None),
+                       total_lines=total)
 
 
 def glob_to_regex(pattern: str) -> str:
@@ -652,8 +676,19 @@ def tool_search_text(args: dict) -> str:
     return clip(text, _out_limit(), "search results")
 
 
+def _mutation_locked(fn):
+    # Lock the entire read-modify-write operation, not merely the final replace.
+    import functools
+    @functools.wraps(fn)
+    def locked(*args, **kwargs):
+        with CHANGE_LOCK:
+            return fn(*args, **kwargs)
+    return locked
+
+
+@_mutation_locked
 def tool_write_file(args: dict) -> str:
-    path = WS.resolve(args.get("path"), write=True)
+    path = _mutation_path(args.get("path"))
     content = args.get("content")
     if not isinstance(content, str):
         raise ToolError("content (string) is required")
@@ -663,29 +698,34 @@ def tool_write_file(args: dict) -> str:
     if not os.path.isdir(parent) and not _bool(args, "create_dirs", True):
         raise ToolError(f"Folder does not exist: {parent}")
     existed = os.path.isfile(path)
+    _expect_revision(path, args.get("expected_revision"))
+    before = _revision(path)
     old_text, bom = None, False
     if existed:
         try:
-            old_text, bom = decode_text(Path(path).read_bytes())
+            raw = Path(path).read_bytes()
+            before = hashlib.sha256(raw).hexdigest()
+            old_text, bom = decode_text(raw)
         except UnicodeDecodeError:
             old_text = None
         if old_text is not None and newline_style(old_text) == "\r\n" and "\r\n" not in content:
             content = content.replace("\n", "\r\n")
+    _expect_revision(path, args.get("expected_revision"))
     data = (b"\xef\xbb\xbf" if bom else b"") + content.encode("utf-8")
-    with CHANGE_LOCK:
-        ch = Change("write_file", f"{'overwrite' if existed else 'create'} {path}")
-        try:
-            ch.mkdir(parent)
-            ch.before_write(path)
-            atomic_write(path, data, like=path if existed else None)
-        finally:
-            ch.commit()
+    ch = Change("write_file", f"{'overwrite' if existed else 'create'} {path}")
+    try:
+        it = ch.before_write(path, before)
+        ch.mkdir(parent)
+        ch.write_prepared(it, data, like=path if existed else None)
+        ch.commit()
+    except Exception as exc:
+        return ch.abort(exc)
     nlines = content.count("\n") + (0 if (content.endswith("\n") or not content) else 1)
     msg = (f"{'Overwrote' if existed else 'Created'} {path} ({nlines} lines, {human_size(len(data))}). "
            f"change_id={ch.id}")
     if existed and old_text is not None:
         msg += "\n" + make_diff(old_text, content, path, 80)
-    return msg
+    return ToolOutcome(msg, result_id=ch.id, revision=hashlib.sha256(data).hexdigest())
 
 
 def _line_of(text: str, index: int) -> int:
@@ -720,8 +760,9 @@ def _closest_hint(text: str, needle: str) -> str:
 _NUMBERED = re.compile(r"^\s*\d+\t")
 
 
+@_mutation_locked
 def tool_edit_file(args: dict) -> str:
-    path = WS.resolve(args.get("path"), write=True)
+    path = _mutation_path(args.get("path"))
     edits = args.get("edits")
     if edits is None and "old_text" in args:
         edits = [{"old_text": args.get("old_text"), "new_text": args.get("new_text", ""),
@@ -730,8 +771,12 @@ def tool_edit_file(args: dict) -> str:
         raise ToolError("Provide edits: [{old_text, new_text, replace_all?}]")
     if not os.path.isfile(path):
         raise ToolError(f"File not found: {path} (use write_file to create new files)")
+    _expect_revision(path, args.get("expected_revision"))
     try:
-        text, bom = decode_text(Path(path).read_bytes())
+        raw = Path(path).read_bytes()
+        before = hashlib.sha256(raw).hexdigest()
+        _expect_revision(path, args.get("expected_revision"))
+        text, bom = decode_text(raw)
     except UnicodeDecodeError:
         raise ToolError("File is not valid UTF-8 text; refusing to edit it.")
     crlf = newline_style(text) == "\r\n"
@@ -767,14 +812,17 @@ def tool_edit_file(args: dict) -> str:
     if _bool(args, "dry_run"):
         return "Dry run - nothing written.\n" + make_diff(text, new, path)
     data = (b"\xef\xbb\xbf" if bom else b"") + new.encode("utf-8")
-    with CHANGE_LOCK:
-        ch = Change("edit_file", f"edit {path}")
-        try:
-            ch.before_write(path)
-            atomic_write(path, data, like=path)
-        finally:
-            ch.commit()
-    return f"Edited {path} ({', '.join(report)}). change_id={ch.id}\n" + make_diff(text, new, path)
+    ch = Change("edit_file", f"edit {path}")
+    try:
+        it = ch.before_write(path, before)
+        ch.write_prepared(it, data, like=path)
+        ch.commit()
+    except Exception as exc:
+        if not ch.items and isinstance(exc, ToolError):
+            raise
+        return ch.abort(exc)
+    return ToolOutcome(f"Edited {path} ({', '.join(report)}). change_id={ch.id}\n" + make_diff(text, new, path),
+                       result_id=ch.id, revision=hashlib.sha256(data).hexdigest())
 
 
 def _refuse_protected_inside(path: str) -> None:
@@ -785,30 +833,59 @@ def _refuse_protected_inside(path: str) -> None:
                             f"{'...' if len(inner) > 3 else ''}); ncodex will not move or delete it as a whole.")
 
 
+def _check_tree_no_reparse(path):
+    """Before a recursive copy/move, reject ambiguous links rather than following them."""
+    import stat
+    if not os.path.isdir(path):
+        return
+    pending=[path]
+    visited=0
+    while pending:
+        directory=pending.pop()
+        _recheck_mutation(directory)
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                visited+=1
+                if visited>100000:
+                    raise ToolError("Tree exceeds safe mutation scan limit; split into smaller operations.",
+                                    error_code="tree_scan_limit")
+                if WS.mode(entry.path)!="rw":
+                    raise ToolError(f"Cannot mutate protected descendant: {entry.path}", error_code="permission_denied")
+                info=entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode) or getattr(info,"st_file_attributes",0)&getattr(stat,"FILE_ATTRIBUTE_REPARSE_POINT",0x400):
+                    raise ToolError(f"Directory contains symbolic link or reparse point: {entry.path}",error_code="unsafe_path")
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(entry.path)
+
+
+@_mutation_locked
 def tool_move_path(args: dict) -> str:
-    src = WS.resolve(args.get("source"), follow_last=False, write=True)
-    dst = WS.resolve(args.get("destination"), follow_last=False, write=True)
+    src = _mutation_path(args.get("source"))
+    dst = _mutation_path(args.get("destination"))
     if not os.path.lexists(src):
         raise ToolError(f"Source not found: {src}")
-    if src in WS.roots:
+    if os.path.normcase(src) in {os.path.normcase(p) for p in WS.roots}:
         raise ToolError("Refusing to move a folder that is itself an access rule (open folder).")
     _refuse_protected_inside(src)
     if os.path.isdir(dst) and not os.path.islink(dst):
-        dst = WS.resolve(os.path.join(dst, os.path.basename(src)), follow_last=False, write=True)
+        dst = _mutation_path(os.path.join(dst, os.path.basename(src)))
     if src == dst:
         return "Source and destination are the same; nothing to do."
     if within(dst, src):
         raise ToolError("Cannot move a folder into itself.")
     if os.path.lexists(dst) and not _bool(args, "overwrite"):
         raise ToolError(f"Destination already exists: {dst} (pass overwrite=true to replace it)")
-    with CHANGE_LOCK:
-        ch = Change("move_path", f"move {src} -> {dst}")
-        try:
-            ch.mkdir(os.path.dirname(dst))
-            ch.move(src, dst)
-        finally:
-            ch.commit()
-    return f"Moved {src} -> {dst}. change_id={ch.id}"
+    if os.path.normcase(dst) in {os.path.normcase(p) for p in WS.roots}:
+        raise ToolError("Cannot overwrite a workspace root.", error_code="permission_denied")
+    _refuse_protected_inside(dst)
+    ch = Change("move_path", f"move {src} -> {dst}")
+    try:
+        ch.mkdir(os.path.dirname(dst))
+        ch.move(src, dst)
+        ch.commit()
+    except Exception as exc:
+        return ch.abort(exc)
+    return ToolOutcome(f"Moved {src} -> {dst}. change_id={ch.id}", result_id=ch.id)
 
 
 def tool_file_outline(args: dict) -> str:
@@ -897,11 +974,12 @@ def tool_file_outline(args: dict) -> str:
     return "\n".join(out)
 
 
+@_mutation_locked
 def tool_delete_path(args: dict) -> str:
-    path = WS.resolve(args.get("path"), follow_last=False, write=True)
+    path = _mutation_path(args.get("path"))
     if not os.path.lexists(path):
         raise ToolError(f"Not found: {path}")
-    if path in WS.roots:
+    if os.path.normcase(path) in {os.path.normcase(p) for p in WS.roots}:
         raise ToolError("Refusing to delete a folder that is itself an access rule (open folder).")
     _refuse_protected_inside(path)
     if CFG.get("confirm_delete") and not _bool(args, "confirm"):
@@ -911,28 +989,29 @@ def tool_delete_path(args: dict) -> str:
         )
     if os.path.isdir(path) and not os.path.islink(path) and os.listdir(path) and not _bool(args, "recursive"):
         raise ToolError(f"{path} is a non-empty folder; pass recursive=true to delete it with its contents.")
-    with CHANGE_LOCK:
-        ch = Change("delete_path", f"delete {path}")
-        try:
-            ch.delete(path)
-        finally:
-            ch.commit()
-    return f"Deleted {path} (kept in ncodex trash; undo_change with change_id={ch.id} restores it)."
+    ch = Change("delete_path", f"delete {path}")
+    try:
+        ch.delete(path)
+        ch.commit()
+    except Exception as exc:
+        return ch.abort(exc)
+    return ToolOutcome(f"Deleted {path} (kept in ncodex trash; undo_change with change_id={ch.id} restores it).", result_id=ch.id)
 
 
+@_mutation_locked
 def tool_make_dir(args: dict) -> str:
-    path = WS.resolve(args.get("path"), write=True)
+    path = _mutation_path(args.get("path"))
     if os.path.isdir(path):
         return f"Already exists: {path}"
     if os.path.lexists(path):
         raise ToolError(f"A file with this name already exists: {path}")
-    with CHANGE_LOCK:
-        ch = Change("make_dir", f"mkdir {path}")
-        try:
-            ch.mkdir(path)
-        finally:
-            ch.commit()
-    return f"Created folder {path}. change_id={ch.id}"
+    ch = Change("make_dir", f"mkdir {path}")
+    try:
+        ch.mkdir(path)
+        ch.commit()
+    except Exception as exc:
+        return ch.abort(exc)
+    return ToolOutcome(f"Created folder {path}. change_id={ch.id}", result_id=ch.id)
 
 
 def tool_list_changes(args: dict) -> str:
@@ -941,13 +1020,14 @@ def tool_list_changes(args: dict) -> str:
     if not entries:
         return "No changes recorded yet."
     out = [f"{e.get('id')}  {e.get('time')}  {e.get('tool')}: {e.get('summary')}"
-           + ("  [undone]" if e.get("undone") else "") for e in reversed(entries[-limit:])]
+           + ("  [undone]" if e.get("undone") else " [" + e.get("undo_status","pending") + "]") for e in reversed(entries[-limit:])]
     return "Recent changes made through ncodex (newest first):\n" + "\n".join(out)
 
 
 def _undo_guard(paths: list[str]) -> None:
     """Агент откатывает только то, что сейчас разрешено менять (правила могли поменяться)."""
     for p in paths:
+        _recheck_mutation(p)
         m = WS.mode(p)
         if m != "rw":
             what = {"ro": "read-only", "hidden": "hidden", None: "outside the open folders"}[m]
@@ -1214,6 +1294,7 @@ def apply_hunks(lines: list[str], hunks: list[dict], name: str) -> list[str]:
     return out
 
 
+@_mutation_locked
 def tool_apply_patch(args: dict) -> str:
     patch = args.get("patch")
     if not isinstance(patch, str) or not patch.strip():
@@ -1223,42 +1304,55 @@ def tool_apply_patch(args: dict) -> str:
         raise ToolError(f"base_dir is not a directory: {base}")
     ops = parse_patch(patch)
     planned = []
+    expected = args.get("expected_revisions") or {}
+    if not isinstance(expected, dict):
+        raise ToolError("expected_revisions must be a mapping of paths to SHA256 revisions")
+    expected = {os.path.normcase(_mutation_path(key,base=base)): rev for key,rev in expected.items()}
     seen: set[str] = set()
     for op in ops:
-        p = WS.resolve(op["path"], base=base, follow_last=(op["op"] != "delete"), write=True)
-        if p in seen:
+        p = _mutation_path(op["path"], base=base)
+        key = os.path.normcase(p)
+        _expect_revision(p,expected.get(key))
+        if key in seen:
             raise PatchError(f"{op['path']} appears more than once in the patch; merge its sections")
-        seen.add(p)
+        seen.add(key)
         if op["op"] == "add":
             if os.path.lexists(p):
                 raise PatchError(f"Add File: {p} already exists (use Update File or write_file)")
             text = "\n".join(op["lines"]) + ("\n" if op["lines"] else "")
-            planned.append({"kind": "add", "path": p, "data": text.encode("utf-8"), "old": None, "new": text})
+            planned.append({"kind": "add", "path": p, "data": text.encode("utf-8"), "old": None, "new": text, "before":"missing"})
         elif op["op"] == "delete":
             if not os.path.lexists(p):
                 raise PatchError(f"Delete File: {p} does not exist")
             if os.path.isdir(p) and not os.path.islink(p):
                 raise PatchError(f"Delete File works on files; use delete_path for folders ({p})")
-            planned.append({"kind": "delete", "path": p})
+            if CFG.get("confirm_delete") and not _bool(args,"confirm") and not _bool(args,"dry_run"):
+                raise ToolError("Patch contains a file deletion; ask the user and pass confirm=true.")
+            planned.append({"kind":"delete","path":p,"before":_revision(p)})
         else:
             if not os.path.isfile(p):
                 raise PatchError(f"Update File: {p} not found")
             try:
-                text, bom = decode_text(Path(p).read_bytes())
+                raw = Path(p).read_bytes()
+                text, bom = decode_text(raw)
             except UnicodeDecodeError:
                 raise PatchError(f"{p} is not UTF-8 text")
             lines, nl, trailing = split_lines(text)
             new_lines = apply_hunks(lines, op["hunks"], op["path"]) if op["hunks"] else lines
             new_text = join_lines(new_lines, nl, trailing or not lines)
-            dest = WS.resolve(op["move_to"], base=base, write=True) if op.get("move_to") else p
+            dest = _mutation_path(op["move_to"], base=base) if op.get("move_to") else p
             if dest != p:
-                if dest in seen:
+                destkey = os.path.normcase(dest)
+                _expect_revision(dest,expected.get(destkey))
+                if destkey in seen:
                     raise PatchError(f"{dest} is used twice in the patch")
-                seen.add(dest)
+                seen.add(destkey)
                 if os.path.lexists(dest):
                     raise PatchError(f"Move to: {dest} already exists")
             planned.append({"kind": "update", "path": p, "dest": dest, "old": text, "new": new_text,
-                            "data": (b"\xef\xbb\xbf" if bom else b"") + new_text.encode("utf-8")})
+                            "before":hashlib.sha256(raw).hexdigest(), "data": (b"\xef\xbb\xbf" if bom else b"") + new_text.encode("utf-8")})
+    if expected.keys() - seen:
+        raise ToolError("expected_revisions contains a path not used by the patch")
     summary = []
     for it in planned:
         if it["kind"] == "add":
@@ -1273,29 +1367,39 @@ def tool_apply_patch(args: dict) -> str:
             diffs.append(make_diff(it["old"], it["new"], it["dest"], 120))
     if _bool(args, "dry_run"):
         return "Dry run OK - the patch applies cleanly. Would change:\n" + "\n".join(summary) + "\n\n" + "\n".join(diffs)
-    with CHANGE_LOCK:
-        ch = Change("apply_patch", "; ".join(summary))
-        try:
-            for it in planned:
-                if it["kind"] == "add":
-                    ch.mkdir(os.path.dirname(it["path"]))
-                    ch.before_write(it["path"])
-                    atomic_write(it["path"], it["data"])
-                elif it["kind"] == "delete":
-                    ch.delete(it["path"])
-                elif it["dest"] == it["path"]:
-                    ch.before_write(it["path"])
-                    atomic_write(it["path"], it["data"], like=it["path"])
-                else:
-                    ch.mkdir(os.path.dirname(it["dest"]))
-                    ch.before_write(it["dest"])
-                    atomic_write(it["dest"], it["data"], like=it["path"])
-                    ch.delete(it["path"])
-        finally:
-            ch.commit()
+    ch = Change("apply_patch", "; ".join(summary))
+    try:
+        # Stage all backups/revisions before touching any target. Each step logs intent
+        # and revalidates its revision immediately before the atomic per-file mutation.
+        for it in planned:
+            path = it["path"]
+            _expect_revision(path,it["before"])
+            _expect_revision(path,expected.get(os.path.normcase(path)))
+            if it["kind"] == "delete":
+                it["prepared_delete"] = ch.prepare_delete_file(path,it["before"])
+            else:
+                dest = it.get("dest",path)
+                it["prepared_write"] = ch.before_write(dest,it["before"] if dest==path else "missing")
+                if dest != path:
+                    it["prepared_delete"] = ch.prepare_delete_file(path,it["before"])
+        for it in planned:
+            if it["kind"] == "delete":
+                ch.delete_prepared(it["prepared_delete"])
+            else:
+                path = it["path"]
+                dest = it.get("dest",path)
+                ch.mkdir(os.path.dirname(dest))
+                ch.write_prepared(it["prepared_write"],it["data"],like=path if it["kind"]=="update" else None)
+                if dest != path:
+                    ch.delete_prepared(it["prepared_delete"])
+        ch.commit()
+    except Exception as exc:
+        if not ch.items and isinstance(exc,ToolError):
+            raise
+        return ch.abort(exc)
     text = f"Patch applied. change_id={ch.id}\n" + "\n".join(summary)
     if diffs:
         text += "\n\n" + "\n".join(diffs)
-    return clip(text, _out_limit(), "diff")
+    return ToolOutcome(clip(text, _out_limit(), "diff"), result_id=ch.id, transaction_state="committed")
 
 

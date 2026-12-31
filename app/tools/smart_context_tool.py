@@ -3,8 +3,8 @@
 def tool_smart_context(args: dict) -> str:
     # The normal MCP dispatcher does not enforce JSON Schema, so validate at the
     # boundary too. Never accept cache locations, include/ignore overrides or code.
-    if set(args) - {"root", "query", "max_chars", "limit", "agent_id"}:
-        raise ToolError("Unknown smart_context argument; use root, query, max_chars, limit.")
+    if set(args) - {"root", "query", "max_chars", "limit", "agent_id", "mode", "format", "cursor", "max_ms", "refresh"}:
+        raise ToolError("Unknown smart_context argument; use root, query, max_chars, limit, mode, format, cursor, max_ms, refresh.")
     raw = args.get("root")
     query = args.get("query")
     if not isinstance(raw, str) or not raw.strip() or len(raw) > 4096 or "\x00" in raw:
@@ -17,6 +17,22 @@ def tool_smart_context(args: dict) -> str:
         raise ToolError("max_chars must be an integer between 512 and 16000.")
     if type(count) is not int or not 1 <= count <= 20:
         raise ToolError("limit must be an integer between 1 and 20.")
+
+    mode = args.get("mode", "auto")
+    fmt = args.get("format", "text")
+    cursor = args.get("cursor")
+    max_ms = args.get("max_ms", 6000)
+    refresh = args.get("refresh", False)
+    if not isinstance(mode, str) or mode not in ("auto", "overview", "definition", "references", "dependencies", "tests", "affected"):
+        raise ToolError("Invalid smart_context mode.")
+    if not isinstance(fmt, str) or fmt not in ("text", "json"):
+        raise ToolError("format must be text or json.")
+    if cursor is not None and (not isinstance(cursor, str) or not 1 <= len(cursor) <= 256):
+        raise ToolError("Invalid smart_context cursor.")
+    if type(max_ms) is not int or not 100 <= max_ms <= 6000:
+        raise ToolError("max_ms must be an integer between 100 and 6000.")
+    if type(refresh) is not bool:
+        raise ToolError("refresh must be boolean.")
 
     ws = WS
     # WS.resolve handles relative paths, ACL precedence and configured roots.
@@ -55,6 +71,10 @@ def tool_smart_context(args: dict) -> str:
             raise PermissionError("Outside the current project.")
         return current
 
+    # Cache keys include the exact authorization namespace; private paths from
+    # an older workspace configuration cannot contaminate a new policy index.
+    import hashlib
+    policy_key = hashlib.sha256(repr((tuple(getattr(ws,"rules",())), tuple(getattr(ws,"hard",getattr(ws,"blocked",()))), getattr(ws,"read_only",False), state, config)).encode()).hexdigest()
     try:
         from core.smart_context import smart_context, eligible_directory
         # Apply traversal exclusions even when the caller names a subproject
@@ -65,7 +85,8 @@ def tool_smart_context(args: dict) -> str:
             if any(not eligible_directory(part) for part in relative.parts):
                 raise ToolError("Project is inside an excluded directory.")
         result = smart_context(root=base, query=query.strip(), cache_dir=cache,
-                               resolve=authorized, max_chars=min(budget, _out_limit()), limit=count)
+                               resolve=authorized, max_chars=min(budget, _out_limit()), limit=count,
+                               mode=mode, format=fmt, cursor=cursor, max_ms=max_ms, refresh=refresh, policy_key=policy_key)
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
     except ImportError as exc:

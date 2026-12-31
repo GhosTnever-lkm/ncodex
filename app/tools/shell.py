@@ -547,6 +547,8 @@ def run_sync(command: str, cwd: str, timeout: int, user_desktop: bool = False, r
     buf = Capped(max(limit * 4, 262_144) if use_condense else limit)
     timed_out = False
     proc = None
+    th = None
+    stop_confirmed = False
     try:
         proc = win_job(subprocess.Popen(argv, cwd=popen_cwd, env=env, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **NEW_GROUP))
@@ -569,11 +571,23 @@ def run_sync(command: str, cwd: str, timeout: int, user_desktop: bool = False, r
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 kill_tree(proc, signal.SIGKILL)
-                proc.wait()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    # Cancellation requested; never block indefinitely on an
+                    # uninterruptible process or imply that it stopped.
+                    pass
+        stop_confirmed = proc.poll() is not None
         th.join(timeout=5)
         kill_tree(proc, signal.SIGKILL)  # добиваем возможных «сирот» в группе
+    except OSError as exc:
+        if proc is None:
+            return ToolOutcome(f"Command could not start: {type(exc).__name__}: {exc}",
+                               ok=False, error_code="command_not_started", message="Command did not start.",
+                               retryable=True, execution_state="not_started", exit_code=None)
+        raise
     finally:
-        if proc is not None and proc.stdout is not None:
+        if proc is not None and proc.stdout is not None and (th is None or not th.is_alive()):
             try:
                 proc.stdout.close()
             except OSError:
@@ -585,8 +599,10 @@ def run_sync(command: str, cwd: str, timeout: int, user_desktop: bool = False, r
                 pass
     dur = time.time() - t0
     if timed_out:
-        status = (f"TIMED OUT after {timeout}s - the process tree was killed. "
-                  "For long-running work use background=true")
+        status = (f"TIMED OUT after {timeout}s - cancellation requested; "
+                  + ("process exited" if stop_confirmed else "process exit not confirmed")
+                  + ". Outcome of effects unknown; do not automatically rerun. "
+                    "For future long-running work use background=true")
     else:
         status = f"exit code {proc.returncode}"
     mode = " - sandbox" if command_mode() == "sandbox" else (" - " + win_shell()[0] if IS_WIN else "")
@@ -597,11 +613,51 @@ def run_sync(command: str, cwd: str, timeout: int, user_desktop: bool = False, r
         out = clip(raw_text, limit, "command output")
     else:
         out = raw_text
-    return f"$ {command}\n[cwd {cwd} - {status} - {dur:.1f}s{mode}]\n" + (out if out else "(no output)")
+    text = f"$ {command}\n[cwd {cwd} - {status} - {dur:.1f}s{mode}]\n" + (out if out else "(no output)")
+    rc = proc.returncode
+    if timed_out:
+        return ToolOutcome(text, ok=False, error_code="command_timeout",
+                           message="Command timed out; effects may already have occurred.",
+                           outcome_unknown=True, retryable=False, timed_out=True,
+                           execution_state="finished" if stop_confirmed else "running_or_unknown",
+                           exit_code=rc, process_exit_confirmed=stop_confirmed)
+    return ToolOutcome(text, ok=rc == 0, error_code=None if rc == 0 else "command_nonzero_exit",
+                       message=f"Command finished with exit code {rc}.", retryable=False,
+                       timed_out=False, execution_state="finished", exit_code=rc)
 
 
 JOBS: dict = {}
 JOBS_LOCK = threading.Lock()
+_JOB_COND = threading.Condition(JOBS_LOCK)
+_JOB_PENDING = 0
+_JOB_STOPPING = False
+_JOB_BOOT = secrets.token_hex(8)
+_MAX_BACKGROUND_JOBS = 8
+_MAX_COMPLETED_JOBS = 256
+_JOB_ARCHIVE_MAX = 4096
+_JOB_ARCHIVE_TTL = 3*86400
+_JOB_ARCHIVE_ORDER = collections.deque()
+_JOB_ARCHIVE_PREPARED = False
+
+
+def _reserve_background_job():
+    global _JOB_PENDING
+    with _JOB_COND:
+        if _JOB_STOPPING:
+            raise ToolError("Ncodex is stopping; no new background job can be started.",
+                            error_code="server_stopping")
+        running=sum(1 for j in JOBS.values() if j.proc.poll() is None and j.kind!="screen")
+        if running+_JOB_PENDING>=_MAX_BACKGROUND_JOBS:
+            raise ToolError("8 background jobs are running or starting. Stop some with job_kill first.",
+                            error_code="job_capacity",retryable=True)
+        _JOB_PENDING+=1
+
+
+def _release_background_job():
+    global _JOB_PENDING
+    with _JOB_COND:
+        _JOB_PENDING-=1
+        _JOB_COND.notify_all()
 
 
 class Job:
@@ -635,7 +691,14 @@ class Job:
             raise
         self.command, self.cwd, self.kind = command, cwd, kind
         self.started, self.ended = time.time(), None
-        threading.Thread(target=self._reap, daemon=True).start()
+        try:
+            threading.Thread(target=self._reap, daemon=True).start()
+        except BaseException:
+            # Constructor failure after a successful spawn must not orphan a process.
+            try:self.stop()
+            except Exception:
+                log(f"Background job {self.id} could not be stopped after reaper startup failure.")
+            raise
 
     def _reap(self) -> None:
         try:
@@ -681,17 +744,21 @@ class Job:
         except OSError:
             size = 0
         offset = max(0, min(offset, size))
-        skipped = 0
-        if size - offset > max_chars:
-            skipped = size - offset - max_chars
-            offset = size - max_chars
+        # Cursor is a byte offset. Never skip the first diagnostic implicitly.
+        max_chars = max(1, int(max_chars))
         with open(self.log_path, "rb") as f:
             f.seek(offset)
-            data = f.read(size - offset)
+            data = f.read(min(max_chars, size - offset))
+        # Avoid splitting a UTF-8 code point at a page boundary.
+        if data and offset + len(data) < size:
+            try:
+                data.decode("utf-8", "strict")
+            except UnicodeDecodeError as exc:
+                if exc.reason == "unexpected end of data" and exc.start > 0:
+                    data = data[:exc.start]
         text = data.decode("utf-8", "replace")
-        if skipped:
-            text = f"[... {skipped} earlier bytes skipped; showing the latest output ...]\n" + text
-        return {"text": text, "next": size}
+        return {"text": text, "next": offset + len(data), "total": size,
+                "has_more": offset + len(data) < size}
 
     def stop(self) -> None:
         if self.poll() is None:
@@ -709,7 +776,8 @@ class CompletedJob:
     __slots__ = ("id", "command", "cwd", "kind", "started", "ended", "log_path", "returncode")
 
     def __init__(self, job, rc: int) -> None:
-        self.id, self.command, self.cwd, self.kind = job.id, job.command, job.cwd, job.kind
+        self.id, self.cwd, self.kind = job.id, job.cwd, job.kind
+        self.command = job.command if len(job.command)<=4096 else job.command[:4096]+" [command truncated]"
         self.started, self.ended, self.log_path = job.started, job.ended, job.log_path
         self.returncode = rc
 
@@ -732,7 +800,124 @@ class CompletedJob:
     read = Job.read
 
 
-def _compact_job_locked(job):
+def _job_archive_path(job_id):
+    if not re.fullmatch(r"job[1-9][0-9]{0,15}",str(job_id)):
+        return None
+    return STATE_DIR/"job-cursors"/f"completed-{_JOB_BOOT}-{job_id}.json"
+
+
+def _job_archive_dir():
+    import stat
+    folder=STATE_DIR/"job-cursors"
+    folder.mkdir(parents=True,mode=0o700,exist_ok=True)
+    st=os.lstat(folder)
+    if (not stat.S_ISDIR(st.st_mode) or getattr(st,"st_file_attributes",0)&0x400
+            or Path(os.path.realpath(folder)).parent!=Path(os.path.realpath(STATE_DIR))):
+        raise OSError("Unsafe cursor metadata directory")
+    return folder
+
+
+def _job_prepare_archive_locked():
+    global _JOB_ARCHIVE_PREPARED
+    folder=_job_archive_dir()
+    if not _JOB_ARCHIVE_PREPARED:
+        # Job IDs are session-local; previous boot metadata is not applicable.
+        # Delete only our exact recognized sidecars, never a job log.
+        for old in folder.glob("completed-*.json"):
+            if re.fullmatch(r"completed-[0-9a-f]{16}-job[1-9][0-9]{0,15}\.json",old.name) and not old.name.startswith(f"completed-{_JOB_BOOT}-"):
+                try:
+                    if not old.is_symlink() and Path(os.path.realpath(old)).parent==Path(os.path.realpath(folder)):
+                        old.unlink()
+                except OSError:pass
+        _JOB_ARCHIVE_PREPARED=True
+    return folder
+
+
+def _job_prune_archives_locked():
+    now=time.time()
+    while _JOB_ARCHIVE_ORDER and (len(_JOB_ARCHIVE_ORDER)>_JOB_ARCHIVE_MAX
+                                  or now-_JOB_ARCHIVE_ORDER[0][0]>_JOB_ARCHIVE_TTL):
+        _,path=_JOB_ARCHIVE_ORDER.popleft()
+        try:
+            if Path(os.path.realpath(path)).parent==Path(os.path.realpath(STATE_DIR/"job-cursors")) and path.name.startswith(f"completed-{_JOB_BOOT}-"):
+                path.unlink(missing_ok=True)
+        except OSError:
+            log("Could not prune expired job cursor metadata; original job logs retained.")
+
+
+def _archive_job_locked(job):
+    """Tiny sidecar allows old job_id byte cursors after in-memory eviction.
+    Existing log bytes are not moved or deleted; startup retention remains unchanged.
+    """
+    p=_job_archive_path(job.id)
+    if p is None:return False
+    name=Path(job.log_path).name
+    if not name.endswith("-"+job.id+".log"):
+        return False
+    folder=Path(os.path.realpath(STATE_DIR/"jobs"))
+    if Path(os.path.realpath(job.log_path)).parent!=folder:
+        return False
+    # Do not add a second persistent copy of command strings (which can embed
+    # credentials). Archived output cursors need the log and process metadata only.
+    record={"id":job.id,"command":"[archived command; see local command history]","cwd":job.cwd,"kind":job.kind,
+            "started":job.started,"ended":job.ended,"returncode":job.returncode,"log_name":name}
+    try:
+        _job_prepare_archive_locked()
+        atomic_write(str(p),json.dumps(record,ensure_ascii=False,separators=(",",":")).encode("utf-8"))
+        _JOB_ARCHIVE_ORDER.append((time.time(),p))
+        _job_prune_archives_locked()
+        return True
+    except (OSError,TypeError,ValueError):
+        # Eviction must stay bounded even on a full disk. The log itself is retained.
+        return False
+
+
+def _load_archived_job(job_id):
+    p=_job_archive_path(job_id)
+    if p is None:return None
+    try:
+        if not p.is_file():return None
+        folder=Path(os.path.realpath(_job_archive_dir()))
+        import stat
+        st=os.lstat(p)
+        if (not stat.S_ISREG(st.st_mode) or getattr(st,"st_file_attributes",0)&0x400
+                or st.st_nlink!=1 or Path(os.path.realpath(p)).parent!=folder or st.st_size>16384 or time.time()-st.st_mtime>_JOB_ARCHIVE_TTL):
+            return None
+        rec=json.loads(p.read_text(encoding="utf-8"))
+        name=rec["log_name"]
+        if rec["id"]!=job_id or Path(name).name!=name or not name.endswith("-"+job_id+".log"):
+            return None
+        folder=Path(os.path.realpath(STATE_DIR/"jobs"))
+        log_path=folder/name
+        lst=os.lstat(log_path)
+        if (not stat.S_ISREG(lst.st_mode) or getattr(lst,"st_file_attributes",0)&0x400
+                or lst.st_nlink!=1 or Path(os.path.realpath(log_path)).parent!=folder):
+            return None
+        archived=object.__new__(CompletedJob)
+        archived.id=job_id
+        archived.command=str(rec["command"])[:300]
+        archived.cwd=str(rec["cwd"])
+        archived.kind=str(rec["kind"])
+        archived.started=float(rec["started"])
+        archived.ended=float(rec["ended"])
+        archived.returncode=int(rec["returncode"])
+        archived.log_path=log_path
+        return archived
+    except (OSError,ValueError,TypeError,KeyError):
+        return None
+
+
+def _trim_completed_jobs_locked():
+    complete=[j for j in JOBS.values() if isinstance(j,CompletedJob)]
+    if len(complete)<=_MAX_COMPLETED_JOBS:return
+    for j in sorted(complete,key=lambda item:(item.ended,item.started))[:len(complete)-_MAX_COMPLETED_JOBS]:
+        archived=_archive_job_locked(j)
+        JOBS.pop(j.id,None)
+        if not archived:
+            log(f"Completed job {j.id} metadata archive unavailable; log retained.")
+
+
+def _compact_job_locked(job, _cap=256):
     """Caller holds JOBS_LOCK; only replace completed objects, never touch a live process."""
     if not isinstance(job, Job) or job.ended is None or JOBS.get(job.id) is not job:
         return job
@@ -741,17 +926,35 @@ def _compact_job_locked(job):
         return job
     archived = CompletedJob(job, rc)
     JOBS[job.id] = archived
+    # Avoid unnecessary sweeps on ordinary small registries.
+    if len(JOBS)>_cap:
+        _trim_completed_jobs_locked()
     return archived
 
 
 def stop_all_jobs() -> None:
-    with JOBS_LOCK:
-        jobs = list(JOBS.values())
+    global _JOB_STOPPING
+    with _JOB_COND:
+        _JOB_STOPPING=True
+        jobs=list(JOBS.values())
     for j in jobs:
         try:
             j.stop()
         except Exception:
             pass
+    # Admissions already reserved before shutdown will notice stopping before
+    # launch, or stop their just-created process before releasing their slot.
+    with _JOB_COND:
+        deadline=time.monotonic()+10
+        while _JOB_PENDING and time.monotonic()<deadline:
+            _JOB_COND.wait(timeout=max(0,deadline-time.monotonic()))
+        pending=_JOB_PENDING
+        late=[j for j in JOBS.values() if j.proc.poll() is None]
+    for j in late:
+        try:j.stop()
+        except Exception:pass
+    if pending:
+        log(f"{pending} background job admission(s) still resolving during shutdown.")
 
 
 CMD_HIST_FILE = STATE_DIR / "command_history.jsonl"
@@ -867,43 +1070,72 @@ def tool_run_command(args: dict) -> str:
         raise ToolError("user_desktop=true works only when shell commands run in full mode; in sandbox mode "
                         "programs cannot reach the user's desktop. Use the agent screen (screen_open) instead.")
     if _bool(args, "background"):
-        with JOBS_LOCK:
-            running = sum(1 for j in JOBS.values() if j.proc.poll() is None and j.kind != "screen")
-        if running >= 8:
-            raise ToolError("8 background jobs are already running. Stop some with job_kill first.")
-        _trk = CmdTrack(command, cwd)
-        job = Job(command, cwd, user_desktop=user_desktop)
-        with JOBS_LOCK:
-            JOBS[job.id] = job
-            _compact_job_locked(job)
-        track_job(job, _trk)
-        BUS.emit("job", job.info())
+        _reserve_background_job()
+        job=None
+        try:
+            _trk=CmdTrack(command,cwd)
+            with JOBS_LOCK:
+                if _JOB_STOPPING:
+                    raise ToolError("Ncodex stopped before the background job was launched.",
+                                    error_code="server_stopping")
+            job=Job(command,cwd,user_desktop=user_desktop)
+            with JOBS_LOCK:
+                stopping=_JOB_STOPPING
+                JOBS[job.id]=job
+                _compact_job_locked(job)
+            if stopping:
+                try:
+                    job.stop()
+                    confirmed=job.proc.poll() is not None
+                except Exception:
+                    confirmed=False
+                return ToolOutcome(f"Background job {job.id} was interrupted by shutdown. Do not replay automatically.",
+                                   ok=False,error_code="server_stopping",retryable=False,
+                                   outcome_unknown=True,job_id=job.id,
+                                   execution_state="finished" if confirmed else "running_or_unknown")
+        finally:
+            _release_background_job()
+        track_job(job,_trk)
+        BUS.emit("job",job.info())
         time.sleep(1.5)
-        first = job.read(0, 4000)
-        return (f"Started background job {job.id}.\n{job.describe()}\n--- output so far ---\n"
-                f"{first['text'].rstrip() or '(no output yet)'}\n"
-                f"[next_offset={first['next']}] Use job_output(job_id=\"{job.id}\", offset={first['next']}) "
-                "for more output, job_kill to stop it.")
+        first=job.read(0,4000)
+        rc=job.proc.poll()
+        text=(f"Started background job {job.id}.\n{job.describe()}\n--- output so far ---\n"
+              f"{first['text'].rstrip() or '(no output yet)'}\n"
+              f"[next_offset={first['next']}] Use job_output(job_id=\"{job.id}\", offset={first['next']}) "
+              "for more output, job_kill to stop it.")
+        return ToolOutcome(text,ok=rc in (0,None),error_code="command_nonzero_exit" if rc not in (0,None) else None,
+                           execution_state="running" if rc is None else "finished",exit_code=rc,
+                           job_id=job.id,next_offset=first["next"])
     default_timeout = int(CFG.get("command_timeout") or 45)
     timeout = _int(args, "timeout_sec", default_timeout, 1, int(CFG.get("command_max_timeout") or 90))
     raw_output = _bool(args, "raw_output")
     _trk = CmdTrack(command, cwd)
     out = run_sync(command, cwd, timeout, user_desktop, raw_output=raw_output)
+    status = getattr(out, "status", None)
     m_rc = re.search(r" - exit code (-?\d+) - ", out[:2000])
-    _log_cmd(command, cwd, int(m_rc.group(1)) if m_rc else None)
-    return out + _trk.finish(int(m_rc.group(1)) if m_rc else None)
+    rc = status.get("exit_code") if isinstance(status, dict) else (int(m_rc.group(1)) if m_rc else None)
+    _log_cmd(command, cwd, rc)
+    text = str(out) + _trk.finish(rc)
+    if isinstance(status, dict):
+        return ToolOutcome(text, **status)
+    return text
 
 
 def _get_job(args: dict) -> Job | CompletedJob:
-    job_id = str(args.get("job_id") or "").strip()
+    job_id=str(args.get("job_id") or "").strip()
     with JOBS_LOCK:
-        job = JOBS.get(job_id)
+        job=JOBS.get(job_id)
         if job is not None:
-            job = _compact_job_locked(job)
-        known = ", ".join(JOBS) or "none"
-    if not job:
-        raise ToolError(f"Unknown job_id {job_id!r}. Known jobs: {known}")
-    return job
+            return _compact_job_locked(job)
+        known=", ".join(list(JOBS)[-30:]) or "none"
+    archived=_load_archived_job(job_id)
+    if archived is not None:
+        return archived
+    if re.fullmatch(r"job[1-9][0-9]{0,15}",job_id) and int(job_id[3:])<=Job.counter:
+        raise ToolError(f"Job {job_id} is no longer in the recent registry and an archived output cursor is unavailable. Its log may remain in local history.",
+                        error_code="job_expired")
+    raise ToolError(f"Unknown job_id {job_id!r}. Recent jobs: {known}",error_code="unknown_job")
 
 
 def tool_job_output(args: dict) -> str:
@@ -912,7 +1144,7 @@ def tool_job_output(args: dict) -> str:
             jobs = list(JOBS.values())
         if not jobs:
             return "No background jobs in this ncodex session."
-        return "Background jobs:\n" + "\n".join(j.describe() for j in jobs)
+        return "Recent background jobs (older completed jobs can be requested by ID until cursor metadata expires):\n" + "\n".join(j.describe() for j in jobs)
     job = _get_job(args)
     offset = _int(args, "offset", 0, 0)
     wait = _int(args, "wait_sec", 0, 0, 30)
@@ -926,8 +1158,16 @@ def tool_job_output(args: dict) -> str:
             pass
         time.sleep(0.3)
     out = job.read(offset, _out_limit())
-    return (f"{job.describe()}\n--- output from offset {offset} ---\n"
-            f"{out['text'].rstrip() or '(no new output)'}\n[next_offset={out['next']}]")
+    rc = job.poll()
+    text = (f"{job.describe()}\n--- output from offset {offset} ---\n"
+            f"{out['text'].rstrip() or '(no new output)'}\n[next_offset={out['next']}]"
+            + (f" More output available; continue at {out['next']}." if out.get("has_more") else ""))
+    return ToolOutcome(text, ok=rc in (0, None),
+                       error_code="command_nonzero_exit" if rc not in (0, None) else None,
+                       message="Background job running." if rc is None else f"Background job exited {rc}.",
+                       execution_state="running" if rc is None else "finished", exit_code=rc,
+                       job_id=job.id, next_offset=out["next"], total_bytes=out.get("total"),
+                       has_more=bool(out.get("has_more")))
 
 
 def tool_job_kill(args: dict) -> str:

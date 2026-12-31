@@ -16,42 +16,151 @@ def journal_path() -> Path:
     return changes_dir() / "journal.jsonl"
 
 
-class Change:
-    """Одна операция инструмента: бэкапы до изменения + запись в журнал."""
 
+def _append_journal(record):
+    changes_dir().mkdir(parents=True, exist_ok=True)
+    with open(journal_path(), "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+class Change:
+    """Recoverable intent log. Regular file writes are prepared and revision checked."""
     def __init__(self, tool: str, summary: str):
-        self.id = datetime.now().strftime("%m%d-%H%M%S-") + secrets.token_hex(2)
+        self.id = datetime.now().strftime("%m%d-%H%M%S-") + secrets.token_hex(8)
         self.tool = tool
         self.summary = summary
         self.items: list[dict] = []
         self.dir = changes_dir() / self.id
+        self.state = "prepared"
+        self._apply_order = 0
+
+    def _entry(self):
+        return {"id": self.id, "time": now_iso(), "tool": self.tool,
+                "summary": self.summary[:400], "items": self.items,
+                "transaction_state": self.state}
+
+    def _persist(self):
+        if self.items:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            atomic_write(str(self.dir / "pending.json"),
+                         json.dumps(self._entry(), ensure_ascii=False).encode("utf-8"))
+
+    def _applying(self, it):
+        self._apply_order += 1
+        it["apply_order"] = self._apply_order
+        it["state"] = "applying"
+        self._persist()
 
     def _slot(self, kind: str) -> str:
         self.dir.mkdir(parents=True, exist_ok=True)
         return str(self.dir / f"{len(self.items)}.{kind}")
 
-    def before_write(self, path: str) -> None:
-        if os.path.lexists(path):
-            if os.path.isdir(path) and not os.path.islink(path):
-                raise ToolError(f"{path} is a directory")
+    def before_write(self, path: str, expected=None) -> dict:
+        _recheck_mutation(path)
+        current = _revision(path)
+        if expected is not None:
+            _expect_revision(path, expected)
+        slot = None
+        if current != "missing":
             slot = self._slot("bak")
             shutil.copy2(path, slot)
-            self.items.append({"op": "write", "path": path, "backup": slot})
-        else:
-            self.items.append({"op": "write", "path": path, "backup": None})
+            if sha256_file(slot) != current:
+                raise ToolError(f"File changed during backup: {path}", error_code="revision_conflict", retryable=True)
+        it = {"op": "write", "path": path, "backup": slot, "before": current, "state": "prepared"}
+        self.items.append(it)
+        self._persist()
+        return it
+
+    def write_prepared(self, it: dict, data: bytes, like=None) -> None:
+        path = it["path"]
+        _recheck_mutation(path)
+        _expect_revision(path, it["before"])
+        it["after"] = hashlib.sha256(data).hexdigest()
+        self._applying(it)
+        _recheck_mutation(path)
+        _expect_revision(path, it["before"])
+        def verify():
+            _recheck_mutation(path)
+            _expect_revision(path,it["before"])
+        atomic_write(path, data, like=like, verify=verify)
+        it["state"] = "applied"
+        self._persist()
+
+    def prepare_delete_file(self, path, expected=None):
+        _recheck_mutation(path)
+        revision = _revision(path)
+        _expect_revision(path,expected)
+        if expected is not None and revision != expected:
+            raise ToolError(f"File changed before deletion: {path}", error_code="revision_conflict", retryable=True)
+        if revision == "missing":
+            raise ToolError(f"File not found: {path}")
+        slot = self._slot("trash")
+        shutil.copy2(path, slot)
+        if sha256_file(slot) != revision:
+            raise ToolError(f"File changed during backup: {path}", error_code="revision_conflict", retryable=True)
+        it = {"op": "delete", "path": path, "trash": slot, "before": revision, "state": "prepared",
+              "backup_copy": True}
+        self.items.append(it)
+        self._persist()
+        return it
+
+    def delete_prepared(self, it):
+        path = it["path"]
+        _recheck_mutation(path)
+        _expect_revision(path, it["before"])
+        self._applying(it)
+        _recheck_mutation(path)
+        _expect_revision(path, it["before"])
+        os.unlink(path)
+        it["state"] = "applied"
+        self._persist()
 
     def delete(self, path: str) -> None:
+        _recheck_mutation(path)
+        if os.path.isfile(path):
+            self.delete_prepared(self.prepare_delete_file(path))
+            return
+        _refuse_protected_inside(path)
+        _check_tree_no_reparse(path)
         slot = self._slot("trash")
+        it = {"op": "delete", "path": path, "trash": slot, "state": "applying"}
+        self.items.append(it)
+        self._applying(it)
+        _recheck_mutation(path)
+        _refuse_protected_inside(path)
         shutil.move(path, slot)
-        self.items.append({"op": "delete", "path": path, "trash": slot})
+        it["state"] = "applied"
+        self._persist()
 
     def move(self, src: str, dst: str) -> None:
-        backup = None
-        if os.path.lexists(dst):
-            backup = self._slot("trash")
+        _recheck_mutation(src)
+        _recheck_mutation(dst)
+        _refuse_protected_inside(src)
+        _refuse_protected_inside(dst)
+        _check_tree_no_reparse(src)
+        _check_tree_no_reparse(dst)
+        backup = self._slot("trash") if os.path.lexists(dst) else None
+        it = {"op": "move", "src": src, "dst": dst, "dst_backup": backup, "state": "applying"}
+        self.items.append(it)
+        self._applying(it)
+        if backup:
+            _recheck_mutation(dst)
             shutil.move(dst, backup)
+            it["dst_saved"] = True
+            self._persist()
+        _recheck_mutation(src)
+        _recheck_mutation(dst)
+        if os.path.lexists(dst):
+            raise ToolError(f"Move destination appeared concurrently: {dst}", error_code="revision_conflict")
         shutil.move(src, dst)
-        self.items.append({"op": "move", "src": src, "dst": dst, "dst_backup": backup})
+        it["state"] = "applied"
+        if os.path.isfile(dst):
+            it["after"] = _revision(dst)
+        else:
+            it["after_stat"] = list(_path_stamp(dst))
+        self._persist()
 
     def mkdir(self, path: str) -> None:
         missing = []
@@ -63,46 +172,124 @@ class Change:
                 break
             p = parent
         for d in reversed(missing):
+            _recheck_mutation(d)
+            it = {"op": "mkdir", "path": d, "state": "applying"}
+            self.items.append(it)
+            self._applying(it)
+            _recheck_mutation(d)
             os.mkdir(d)
-            self.items.append({"op": "mkdir", "path": d})
+            it["state"] = "applied"
+            self._persist()
 
     def commit(self) -> None:
         if not self.items:
             return
-        for it in self.items:
-            if it["op"] == "write" and os.path.isfile(it["path"]):
-                try:
-                    it["after"] = sha256_file(it["path"])
-                except OSError:
-                    pass
-        entry = {"id": self.id, "time": now_iso(), "tool": self.tool,
-                 "summary": self.summary[:400], "items": self.items}
-        changes_dir().mkdir(parents=True, exist_ok=True)
-        with open(journal_path(), "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        self.state = "committed"
+        self.items.sort(key=lambda item:item.get("apply_order",0))
+        self._persist()
+        _append_journal(self._entry())
+        # Completed records are authoritative; leftover intents after a crash are harmless.
+        try:
+            (self.dir / "pending.json").unlink(missing_ok=True)
+        except OSError:
+            pass
         BUS.emit("change", {"id": self.id})
+
+    def abort(self, error):
+        """Revert confirmed mutations in reverse order; never guess after an uncertain I/O."""
+        failures = []
+        for it in sorted(self.items,key=lambda item:item.get("apply_order",0),reverse=True):
+            try:
+                if it["state"] == "prepared":
+                    continue
+                if it["state"] == "applying":
+                    # Atomic file replacement/delete can be classified from the revision.
+                    if it["op"] == "write":
+                        _recheck_mutation(it["path"])
+                        rev = _revision(it["path"])
+                        if rev == it.get("before"):
+                            it["state"] = "reverted"
+                            continue
+                        if rev != it.get("after"):
+                            raise OSError("file changed concurrently; cannot determine outcome")
+                    elif it["op"] == "delete" and it.get("backup_copy"):
+                        _recheck_mutation(it["path"])
+                        rev = _revision(it["path"])
+                        if rev == it["before"]:
+                            it["state"] = "reverted"
+                            continue
+                        if rev != "missing":
+                            raise OSError("delete outcome is uncertain")
+                    elif it["op"] == "mkdir" and not os.path.lexists(it["path"]):
+                        it["state"] = "reverted"
+                        continue
+                    elif it["op"] == "move" and it.get("dst_saved") and os.path.lexists(it["src"]) and not os.path.lexists(it["dst"]):
+                        _recheck_mutation(it["dst"])
+                        shutil.move(it["dst_backup"], it["dst"])
+                        it["state"] = "reverted"
+                        continue
+                    else:
+                        raise OSError("operation outcome uncertain")
+                for key in ("path", "src", "dst"):
+                    if it.get(key):
+                        _recheck_mutation(it[key])
+                _undo_one(it, self.dir, False)
+                it["state"] = "reverted"
+            except Exception as exc:
+                it["state"] = "rollback_failed"
+                failures.append(f"{it.get('path') or it.get('dst')}: {exc}")
+        self.state = "rollback_failed" if failures else "rolled_back"
+        try:
+            self._persist()
+            _append_journal(self._entry())
+            if not failures:
+                (self.dir / "pending.json").unlink(missing_ok=True)
+        except OSError as exc:
+            failures.append(f"Could not record rollback: {exc}")
+        cause = getattr(error,"status",{}).get("error_code")
+        code = "rollback_failed" if failures else "transaction_rolled_back"
+        msg = f"{error}. " + ("Rollback incomplete: " + "; ".join(failures) if failures else "All applied steps rolled back.")
+        return ToolOutcome(msg, ok=False, error_code=code, retryable=not failures,
+                           outcome_unknown=bool(failures), result_id=self.id,
+                           transaction_state=code, cause_error_code=cause)
 
 
 def load_journal() -> list[dict]:
-    entries, undone = [], set()
+    entries, undone, progress = [], set(), {}
     try:
         with open(journal_path(), encoding="utf-8") as f:
             for line in f:
-                line = line.strip()
-                if not line:
-                    continue
                 try:
                     e = json.loads(line)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, ValueError):
                     continue
-                if "undo" in e:
+                if "undo_step" in e:
+                    progress.setdefault(e["undo_step"], {})[str(e["index"])] = e.get("status", "unknown")
+                elif "undo" in e:
                     undone.add(e["undo"])
-                else:
+                elif isinstance(e, dict) and e.get("id"):
                     entries.append(e)
     except FileNotFoundError:
         pass
+    seen = {e.get("id") for e in entries}
+    # Crash between intent and journal commit: expose it, do not silently replay.
+    if changes_dir().is_dir():
+        for pending in changes_dir().glob("*/pending.json"):
+            if pending.parent.name in seen:
+                continue
+            try:
+                e = json.loads(pending.read_text(encoding="utf-8"))
+                if e.get("id") == pending.parent.name:
+                    e["transaction_state"] = "interrupted"
+                    entries.append(e)
+            except (OSError, ValueError):
+                pass
     for e in entries:
-        e["undone"] = e.get("id") in undone
+        cid = e.get("id")
+        e["undone"] = cid in undone or e.get("transaction_state") == "rolled_back"
+        e["undo_progress"] = progress.get(cid, {})
+        e["undo_status"] = ("undone" if e["undone"] else "partial" if e["undo_progress"] else
+                            "recovery_required" if e.get("transaction_state") in ("interrupted", "rollback_failed") else "pending")
     return entries
 
 
@@ -115,33 +302,173 @@ def prune_changes(days: int) -> None:
         if not jp.exists():
             return
         keep, drop = [], set()
+        records = []
         for line in jp.read_text(encoding="utf-8").splitlines():
             try:
                 e = json.loads(line)
+                if isinstance(e,dict): records.append((e,line))
             except json.JSONDecodeError:
                 continue
+        final = {e.get("undo") for e,_ in records if "undo" in e}
+        partial = {e.get("undo_step") for e,_ in records if "undo_step" in e} - final
+        for e,line in records:
             try:
                 ts = datetime.fromisoformat(e.get("time", "")).timestamp()
             except (TypeError, ValueError):
                 ts = time.time()
-            if "undo" not in e and ts < cutoff:
+            if "undo" not in e and "undo_step" not in e and ts < cutoff and e.get("id") not in partial and e.get("transaction_state") not in ("interrupted", "rollback_failed"):
                 drop.add(e.get("id"))
                 continue
             keep.append((e, line))
         if not drop:
             return
-        lines = [ln for e, ln in keep if e.get("undo") not in drop]
+        lines = [ln for e,ln in keep if e.get("undo") not in drop and e.get("undo_step") not in drop]
+        atomic_write(str(jp), "".join(ln+"\n" for ln in lines).encode("utf-8"))
         for cid in drop:
-            if isinstance(cid, str) and re.fullmatch(r"[0-9]{4}-[0-9]{6}-[0-9a-f]{4}", cid):
-                shutil.rmtree(changes_dir() / cid, ignore_errors=True)
-        tmp = jp.with_suffix(".tmp")
-        tmp.write_text("".join(ln + "\n" for ln in lines), encoding="utf-8")
-        os.replace(tmp, jp)
+            if isinstance(cid,str) and re.fullmatch(r"[0-9]{4}-[0-9]{6}-[0-9a-f]{4,16}",cid):
+                shutil.rmtree(changes_dir()/cid,ignore_errors=True)
 
 
 def _move_aside(path: str, change_dir: Path) -> None:
     change_dir.mkdir(parents=True, exist_ok=True)
     shutil.move(path, str(change_dir / f"conflict-{secrets.token_hex(3)}-{os.path.basename(path)}"))
+
+
+
+def _path_stamp(path):
+    st = os.lstat(path)
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _item_paths(it):
+    if it.get("op") in ("write", "delete", "move", "mkdir", "created"):
+        return [it[k] for k in ("path", "src", "dst") if it.get(k)]
+    return []
+
+
+def _undo_conflicts(it):
+    op = it.get("op")
+    if op == "write":
+        path = it["path"]
+        if it.get("after") and (not os.path.isfile(path) or _revision(path) != it["after"]):
+            return f"{path} was modified after this change"
+        if it.get("backup") and not os.path.exists(it["backup"]):
+            return f"backup of {path} is missing"
+    elif op == "delete":
+        if os.path.lexists(it["path"]):
+            return f"{it['path']} exists again"
+        if not os.path.lexists(it["trash"]):
+            return f"trash copy of {it['path']} is missing"
+    elif op == "move":
+        if not os.path.lexists(it["dst"]):
+            return f"{it['dst']} no longer exists"
+        if os.path.lexists(it["src"]):
+            return f"{it['src']} exists again"
+        if it.get("after") and (not os.path.isfile(it["dst"]) or _revision(it["dst"]) != it["after"]):
+            return f"{it['dst']} was modified after this change"
+        if it.get("after_stat") and list(_path_stamp(it["dst"])) != it["after_stat"]:
+            return f"{it['dst']} changed after this move"
+        if it.get("dst_backup") and not os.path.lexists(it["dst_backup"]):
+            return f"backup of destination {it['dst']} is missing"
+    elif op == "created" and os.path.lexists(it["path"]) and not it.get("dir"):
+        st = os.lstat(it["path"])
+        if st.st_size != it.get("size", st.st_size) or st.st_mtime_ns != it.get("mtime", st.st_mtime_ns):
+            return f"{it['path']} changed after the command"
+    return None
+
+
+def _undo_one(it, cdir, force, guard=None, move_back_done=False, on_move_back=None):
+    op = it.get("op")
+    paths = _item_paths(it)
+    for p in paths:
+        _reject_reparse(p)
+    if guard:
+        guard(paths)
+    conflict = _undo_conflicts(it) if not move_back_done else None
+    if conflict and not force:
+        raise ToolError("Cannot undo safely: " + conflict + ". Re-run with force=true only after reviewing.",
+                        error_code="revision_conflict", retryable=True)
+    if op == "write":
+        path = it["path"]
+        if it.get("after") and os.path.isfile(path) and _revision(path) != it["after"]:
+            cdir.mkdir(parents=True, exist_ok=True)
+            kept = cdir / f"newer-{secrets.token_hex(3)}-{os.path.basename(path)}"
+            shutil.copy2(path, kept)
+        if it.get("backup"):
+            if not os.path.exists(it["backup"]):
+                raise OSError(f"Missing backup of {path}")
+            _reject_reparse(path)
+            if guard:
+                guard([path])
+            restore_copy(it["backup"], path)
+            return f"restored {path}"
+        if os.path.lexists(path):
+            if not os.path.isfile(path):
+                raise OSError(f"Not a regular file: {path}")
+            os.remove(path)
+        return f"removed {path}"
+    if op == "delete":
+        path = it["path"]
+        if not os.path.lexists(it["trash"]):
+            raise OSError(f"Missing trash copy of {path}")
+        if os.path.lexists(path):
+            if not force:
+                raise OSError(f"{path} exists again")
+            if guard:
+                _refuse_protected_inside(path)
+            _move_aside(path, cdir)
+        if it.get("backup_copy"):
+            restore_copy(it["trash"], path)
+        else:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            shutil.move(it["trash"], path)
+        return f"restored {path}"
+    if op == "move":
+        if not move_back_done:
+            if not os.path.lexists(it["dst"]):
+                raise OSError(f"Missing moved item {it['dst']}")
+            if guard:
+                _refuse_protected_inside(it["dst"])
+                _check_tree_no_reparse(it["dst"])
+            if os.path.lexists(it["src"]):
+                if not force:
+                    raise OSError(f"{it['src']} exists again")
+                if guard:
+                    _refuse_protected_inside(it["src"])
+                _move_aside(it["src"], cdir)
+            shutil.move(it["dst"], it["src"])
+            if on_move_back:
+                on_move_back()
+        if it.get("dst_backup"):
+            if os.path.lexists(it["dst"]):
+                raise OSError(f"{it['dst']} now exists; not overwriting during retry")
+            if not os.path.lexists(it["dst_backup"]):
+                raise OSError(f"Missing moved destination backup {it['dst']}")
+            shutil.move(it["dst_backup"], it["dst"])
+        return f"moved back {it['dst']} -> {it['src']}"
+    if op == "mkdir":
+        try:
+            os.rmdir(it["path"])
+        except FileNotFoundError:
+            pass
+        return f"removed empty folder {it['path']}"
+    if op == "created":
+        if os.path.lexists(it["path"]):
+            if guard:
+                _refuse_protected_inside(it["path"])
+                _check_tree_no_reparse(it["path"])
+            dest = _trash_created(it["path"], cdir)
+            return f"moved {it['path']} to ncodex trash ({dest})"
+        return f"{it['path']} already absent"
+    if op == "package":
+        out = _undo_package(it)
+        if not getattr(out, "status", {}).get("ok", False):
+            raise ToolError(str(out), error_code="package_undo_failed",
+                            outcome_unknown=getattr(out,"status",{}).get("outcome_unknown",False))
+        return str(out)
+    if op == "gone":
+        raise OSError(f"Cannot bring back {it['path']} (the command deleted it without a backup)")
+    raise OSError(f"Unknown undo operation {op}")
 
 
 def undo_change(change_id: str | None, force: bool, guard=None) -> str:
@@ -151,7 +478,7 @@ def undo_change(change_id: str | None, force: bool, guard=None) -> str:
             match = [e for e in entries if e.get("id") == change_id]
             if not match:
                 raise ToolError(f"Unknown change id: {change_id}. Use list_changes.")
-            entry = match[0]
+            entry = match[-1]
             if entry["undone"]:
                 raise ToolError(f"Change {change_id} was already undone.")
         else:
@@ -159,99 +486,62 @@ def undo_change(change_id: str | None, force: bool, guard=None) -> str:
             if not pending:
                 raise ToolError("Nothing to undo.")
             entry = pending[-1]
+        cid = entry["id"]
+        if entry.get("transaction_state") in ("interrupted", "rollback_failed"):
+            raise ToolError(f"Change {cid} requires manual reconciliation of the transaction journal. Do not replay automatically.",
+                            error_code="recovery_required", outcome_unknown=True, result_id=cid)
         items = entry.get("items") or []
-        if guard:
-            guard([it[k] for it in items if it.get("op") in ("write", "delete", "move", "mkdir")
-                   for k in ("path", "src", "dst") if it.get(k)])
-        problems = []
-        for it in items:
-            op = it.get("op")
-            if op == "write":
-                p = it["path"]
-                if it.get("after"):
-                    if not os.path.isfile(p) or sha256_file(p) != it["after"]:
-                        problems.append(f"{p} was modified after this change")
-                if it.get("backup") and not os.path.exists(it["backup"]):
-                    problems.append(f"backup of {p} is missing")
-            elif op == "delete":
-                if os.path.lexists(it["path"]):
-                    problems.append(f"{it['path']} exists again")
-                if not os.path.lexists(it["trash"]):
-                    problems.append(f"trash copy of {it['path']} is missing")
-            elif op == "move":
-                if not os.path.lexists(it["dst"]):
-                    problems.append(f"{it['dst']} no longer exists")
-                if os.path.lexists(it["src"]):
-                    problems.append(f"{it['src']} exists again")
-        if problems and not force:
-            raise ToolError("Cannot undo safely:\n- " + "\n- ".join(problems)
-                            + "\nNothing was changed. Re-run with force=true to overwrite anyway.")
-        cdir = changes_dir() / entry["id"]
-        done = []
-        for it in reversed(items):
-            op = it.get("op")
+        progress = dict(entry.get("undo_progress") or {})
+        indexes = [i for i in range(len(items)) if progress.get(str(i)) != "done"]
+        if any(progress.get(str(i)) in ("started", "unknown") for i in indexes):
+            raise ToolError("An earlier undo was interrupted with unknown outcome. Review the journal before retrying.",
+                            error_code="recovery_required", outcome_unknown=True, result_id=cid)
+        # Preflight all remaining steps; preserve successful reversals from an earlier attempt.
+        for i in indexes:
+            it = items[i]
+            if guard:
+                guard(_item_paths(it))
+            for p in _item_paths(it):
+                _reject_reparse(p)
+            conflict = _undo_conflicts(it) if progress.get(str(i)) != "move_back_done" else None
+            if conflict and not force:
+                raise ToolError("Cannot undo safely: " + conflict + ". Nothing was changed. Re-run with force=true only after review.",
+                                error_code="revision_conflict", retryable=True, result_id=cid)
+        cdir = changes_dir() / cid
+        done, failed = [], []
+        def step(i,status):
+            _append_journal({"undo_step":cid,"index":i,"status":status,"time":now_iso()})
+            progress[str(i)] = status
+        for i in reversed(indexes):
+            it = items[i]
+            moved = progress.get(str(i)) == "move_back_done"
             try:
-                if op == "write":
-                    p = it["path"]
-                    if (it.get("after") and os.path.isfile(p) and not os.path.islink(p)
-                            and sha256_file(p) != it["after"]):
-                        cdir.mkdir(parents=True, exist_ok=True)
-                        kept = cdir / f"newer-{secrets.token_hex(3)}-{os.path.basename(p)}"
-                        shutil.copy2(p, kept)
-                        done.append(f"kept the newer version of {p} as {kept}")
-                    if it.get("backup"):
-                        if os.path.exists(it["backup"]):
-                            restore_copy(it["backup"], p)
-                            done.append(f"restored {p}")
-                    elif os.path.isfile(p) or os.path.islink(p):
-                        os.remove(p)
-                        done.append(f"removed {p}")
-                elif op == "delete":
-                    p = it["path"]
-                    if os.path.lexists(it["trash"]):
-                        if os.path.lexists(p):
-                            _move_aside(p, cdir)
-                        os.makedirs(os.path.dirname(p), exist_ok=True)
-                        shutil.move(it["trash"], p)
-                        done.append(f"restored {p}")
-                elif op == "move":
-                    if os.path.lexists(it["dst"]):
-                        if os.path.lexists(it["src"]):
-                            _move_aside(it["src"], cdir)
-                        shutil.move(it["dst"], it["src"])
-                        done.append(f"moved back {it['dst']} -> {it['src']}")
-                    if it.get("dst_backup") and os.path.lexists(it["dst_backup"]):
-                        shutil.move(it["dst_backup"], it["dst"])
-                        done.append(f"restored {it['dst']}")
-                elif op == "mkdir":
-                    try:
-                        os.rmdir(it["path"])
-                        done.append(f"removed empty folder {it['path']}")
-                    except OSError:
-                        pass
-                elif op == "created":
-                    p = it["path"]
-                    if os.path.lexists(p):
-                        dest = _trash_created(p, cdir)
-                        done.append(f"moved {p} to ncodex trash ({dest})")
-                elif op == "package":
-                    done.append(_undo_package(it))
-                elif op == "gone":
-                    done.append(f"cannot bring back {it['path']} (the command deleted it, ncodex had no copy)")
-            except OSError as ex:
-                done.append(f"FAILED to revert {op} {it.get('path') or it.get('src')}: {ex}")
-        with open(journal_path(), "a", encoding="utf-8") as f:
-            f.write(json.dumps({"undo": entry["id"], "time": now_iso()}) + "\n")
-        BUS.emit("change", {"id": entry["id"], "undone": True})
-        return f"Undid change {entry['id']} ({entry.get('summary', '')}):\n" + ("\n".join(done) or "(nothing to do)")
+                if not moved:
+                    step(i,"started")
+                detail = _undo_one(it, cdir, force, guard, moved,
+                                   lambda: step(i,"move_back_done"))
+                step(i,"done")
+                done.append(detail)
+            except (OSError, ToolError) as ex:
+                status = getattr(ex, "status", {})
+                # File replacement is atomic; a failed operation can retry only after
+                # fresh preflight. Non-atomic moves/packages can have unknown results.
+                mark = "move_back_done" if progress.get(str(i)) == "move_back_done" else (
+                    "unknown" if status.get("outcome_unknown") or it.get("op") in ("move","package") else "failed")
+                step(i,mark)
+                failed.append(f"FAILED to revert {it.get('op')} {it.get('path') or it.get('src')}: {ex}")
+        if failed:
+            BUS.emit("change", {"id":cid,"undone":False,"undo_status":"partial"})
+            unknown = "unknown" in progress.values()
+            return ToolOutcome(f"Partially undid change {cid}:\n" + "\n".join(done + failed),
+                               ok=False, error_code="partial_undo", retryable=not unknown,
+                               outcome_unknown=unknown, result_id=cid, undo_progress=progress)
+        _append_journal({"undo":cid,"time":now_iso()})
+        BUS.emit("change", {"id":cid,"undone":True})
+        return ToolOutcome(f"Undid change {cid} ({entry.get('summary', '')}):\n" + ("\n".join(done) or "(nothing to do)"),
+                           result_id=cid, undo_progress=progress)
 
 
-
-# ───────────────────────────── откат работы команд ─────────────────────────────
-# Перед командой ncodex запоминает списки папок (только папки, с кэшем по mtime), после — сравнивает:
-# всё новое в отслеживаемых папках (скачанное, распакованное, установленное в ~/Applications …) попадает
-# в журнал изменений; при откате уходит в корзину ncodex. Пакеты pip/npm/pipx/cargo/flatpak/winget/scoop
-# откатываются удалением, pacman/apt/choco/snap (нужны права администратора) — показываются пользователю.
 TRACK_LOCK = threading.Lock()
 DIRIDX: dict = {}
 TRACK_MAX_DIRS = 80000
@@ -604,19 +894,22 @@ def _trash_created(p: str, cdir: Path) -> str:
 def _undo_package(it: dict) -> str:
     cmd = it.get("undo_cmd") or ""
     what = it.get("path") or "package"
+    def failed(message, unknown=False):
+        return ToolOutcome(message, ok=False, error_code="package_undo_failed", outcome_unknown=unknown)
     if not cmd:
-        return f"{what}: no uninstall command known"
+        return failed(f"{what}: no uninstall command known")
     if it.get("root"):
-        return f"{what}: needs administrator rights - run it yourself: {cmd}"
+        return failed(f"{what}: administrator rights needed; uninstall manually: {cmd}")
     if command_mode() == "off":
-        return f"{what}: shell commands are off - run it yourself: {cmd}"
+        return failed(f"{what}: shell commands are off")
     try:
         r = run_sync(cmd, str(HOME), 300)
-    except Exception as e:  # noqa: BLE001
-        return f"FAILED to uninstall {what} ({cmd}): {e}"
-    lines = r.split("\n")
-    status = lines[1] if len(lines) > 1 else r
-    return f"uninstalled {what}: {cmd} {status}"
+    except Exception as e:
+        return failed(f"FAILED to uninstall {what}: {e}", True)
+    outcome = getattr(r, "status", {})
+    if not outcome.get("ok", False):
+        return failed(f"Could not verify uninstall of {what}: {r}", outcome.get("outcome_unknown", not bool(outcome)))
+    return ToolOutcome(f"uninstalled {what}: {r}")
 
 
 def _since_cutoff(since):
@@ -691,14 +984,24 @@ def undo_all(since=None, force: bool = False, guard=None, stop_jobs: bool = True
     ok = skipped = 0
     for e in reversed(es):
         try:
-            out.append(undo_change(e["id"], force, guard))
-            ok += 1
+            result = undo_change(e["id"], force, guard)
+            if getattr(result,"status",{}).get("ok",True):
+                out.append(str(result))
+                ok += 1
+            else:
+                out.append("SKIPPED/PARTIAL " + str(result))
+                skipped += 1
+                break
         except ToolError as ex:
             out.append(f"SKIPPED {e['id']} ({e.get('summary', '')[:120]}): {ex}")
             skipped += 1
+            break
+    not_processed = max(0,len(es)-ok-skipped)
     head = f"Rolled back {ok} of {len(es)} changes" + (
-        f", {skipped} skipped (files changed since - repeat with force=true to revert them anyway)" if skipped else "")
-    return head + ".\n\n" + "\n\n".join(out)
+        f", {skipped} skipped or partial; inspect the per-change result before retrying" if skipped else "")
+    return ToolOutcome(head + (f", {not_processed} not attempted" if not_processed else "") + ".\n\n" + "\n\n".join(out), ok=not skipped and not not_processed,
+                       error_code="partial_undo" if skipped else None, retryable=False,
+                       changes_undone=ok, changes_skipped=skipped, changes_not_attempted=not_processed)
 
 
 def tool_undo_all(args: dict) -> str:

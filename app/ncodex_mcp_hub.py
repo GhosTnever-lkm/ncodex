@@ -260,6 +260,14 @@ class _StdioMcpClient:
                         msg = json.loads(line)
                     except ValueError:
                         continue
+                    if not isinstance(msg, dict):
+                        continue
+                    if msg.get("method") == "notifications/tools/list_changed":
+                        self._tools_cache = None
+                        # Invalidate both schema-cache layers, without acquiring a lock
+                        # which may be held by a UI restart waiting for this client.
+                        _SERVER_EPOCH[self.server_id] = _SERVER_EPOCH.get(self.server_id, 0) + 1
+                        continue
                     if msg.get("id") == target_id:
                         result.append(msg)
                         return
@@ -359,18 +367,49 @@ class _StdioMcpClient:
             for attempt in range(2):
                 try:
                     self._ensure_started_unlocked()
-                    req_id = self._next_id
-                    self._next_id += 1
-                    self._send_unlocked({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "method": "tools/list",
-                        "params": {},
-                    })
-                    resp = self._recv_for_id_unlocked(req_id, timeout=60.0)
-                    if "error" in resp:
-                        raise RuntimeError(str(resp["error"]))
-                    tools = (resp.get("result") or {}).get("tools") or []
+                    tools: list[dict] = []
+                    cursor = None
+                    seen = set()
+                    names = set()
+                    schema_bytes = 0
+                    deadline = time.monotonic() + 60.0
+                    for _ in range(100):
+                        req_id = self._next_id
+                        self._next_id += 1
+                        self._send_unlocked({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "method": "tools/list",
+                            "params": {"cursor": cursor} if cursor is not None else {},
+                        })
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("MCP tools/list catalogue deadline exceeded")
+                        resp = self._recv_for_id_unlocked(req_id, timeout=remaining)
+                        if "error" in resp:
+                            raise RuntimeError(str(resp["error"])[:800])
+                        result = resp.get("result") or {}
+                        page = result.get("tools") or []
+                        if not isinstance(page, list):
+                            raise RuntimeError("Invalid MCP tools/list page")
+                        for item in page:
+                            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                                raise RuntimeError("Invalid MCP tool declaration")
+                            if item["name"] in names:
+                                raise RuntimeError("Duplicate MCP tool name across catalogue pages")
+                            names.add(item["name"])
+                            schema_bytes += len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+                            tools.append(item)
+                            if len(tools) > 10000 or schema_bytes > 4 * 1024 * 1024:
+                                raise RuntimeError("MCP tool catalogue exceeds safe size limit")
+                        cursor = result.get("nextCursor")
+                        if cursor is None:
+                            break
+                        if not isinstance(cursor, str) or cursor in seen:
+                            raise RuntimeError("MCP tools/list returned an invalid or repeated cursor")
+                        seen.add(cursor)
+                    else:
+                        raise RuntimeError("MCP tools/list catalogue exceeds 100 pages")
                     self._tools_cache = tools
                     self._arm_idle_unlocked()
                     return tools
@@ -390,13 +429,15 @@ class _StdioMcpClient:
                     self._ensure_started_unlocked()
                     req_id = self._next_id
                     self._next_id += 1
+                    # Once a send is attempted, the child may have executed it.
+                    # A write/flush exception cannot prove that no bytes arrived.
+                    sent = True
                     self._send_unlocked({
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "method": "tools/call",
                         "params": {"name": tool_name, "arguments": arguments or {}},
                     })
-                    sent = True
                     resp = self._recv_for_id_unlocked(req_id, timeout=90.0)
                     if "error" in resp:
                         err = resp["error"]
@@ -407,6 +448,7 @@ class _StdioMcpClient:
                     is_error = bool(result.get("isError", False))
                     texts: list[str] = []
                     images: list[tuple[str, bytes]] = []
+                    linked_resources: list[dict] = []
                     for block in result.get("content") or []:
                         if not isinstance(block, dict):
                             continue
@@ -421,10 +463,22 @@ class _StdioMcpClient:
                                 pass
                         elif btype == "resource" and isinstance(block.get("resource"), dict):
                             r = block["resource"]
-                            if r.get("text"):
+                            if r.get("text") is not None:
                                 texts.append(str(r["text"]))
+                            elif r.get("uri"):
+                                linked_resources.append({k:r[k] for k in ("uri","mimeType") if k in r})
+                        elif btype == "resource_link" and block.get("uri"):
+                            # A reference is evidence, not permission to fetch its target.
+                            linked_resources.append({k:block[k] for k in ("uri","name","title","mimeType","size") if k in block})
+                    structured = result.get("structuredContent")
+                    if structured is not None:
+                        encoded = json.dumps(structured, ensure_ascii=False, separators=(",", ":"))
+                        if encoded not in texts:
+                            texts.append("Structured content: " + encoded)
+                    if linked_resources:
+                        texts.append("Resource links (not fetched): " + json.dumps(linked_resources, ensure_ascii=False, separators=(",", ":")))
                     self._arm_idle_unlocked()
-                    return "\n".join(texts).strip() or "(empty response)", images, is_error
+                    return "\n".join(texts).strip() or ("(image result)" if images else "(empty response)"), images, is_error
                 except TimeoutError:
                     # Не повторяем зависший вызов: он мог уже изменить внешнее состояние (GitHub/Blender/Unity)
                     raise

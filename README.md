@@ -129,9 +129,19 @@ For the complete configuration and vulnerability reporting guidance, see [Settin
 
 ## Testing and current reliability work
 
+**2.3.0 development candidate (not yet released).** This branch adds conflict-aware
+file transactions, truthful operation recovery, durable message acknowledgements,
+bounded project indexing, compact results and resource limits. See
+[Smart Context](docs/SMART_CONTEXT.md), [compact protocol](docs/COMPACT_PROTOCOL.md),
+[transport recovery](docs/TRANSPORT_RECOVERY.md) and
+[regression provenance](docs/UPSTREAM_TEST_PROVENANCE.md). Downloads still refer to
+the latest published release. A native clean-machine installer run and real
+provider interoperability remain to be verified; the source tests do not replace them.
+
+
 This source update integrates Windows input, scheduling, timeout, session counter, file search, API-worker status and relay lifecycle improvements.
 
-The integrated regression suite passed **70/70 checks** on Windows 11 and in a separate cloud environment, including 1,000 seeded session-counter sequences. A live Notepad test also verified a physical-key batch by saving and independently reading the exact 16-character test string. These are scoped results, not a guarantee of performance or availability in every application.
+The earlier 2.2.x integrated regression suite passed **70/70 checks** on Windows 11 and in a separate cloud environment, including 1,000 seeded session-counter sequences. A live Notepad test also verified a physical-key batch by saving and independently reading the exact 16-character test string. These are scoped results, not a guarantee of performance or availability in every application.
 
 **Known limitation:** rapid Unicode packet input can repeat or drop characters in some Windows applications. Verify actual text before sending a command. The physical-key mode works with supported target keyboard layouts; use a different supported input method when necessary. The remote hosted relay must be deployed separately for its server-side fixes to take effect.
 

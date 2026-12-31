@@ -1,0 +1,13 @@
+# Transport recovery and opt-in failover
+
+The 2.3.0 correction candidate adds private durable recovery under STATE_DIR/transport-recovery. Workspace file and index tools cannot access that internal directory. On Windows the state is encrypted for the current Windows account via DPAPI; POSIX storage uses owner-only modes. Recovery stores scoped owner and receipt metadata and addressed inbox/ACK state, not the raw bearer/session IDs, command arguments, or full tool-result bodies.
+
+Keep the original server-issued Mcp-Session-Id on reconnect. Operation reservations must be made before an effectful call. The server durably marks a receipt as running before execution. Duplicate or previously completed operations are not rerun; a process crash with a running/uncertain receipt yields unknown status and does not authorize a second effectful attempt. An unavailable recovery store fails closed for that mechanism. Receipt lifetime and inbox TTL are bounded; an explicit DELETE, token rotation or new initialize is not the same durable session. Resume reads only when safe. Do not repeat mutations with unknown outcome.
+
+Tool-schema revision changes wake an authenticated, issued-session GET subscription using Accept: text/event-stream; there is a bounded 18-second GET/reconnect window. JSON-only clients continue through the existing POST metadata fallback; SSE-capable POST clients can receive the revision notification with their response. No user inbox/source content is sent via the GET schema notification.
+
+## Configured fallback only
+
+Default `tunnel_fallbacks: []` means no automatic provider switch. Advanced users may explicitly configure ordered stable fallback provider names: `relay`, `ngrok`, `cloudflared-token`. Each must already have its corresponding required stable endpoint/credentials configured. Ephemeral quick cloudflared and none are not automatically selected as fallback targets. Failover never silently invents or exposes a new endpoint, never replays an unknown mutation, and is stopped by active/uncertain operation guards. Client configuration does not magically follow a different URL; keep the original issued session identity only as appropriate for the same authorized connection. Provider diagnostics are bounded and secret-sanitized.
+
+Unresolved effectful operations conservatively prevent automatic endpoint changes even if a receipt expires. Manual actions require human reconciliation and must still respect active-call safety. Check the actual endpoint after a switch. Synthetic three-process restart/ACK, crash uncertainty and mock failover checks prove these local mechanisms; production relay/ngrok/cloudflared interoperability is not tested by these fixtures. No live provider was contacted during staged validation.

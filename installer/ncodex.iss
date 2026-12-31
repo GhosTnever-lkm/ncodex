@@ -1,9 +1,9 @@
-; Ncodex v2.2.2 — Single-File Windows Installer (Inno Setup 6)
+; Ncodex v2.3.0 — Single-File Windows Installer (Inno Setup 6)
 ; Per-user install (no admin required), bundled portable Python 3.12,
 ; native Rust WebView2 shell + Skydive Overlay 2.0, 12 languages, clean uninstall.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.2.2"
+  #define MyAppVersion "2.3.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\build\stage-win"
@@ -149,13 +149,54 @@ Name: "cloudflared"; Description: "{cm:TaskCloudflared}"; Flags: unchecked
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[UninstallDelete]
+; Only generated Python bytecode in known installed application locations.
+; Do not delete unknown files, portable data, user content or entire trees.
+Type: files; Name: "{app}\app\__pycache__\*.pyc"
+Type: files; Name: "{app}\app\__pycache__\*.pyo"
+Type: dirifempty; Name: "{app}\app\__pycache__"
+Type: files; Name: "{app}\app\cli\__pycache__\*.pyc"
+Type: files; Name: "{app}\app\cli\__pycache__\*.pyo"
+Type: dirifempty; Name: "{app}\app\cli\__pycache__"
+Type: files; Name: "{app}\app\core\__pycache__\*.pyc"
+Type: files; Name: "{app}\app\core\__pycache__\*.pyo"
+Type: dirifempty; Name: "{app}\app\core\__pycache__"
+Type: files; Name: "{app}\app\relay\__pycache__\*.pyc"
+Type: files; Name: "{app}\app\relay\__pycache__\*.pyo"
+Type: dirifempty; Name: "{app}\app\relay\__pycache__"
+Type: files; Name: "{app}\app\screen\__pycache__\*.pyc"
+Type: files; Name: "{app}\app\screen\__pycache__\*.pyo"
+Type: dirifempty; Name: "{app}\app\screen\__pycache__"
+Type: files; Name: "{app}\app\tools\__pycache__\*.pyc"
+Type: files; Name: "{app}\app\tools\__pycache__\*.pyo"
+Type: dirifempty; Name: "{app}\app\tools\__pycache__"
+Type: files; Name: "{app}\app\transport\__pycache__\*.pyc"
+Type: files; Name: "{app}\app\transport\__pycache__\*.pyo"
+Type: dirifempty; Name: "{app}\app\transport\__pycache__"
+Type: files; Name: "{app}\app\ui_server\__pycache__\*.pyc"
+Type: files; Name: "{app}\app\ui_server\__pycache__\*.pyo"
+Type: dirifempty; Name: "{app}\app\ui_server\__pycache__"
+Type: files; Name: "{app}\python\__pycache__\*.pyc"
+Type: files; Name: "{app}\python\__pycache__\*.pyo"
+Type: dirifempty; Name: "{app}\python\__pycache__"
+Type: dirifempty; Name: "{app}\app\transport"
+Type: dirifempty; Name: "{app}\app\ui_server"
+Type: dirifempty; Name: "{app}\app\screen"
+Type: dirifempty; Name: "{app}\app\relay"
+Type: dirifempty; Name: "{app}\app\tools"
+Type: dirifempty; Name: "{app}\app\core"
+Type: dirifempty; Name: "{app}\app\cli"
+Type: dirifempty; Name: "{app}\python"
+Type: dirifempty; Name: "{app}\app"
+Type: dirifempty; Name: "{app}"
+
 [Icons]
 Name: "{group}\Ncodex"; Filename: "{app}\app\bin\ncodex-app.exe"; WorkingDir: "{app}"; IconFilename: "{app}\app\ncodex.ico"
-Name: "{group}\Ncodex (Background)"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\app\ncodex.py"" run --service"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\ncodex.ico"
+Name: "{group}\Ncodex (Background)"; Filename: "{app}\python\pythonw.exe"; Parameters: "-B ""{app}\app\ncodex.py"" run --service"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\ncodex.ico"
 Name: "{autodesktop}\Ncodex"; Filename: "{app}\app\bin\ncodex-app.exe"; WorkingDir: "{app}"; IconFilename: "{app}\app\ncodex.ico"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ncodex"; ValueData: """{app}\python\pythonw.exe"" ""{app}\app\ncodex.py"" run --service"; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ncodex"; ValueData: """{app}\python\pythonw.exe"" -B ""{app}\app\ncodex.py"" run --service"; Flags: uninsdeletevalue; Tasks: autostart
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}\app\bin"; Check: NeedsAddPath(ExpandConstant('{app}\app\bin')); Tasks: addpath
 
 [Run]
@@ -185,20 +226,14 @@ begin
   Result := Pos(';' + UpperCase(Param) + ';', ';' + UpperCase(OrigPath) + ';') = 0;
 end;
 
-procedure StopRunningNcodex();
-var
-  ResultCode: Integer;
-begin
-  Exec('taskkill.exe', '/F /IM ncodex-app.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('taskkill.exe', '/F /IM ncodex-overlay.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-end;
-
+// Restart Manager (CloseApplications=yes) handles processes locking this
+// installation. Do not kill all Ncodex processes by image name: another
+// workspace/install may be active. Stop the target background daemon in its
+// own UI before a controlled upgrade.
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   CfgDir, CfgFile, LangCode, JsonText: string;
 begin
-  if CurStep = ssInstall then
-    StopRunningNcodex();
   if CurStep = ssPostInstall then
   begin
     CfgDir := ExpandConstant('{userappdata}\ncodex');
@@ -217,8 +252,6 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   CfgDir, StateDir: string;
 begin
-  if CurUninstallStep = usUninstall then
-    StopRunningNcodex();
   if (CurUninstallStep = usPostUninstall) and (not UninstallSilent()) then
   begin
     CfgDir := ExpandConstant('{userappdata}\ncodex');

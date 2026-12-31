@@ -2485,20 +2485,29 @@ def _cap(w: dict, region=None, fmt: str = "png", ocr: bool = False, scale: float
     if w["min"] or w["w"] < 2 or w["h"] < 2:
         raise UIError("окно свёрнуто: сначала focus/restore")
     W, H = w["w"], w["h"]
+    # PrintWindow allocates a full unscaled BGRA bitmap, even for a crop.
+    # Avoid unbounded allocation for pathological/very large windows.
+    if W * H > 16_777_216:
+        raise UIError("window too large to capture safely; reduce window size")
     rx = ry = rw = rh = 0
     if region:
         try:
             x, y, ww, hh = (int(v) for v in region)
         except (TypeError, ValueError):
             raise UIError("region: [x, y, ширина, высота] в экранных координатах")
+        # Intersect both ends in screen coordinates, including negative monitor
+        # origins. Clamping only the origin would expose unrequested pixels.
         rx, ry = max(0, x - w["l"]), max(0, y - w["t"])
-        rw, rh = min(W - rx, ww), min(H - ry, hh)
+        rw = min(W, x + ww - w["l"]) - rx
+        rh = min(H, y + hh - w["t"]) - ry
         if rw < 4 or rh < 4:
             raise UIError("region вне окна")
     cw, ch = (rw or W), (rh or H)
     if scale is None:
         scale = (2.0 if cw * ch <= 600_000 else 1.0) if ocr else min(1.0, 1000 / cw)
-    scale = min(scale, 9500 / max(cw, ch))
+    scale = min(scale, 9500 / max(cw, ch), (16_777_216 / (cw * ch)) ** 0.5)
+    if not scale > 0:
+        raise UIError("scale must be positive")
     img_scale = min(1.0, 1000 / cw, 9500 / max(cw,ch)) if fmt=="jpg" and ocr else scale
     ox, oy = w["l"] + rx, w["t"] + ry
     gstep = max(50, min(int(grid_step or 100), 400))
@@ -2771,11 +2780,12 @@ def win_look(args: dict):
                     _LAST_LOOK.popitem(last=False)
         if not items and not is_filtered:
             try:
-                if args.get("image") and not args.get("region"):
-                    combined_capture = _cap(w, None, fmt="jpg", ocr=True, grid=want_grid, grid_step=grid_step)
+                if args.get("image"):
+                    combined_capture = _cap(w, args.get("region"), fmt="jpg", ocr=True,
+                                            grid=want_grid, grid_step=grid_step)
                     c = combined_capture
                 else:
-                    c = _cap(w, None, ocr=True)
+                    c = _cap(w, args.get("region"), ocr=True)
                 parts.append("UI Automation пусто — текст через OCR:\n" + (_ocr_text(c["items"], max_chars) or "(пусто)"))
             except UIError as e:
                 parts.append(f"элементов нет, OCR тоже не вышел: {e}")

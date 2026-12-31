@@ -42,9 +42,9 @@ class GuiPerf(unittest.TestCase):
   text,imgs=self.make_look()({'image':True})
   self.assertEqual(len(self.caps),1);self.assertTrue(self.caps[0][1]['ocr'])
   self.assertEqual(imgs,[('image/jpeg',b'fake')]);self.assertIn('fake OCR',text)
- def test_cropped_preserves_full_ocr(self):
+ def test_cropped_never_captures_full_window(self):
   self.make_look()({'image':True,'region':[1,2,3,4]})
-  self.assertEqual(len(self.caps),2);self.assertIsNone(self.caps[0][0]);self.assertEqual(self.caps[1][0],[1,2,3,4])
+  self.assertEqual(len(self.caps),1);self.assertEqual(self.caps[0][0],[1,2,3,4]);self.assertTrue(self.caps[0][1]['ocr'])
  def test_explicit_ocr(self):
   self.make_look()({'mode':'ocr','image':True,'region':[1,2,3,4]})
   self.assertEqual(len(self.caps),1);self.assertTrue(self.caps[0][1]['ocr'])

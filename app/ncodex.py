@@ -15,6 +15,12 @@
 """
 from __future__ import annotations
 
+import sys
+if __name__ == "__main__":
+    # Installed application source is immutable; keep generated Python
+    # bytecode out of the application directory on direct and GUI launches.
+    sys.dont_write_bytecode = True
+
 import argparse
 import base64
 import collections
@@ -42,7 +48,6 @@ import ssl
 import string
 import struct
 import subprocess
-import sys
 import tempfile
 import threading
 import time

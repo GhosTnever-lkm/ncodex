@@ -111,6 +111,7 @@ ST: dict = {"desk": None, "path": "", "size": (1280, 800), "mouse": (640, 400), 
             "thread": None, "q": None, "err": ""}
 TL = threading.local()
 _LIFECYCLE_LOCK = threading.RLock()
+_ACTION_LOCK = threading.RLock()
 
 
 class _LiveG:
@@ -171,31 +172,93 @@ def _worker(desk, q: "queue.Queue", started=None) -> None:
 
 def _worker_loop(q):
     while True:
+        # A retired queue may contain only rejected producers; do not block
+        # forever when a racing producer filled it before the stop sentinel.
+        if q is not ST["q"]:
+            return
         item = q.get()
         if item is None:
             return
         fn, a, box, ev = item
+        with box["lock"]:
+            if box["state"] != "queued" or time.monotonic() >= box["deadline"] or q is not ST["q"]:
+                box["state"] = "cancelled"
+                ev.set()
+                continue
+            box["state"] = "running"
         try:
-            box["r"] = fn(*a)
+            result = fn(*a)
         except BaseException as e:  # noqa: BLE001
-            box["e"] = e
-        ev.set()
+            with box["lock"]:
+                box["e"] = e
+        else:
+            with box["lock"]:
+                box["r"] = result
+        finally:
+            with box["lock"]:
+                box["state"] = "done"
+                ev.set()
+
+
+def _cancel_queued(q):
+    """Cancel queued work during teardown, not the worker's in-flight call."""
+    while True:
+        try:
+            item = q.get_nowait()
+        except queue.Empty:
+            break
+        if item is not None:
+            _, _, box, ev = item
+            with box["lock"]:
+                box["state"] = "cancelled"
+                ev.set()
+    try:
+        q.put_nowait(None)
+    except queue.Full:
+        # Racing producers cannot commit to the retired queue; worker exits on retirement.
+        pass
 
 
 def call(fn, *a, timeout: float = 30.0):
     if threading.current_thread() is ST["thread"]:
         return fn(*a)
+
+    def timeout_error(started: bool, detail="deadline expired"):
+        state = "outcome unknown" if started else "not started"
+        e = _err(f"Agent screen: {detail} ({state})" +
+                 ("; do not repeat without verifying" if started else ""))
+        status = getattr(e, "status", None)
+        if isinstance(status, dict):
+            status.update(error_code="screen_outcome_unknown" if started else "screen_not_started",
+                          outcome_unknown=started, retryable=not started, phase=state)
+        return e
+
     q = ST["q"]
     if q is None:
-        raise _err("the agent screen is not running")
-    box: dict = {}
+        raise timeout_error(False, "the agent screen is not running")
+    deadline = time.monotonic() + timeout
+    box = {"lock": threading.Lock(), "state": "queued", "deadline": deadline}
     ev = threading.Event()
-    q.put((fn, a, box, ev))
-    if not ev.wait(timeout):
-        raise _err("the agent screen did not respond in time")
-    if "e" in box:
-        raise box["e"]
-    return box.get("r")
+    try:
+        q.put_nowait((fn, a, box, ev))
+    except queue.Full:
+        raise timeout_error(False, "the agent screen queue is full")
+    if q is not ST["q"]:
+        with box["lock"]:
+            if box["state"] == "queued":
+                box["state"] = "cancelled"
+                raise timeout_error(False, "the agent screen stopped")
+    ev.wait(max(0, deadline - time.monotonic()))
+    with box["lock"]:
+        state = box["state"]
+        if state == "done":
+            if "e" in box:
+                raise box["e"]
+            return box.get("r")
+        if state == "running":
+            raise timeout_error(True)
+        box["state"] = "cancelled"
+        raise timeout_error(False)
 
 
 def _station_name() -> str:
@@ -235,14 +298,14 @@ def _ensure_desktop(wait_wm: bool, quick: bool) -> None:
     ST["desk"], ST["path"] = desk, f"{_station_name()}\\{DESK_NAME}"
     ST["size"] = tuple(G["screen_size"]())
     ST["mouse"] = (ST["size"][0] // 2, ST["size"][1] // 2)
-    ST["q"] = queue.Queue()
+    ST["q"] = queue.Queue(maxsize=32)
     ready, outcome = threading.Event(), {}
     ST["thread"] = threading.Thread(target=_worker, args=(desk, ST["q"], (ready, outcome)),
                                     daemon=True, name="agent-desktop")
     ST["thread"].start()
     if not ready.wait(3) or not outcome.get("attached"):
         q, ST["q"] = ST["q"], None
-        q.put(None)
+        _cancel_queued(q)
         thread = ST["thread"]
         thread.join(3)
         if not thread.is_alive():
@@ -283,7 +346,7 @@ def _stop_desktop(reason: str) -> bool:
         pass
     q, ST["q"] = ST["q"], None
     if q:
-        q.put(None)
+        _cancel_queued(q)
     if ST["thread"]:
         ST["thread"].join(3)
     if ST["thread"] is not None and ST["thread"].is_alive():
@@ -378,16 +441,27 @@ def screen_windows(x=None) -> tuple[list[dict], int]:
 class WinConn:
     """Заглушка вместо X-соединения: код ncodex.py пишет `with _XUse(...) as x`."""
 
-    def __init__(self, *a, **kw):
-        pass
+    def __init__(self, mode="view", timeout=30, **kw):
+        self.mode, self.timeout = mode, timeout
+        self.acquired = False
 
     def __enter__(self):
+        if self.mode == "act":
+            self.acquired = _ACTION_LOCK.acquire(timeout=self.timeout)
+            if not self.acquired:
+                raise _err("the agent screen is busy (not started)")
         if not screen_running():
+            if self.acquired:
+                _ACTION_LOCK.release()
+                self.acquired = False
             raise _err("the agent screen is not running")
         self.width, self.height = ST["size"]
         return self
 
     def __exit__(self, *exc):
+        if self.acquired:
+            _ACTION_LOCK.release()
+            self.acquired = False
         return False
 
     def pointer(self):
@@ -417,6 +491,7 @@ def _activate(h: int) -> None:
 # from pinning hundreds of megabytes.
 _CAPTURE_BUDGET = 32 * 1024 * 1024
 _CAPTURE_CACHE_ITEMS = 5
+_CAPTURE_HARD_LIMIT = 64 * 1024 * 1024
 
 
 class _Dib:
@@ -476,6 +551,14 @@ class _CaptureBuffers:
         if self.canvas is not None:
             self.canvas[1].close()
             self.canvas = None
+        size = width * height * 4
+        if size > _CAPTURE_HARD_LIMIT:
+            raise _err("capture is too large; choose a smaller screen region")
+        if size <= _CAPTURE_BUDGET:
+            while self.windows and self.bytes + size > _CAPTURE_BUDGET:
+                _, old = self.windows.popitem(last=False)
+                self.bytes -= old.size
+                old.close()
         surface = _Dib(width, height)
         if surface.size > _CAPTURE_BUDGET:
             return surface, True
@@ -487,14 +570,18 @@ class _CaptureBuffers:
         if key in self.windows:
             self.windows.move_to_end(key)
             return self.windows[key], False
-        surface = _Dib(width, height)
-        if surface.size > _CAPTURE_BUDGET:
-            return surface, True
-        while self.windows and (self.bytes + surface.size > _CAPTURE_BUDGET or
+        size = width * height * 4
+        if size > _CAPTURE_HARD_LIMIT:
+            raise _err("a window is too large to capture safely")
+        canvas_bytes = self.canvas[1].size if self.canvas is not None else 0
+        if canvas_bytes + size > _CAPTURE_BUDGET:
+            return _Dib(width, height), True
+        while self.windows and (self.bytes + canvas_bytes + size > _CAPTURE_BUDGET or
                                 len(self.windows) >= _CAPTURE_CACHE_ITEMS):
             _, old = self.windows.popitem(last=False)
             self.bytes -= old.size
             old.close()
+        surface = _Dib(width, height)
         self.windows[key] = surface
         self.bytes += surface.size
         return surface, False
@@ -580,8 +667,10 @@ def screen_grab(region=None) -> dict:
     return call(_capture, region, timeout=60)
 
 
-def _screen_bands(n: int = 25) -> list[int]:
-    fr = screen_grab()
+def _screen_bands(n: int = 25, timeout: float = 60.0) -> list[int]:
+    if not screen_running():
+        raise _err("the agent screen is not running")
+    fr = call(_capture, None, timeout=timeout)
     data, step = fr["rgb"], max(1, (fr["H"] + n - 1) // n) * fr["W"] * 3
     view = memoryview(data)
     return [zlib.crc32(view[i:i + step]) for i in range(0, len(data), step)]
@@ -642,6 +731,26 @@ def _with_input(h: int, fn, mods: list[int] | None = None):
             U32.AttachThreadInput(me, tid, False)
 
 
+def _post_input(hwnd, message, wparam, lparam):
+    if not U32.PostMessageW(hwnd, message, wparam, lparam):
+        code = ctypes.get_last_error()
+        error = _err(f"Windows rejected input message ({code}); outcome unknown, verify before repeating")
+        status = getattr(error, "status", None)
+        if isinstance(status, dict):
+            status.update(error_code="screen_input_rejected", outcome_unknown=True, retryable=False)
+        raise error
+
+
+def _release_input_best_effort(hwnd, message, wparam, lparam):
+    # Compensate an accepted down only. Do not retry a click/chord and do not
+    # suppress the original failure or report that the application reacted.
+    try:
+        if U32.IsWindow(hwnd):
+            U32.PostMessageW(hwnd, message, wparam, lparam)
+    except Exception:
+        pass
+
+
 def _click(sx, sy, button="left", count=1, mods=None) -> None:
     top, h, cx, cy = _target(sx, sy)
     _activate(top)
@@ -649,11 +758,15 @@ def _click(sx, sy, button="left", count=1, mods=None) -> None:
     mk |= (0x0008 if 0x11 in (mods or []) else 0) | (0x0004 if 0x10 in (mods or []) else 0)
 
     def go():
-        U32.PostMessageW(h, WM_MOUSEMOVE, 0, _lp(cx, cy))
+        _post_input(h, WM_MOUSEMOVE, 0, _lp(cx, cy))
         for i in range(count):
-            U32.PostMessageW(h, dbl if i == 1 else down, mk, _lp(cx, cy))
-            U32.PostMessageW(h, up, 0, _lp(cx, cy))
-        U32.PostMessageW(h, WM_SETFOCUS, 0, 0) if button == "left" else None
+            _post_input(h, dbl if i == 1 else down, mk, _lp(cx, cy))
+            try:
+                _post_input(h, up, 0, _lp(cx, cy))
+            except Exception:
+                _release_input_best_effort(h, up, 0, _lp(cx, cy))
+                raise
+        _post_input(h, WM_SETFOCUS, 0, 0) if button == "left" else None
         time.sleep(0.05)
     _with_input(h, go, mods)
     ST["mouse"], ST["focus"] = (sx, sy), h
@@ -665,10 +778,10 @@ def _move(sx, sy) -> None:
         if pressed and U32.IsWindow(pressed[0]):
             p = wt.POINT(sx, sy)
             U32.ScreenToClient(pressed[0], ctypes.byref(p))
-            U32.PostMessageW(pressed[0], WM_MOUSEMOVE, pressed[1], _lp(p.x, p.y))
+            _post_input(pressed[0], WM_MOUSEMOVE, pressed[1], _lp(p.x, p.y))
         else:
             _top, h, cx, cy = _target(sx, sy)
-            U32.PostMessageW(h, WM_MOUSEMOVE, 0, _lp(cx, cy))
+            _post_input(h, WM_MOUSEMOVE, 0, _lp(cx, cy))
     except Exception:  # noqa: BLE001
         pass
     ST["mouse"] = (sx, sy)
@@ -683,7 +796,7 @@ def _press(sx, sy, button: str, down: bool) -> None:
         now = time.time()
         last = ST.get("last_down") or (0, 0, 0, "")
         msg = _dbl if (h == last[0] and button == last[3] and now - last[1] < 0.45) else dn
-        U32.PostMessageW(h, msg, mk, _lp(cx, cy))
+        _post_input(h, msg, mk, _lp(cx, cy))
         ST["press"], ST["last_down"] = (h, mk), (h, now, 0, button)
         if button == "left":
             ST["focus"] = h
@@ -692,7 +805,11 @@ def _press(sx, sy, button: str, down: bool) -> None:
         h = pressed[0] if pressed and U32.IsWindow(pressed[0]) else _target(sx, sy)[1]
         p = wt.POINT(sx, sy)
         U32.ScreenToClient(h, ctypes.byref(p))
-        U32.PostMessageW(h, up, 0, _lp(p.x, p.y))
+        try:
+            _post_input(h, up, 0, _lp(p.x, p.y))
+        except Exception:
+            _release_input_best_effort(h, up, 0, _lp(p.x, p.y))
+            raise
     ST["mouse"] = (sx, sy)
 
 
@@ -700,14 +817,20 @@ def _drag(sx, sy, tx, ty, button="left") -> None:
     top, h, cx, cy = _target(sx, sy)
     _activate(top)
     down, up, _dbl, mk = BTN_MSG[button]
-    U32.PostMessageW(h, down, mk, _lp(cx, cy))
-    for i in range(1, 11):
-        px, py = sx + (tx - sx) * i // 10, sy + (ty - sy) * i // 10
-        p = wt.POINT(px, py)
-        U32.ScreenToClient(h, ctypes.byref(p))
-        U32.PostMessageW(h, WM_MOUSEMOVE, mk, _lp(p.x, p.y))
-        time.sleep(0.02)
-    U32.PostMessageW(h, up, 0, _lp(p.x, p.y))
+    _post_input(h, down, mk, _lp(cx, cy))
+    last_lparam = _lp(cx, cy)
+    try:
+        for i in range(1, 11):
+            px, py = sx + (tx - sx) * i // 10, sy + (ty - sy) * i // 10
+            p = wt.POINT(px, py)
+            U32.ScreenToClient(h, ctypes.byref(p))
+            last_lparam = _lp(p.x, p.y)
+            _post_input(h, WM_MOUSEMOVE, mk, last_lparam)
+            time.sleep(0.02)
+        _post_input(h, up, 0, last_lparam)
+    except Exception:
+        _release_input_best_effort(h, up, 0, last_lparam)
+        raise
     ST["mouse"] = (tx, ty)
 
 
@@ -716,7 +839,7 @@ def _scroll(sx, sy, direction="down", amount=3) -> None:
     msg = WM_MOUSEHWHEEL if direction in ("left", "right") else WM_MOUSEWHEEL
     delta = 120 if direction in ("up", "right") else -120
     for _ in range(max(1, min(int(amount), 50))):
-        U32.PostMessageW(h, msg, (delta & 0xFFFF) << 16, _lp(sx, sy))
+        _post_input(h, msg, (delta & 0xFFFF) << 16, _lp(sx, sy))
         time.sleep(0.02)
     ST["mouse"] = (sx, sy)
 
@@ -741,7 +864,7 @@ def _type(text: str) -> None:
             if u == 10:
                 _key_vk(h, 0x0D)
             else:
-                U32.PostMessageW(h, WM_CHAR, u, 1)
+                _post_input(h, WM_CHAR, u, 1)
             time.sleep(0.004)
     _with_input(h, go)
 
@@ -755,12 +878,19 @@ def _key_lp(vk: int, up: bool, alt: bool) -> int:
 def _key_vk(h: int, vk: int, mods: list[int] | None = None) -> None:
     alt = 0x12 in (mods or [])
     dn, upm = (WM_SYSKEYDOWN, WM_SYSKEYUP) if alt else (WM_KEYDOWN, WM_KEYUP)
-    for m in mods or []:
-        U32.PostMessageW(h, WM_SYSKEYDOWN if alt else WM_KEYDOWN, m, _key_lp(m, False, alt))
-    U32.PostMessageW(h, dn, vk, _key_lp(vk, False, alt))
-    U32.PostMessageW(h, upm, vk, _key_lp(vk, True, alt))
-    for m in reversed(mods or []):
-        U32.PostMessageW(h, WM_SYSKEYUP if alt else WM_KEYUP, m, _key_lp(m, True, alt))
+    owed = []
+    try:
+        for key in [*(mods or []), vk]:
+            _post_input(h, dn, key, _key_lp(key, False, alt))
+            owed.append(key)
+        while owed:
+            key = owed[-1]
+            _post_input(h, upm, key, _key_lp(key, True, alt))
+            owed.pop()
+    finally:
+        # If an input post failed, release only already accepted downs.
+        for key in reversed(owed):
+            _release_input_best_effort(h, upm, key, _key_lp(key, True, alt))
 
 
 def _parse_combo(combo: str) -> tuple[list[int], int]:
@@ -794,7 +924,7 @@ def _keys(keys: str, repeat: int = 1) -> None:
             mods, vk = _parse_combo(combo)
             if vk == 0x73 and mods == [0x12]:                     # alt+F4: закрыть активное окно
                 top = ST["active"] or h
-                U32.PostMessageW(top, WM_CLOSE, 0, 0)
+                _post_input(top, WM_CLOSE, 0, 0)
                 continue
             _with_input(h, lambda: (_key_vk(h, vk, mods), time.sleep(0.03)), mods)
 
@@ -821,7 +951,7 @@ def _clipboard() -> str:
 
 def _num(a: dict, k: str, default, lo, hi, cast=int):
     try:
-        v = cast(a.get(k)) if a.get(k) is not None else default
+        v = cast(a.get(k) if a.get(k) is not None else default)
     except (TypeError, ValueError):
         raise _err(f"{k} must be a number")
     return max(lo, min(hi, v))
@@ -830,39 +960,89 @@ def _num(a: dict, k: str, default, lo, hi, cast=int):
 def _screen_action(x, a: dict) -> str:
     act = str(a.get("action") or a.get("type") or "").strip().lower()
     xy = G["_xy"]
+
+    def agent_call(fn, *args, timeout=30.0):
+        def guarded():
+            checker = G.get("_check_user_control")
+            if checker is not None:
+                checker()
+            return fn(*args)
+        return call(guarded, timeout=timeout)
+
     mods = [VK[m] for m in str(a.get("modifiers") or "").lower().replace("-", "+").split("+") if m in VK]
+    if a.get("selector") and act in ("click", "type"):
+        return _cdp_screen_action("cdp_" + act, a)
     if act in ("click", "double_click", "triple_click", "right_click", "middle_click"):
         px, py = xy(a)
         btn = {"right_click": "right", "middle_click": "middle"}.get(act, str(a.get("button") or "left"))
         cnt = {"double_click": 2, "triple_click": 3}.get(act, _num(a, "count", 1, 1, 3))
-        call(_click, px, py, btn if btn in BTN_MSG else "left", cnt, mods)
+        agent_call(_click, px, py, btn if btn in BTN_MSG else "left", cnt, mods)
         return f"{act} at {px},{py}"
     if act == "move":
         px, py = xy(a)
-        call(_move, px, py)
+        agent_call(_move, px, py)
         return f"mouse moved to {px},{py}"
     if act == "drag":
         px, py = xy(a)
         tx, ty = xy(a, "to_x", "to_y")
-        call(_drag, px, py, tx, ty, str(a.get("button") or "left"))
+        agent_call(_drag, px, py, tx, ty, str(a.get("button") or "left"))
         return f"dragged {px},{py} → {tx},{ty}"
     if act == "scroll":
         p = xy(a, required=False) or ST["mouse"]
         d = str(a.get("direction") or "down").lower()
         n = _num(a, "amount", 3, 1, 50)
-        call(_scroll, p[0], p[1], d, n)
+        agent_call(_scroll, p[0], p[1], d, n)
         return f"scrolled {d} x{n} at {p[0]},{p[1]}"
     if act == "type":
         text = str(a.get("text") or "")
         if not text:
             raise _err("text is required")
-        call(_type, text, timeout=120)
+        if len(text) > 20000:
+            raise _err("text is too long (max 20000 characters per action)")
+        agent_call(_type, text, timeout=120)
         return f"typed {len(text)} characters"
+    if act == "click_type":
+        px, py = xy(a)
+        text = a.get("text")
+        if not isinstance(text, str) or not text:
+            raise _err("click_type needs text")
+        if len(text) > 20000:
+            raise _err("text is too long (max 20000 characters per action)")
+        clear = G["_bool"](a, "clear", False)
+        submit = G["_bool"](a, "submit", False)
+
+        def click_type():
+            # One queue entry: other desktop calls cannot redirect this text
+            # between the click and the typing operations.
+            _click(px, py, "left", 1, mods)
+            if clear:
+                _keys("ctrl+a", 1)
+                _keys("BackSpace", 1)
+            _type(text)
+            if submit:
+                _keys("Return", 1)
+        agent_call(click_type, timeout=120)
+        return (f"clicked {px},{py}, typed {len(text)} chars"
+                + (" (cleared)" if clear else "") + (" + Enter" if submit else ""))
+    if act == "wait_change":
+        timeout = _num(a, "timeout", a.get("seconds") or 5.0, 0.5, 30.0, float)
+        t0 = time.monotonic()
+        deadline = t0 + timeout
+        ref = _screen_bands(25, timeout)
+        while time.monotonic() < deadline:
+            time.sleep(min(0.15, max(0.0, deadline - time.monotonic())))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            cur = _screen_bands(25, remaining)
+            if len(ref) != len(cur) or sum(b1 != b2 for b1, b2 in zip(ref, cur)) > 1:
+                return f"screen changed after {time.monotonic() - t0:.2f}s"
+        return f"screen did not change within {timeout:g}s"
     if act == "key":
         keys = str(a.get("keys") or a.get("text") or "").strip()
         if not keys:
             raise _err("keys is required, e.g. 'Return' or 'ctrl+l'")
-        call(_keys, keys, _num(a, "repeat", 1, 1, 100))
+        agent_call(_keys, keys, _num(a, "repeat", 1, 1, 100))
         return f"pressed {keys}"
     if act == "wait":
         s = _num(a, "seconds", 1.0, 0.0, 30.0, float)
@@ -888,21 +1068,19 @@ def _screen_action(x, a: dict) -> str:
             return f"{q!r} appeared at {hits[0]['x']},{hits[0]['y']}"
         idx = _num(a, "index", 1, 1, len(hits))
         hit = hits[idx - 1]
-        call(_click, hit["x"], hit["y"], "left", 1, mods)
+        agent_call(_click, hit["x"], hit["y"], "left", 1, mods)
         return f"clicked \"{hit['text']}\" at {hit['x']},{hit['y']}"
     if act in ("focus_window", "close_window", "maximize_window"):
         w = G["_find_window"](x, a.get("window"))
         fn = {"focus_window": _activate, "maximize_window": lambda h: (_fit(h), _activate(h)),
-              "close_window": lambda h: U32.PostMessageW(h, WM_CLOSE, 0, 0)}[act]
-        call(fn, w["id"])
+              "close_window": lambda h: _post_input(h, WM_CLOSE, 0, 0)}[act]
+        agent_call(fn, w["id"])
         return f"{act.split('_')[0]} 0x{w['id']:x} \"{w['title'][:60]}\""
     if act == "read_clipboard":
         t = _clipboard()
         return "clipboard: " + (repr(t[:4000]) if t else "(empty)")
     if act in ("cdp_eval", "cdp_click", "cdp_type", "cdp_navigate", "cdp_text"):
         return _cdp_screen_action(act, a)
-    if a.get("selector") and act in ("click", "type"):
-        return _cdp_screen_action("cdp_" + act, a)
     raise _err(f"unknown action {act!r}")
 
 
@@ -1205,7 +1383,7 @@ def win_focus(x, wid: int) -> None:
 
 
 def win_close(x, wid: int) -> None:
-    U32.PostMessageW(int(wid), WM_CLOSE, 0, 0)
+    _post_input(int(wid), WM_CLOSE, 0, 0)
 
 
 def win_maximize(x, wid: int) -> None:

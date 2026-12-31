@@ -1194,6 +1194,13 @@ async function undoChange(e, force) {
   if (!force && !(await confirmBox('Откатить изменение?', changeTitle(e) + '\n\nФайлы вернутся к состоянию до этого изменения.', 'Откатить'))) return;
   try {
     const r = await api('/api/undo', {id: e.id, force: !!force});
+    if (r.ok === false) {
+      modal(window.I18N ? I18N.t('undo.partial', null, 'Undo incomplete') : 'Undo incomplete',
+        [h('pre', {text: r.text, style: 'max-height:55vh;overflow:auto;white-space:pre-wrap'})],
+        [h('button', {class: 'btn sm', text: 'OK', onclick: closeModal})]);
+      refreshSoon();
+      return;
+    }
     toast('Откачено: ' + (r.text.split('\n')[0] || 'готово'));
     refreshSoon();
   } catch (err) {
@@ -1219,7 +1226,7 @@ async function undoAll(force) {
     const r = await api('/api/undo_all', {force: !!force});
     const btns = [h('button', {class: 'btn sm', text: 'Готово', onclick: closeModal})];
     if (r.skipped) btns.unshift(h('button', {class: 'btn sm danger', text: 'Откатить и пропущенное', onclick: () => { closeModal(); undoAll(true); }}));
-    modal('Откат выполнен', [h('pre', {text: r.text, style: 'max-height:55vh;overflow:auto;white-space:pre-wrap'})], btns);
+    modal(r.ok === false ? (window.I18N ? I18N.t('undo.partial', null, 'Undo incomplete') : 'Undo incomplete') : 'Откат выполнен', [h('pre', {text: r.text, style: 'max-height:55vh;overflow:auto;white-space:pre-wrap'})], btns);
     refreshSoon();
   } catch (err) { toast(err.message, true); }
 }

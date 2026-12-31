@@ -25,42 +25,53 @@ jobs:
           node-version: "22"
 
       - name: Run Python unit tests (i18n, cross-platform, core)
-        run: python -m unittest tests/test_i18n.py tests/test_cross_platform.py -v
+        shell: bash
+        run: |
+          python -B -m unittest discover -s tests -p test_i18n.py -v
+          python -B -m unittest discover -s tests -p test_cross_platform.py -v
+          python -B -m unittest discover -s tests -p test_fs_transactions.py -v
+          python -B -m unittest discover -s tests -p test_smart_context2.py -v
+          python -B -m unittest discover -s tests -p test_smart_context_plus.py -v
+          python -B -m unittest discover -s tests -p test_compact_results.py -v
+          python -B tests/test_transport_plus.py
+          python -B -m unittest discover -s tests -p test_job_resources_plus.py -v
+          python -B -m unittest discover -s tests -p test_hub_optimization.py -v
+          python -B -m unittest discover -s tests -p test_hub_stress_independent.py -v
+          python -B -m unittest discover -s tests -p test_message_revoke.py -v
+          python -B -m unittest discover -s tests -p test_ram_jobs.py -v
+          python -B -m unittest discover -s tests -p test_smart_context_retrieval.py -v
 
-      - name: Run isolated R2 regressions
-        run: python -X utf8 -B -m unittest discover -s tests -p "test_r2_*.py" -v
+      - name: Upstream R2 and UI compatibility regressions
+        run: |
+          python -X utf8 -B -m unittest discover -s tests -p "test_r2_*.py" -v
+          python -X utf8 -B -m unittest discover -s tests -p "test_ui_accessibility_upgrade.py" -v
 
-      - name: Run Ncodex upgrade regressions
-        run: python -X utf8 -B -m unittest tests/test_hub_optimization.py tests/test_hub_stress_independent.py tests/test_smart_context_retrieval.py tests/test_message_revoke.py tests/test_ram_jobs.py tests/test_ui_accessibility_upgrade.py -v
-
-      - name: Check activity and screen lifecycle
+      - name: Activity, RAM and screen lifecycle fixtures
         run: |
           node tests/test_ram_ui.cjs
           node tests/test_ram_activity.cjs
           node tests/test_activity_late_events.cjs
           node tests/test_activity_combined.cjs
 
-      - name: Verify native optional source parsers
+      - name: Verify optional native source parsers
         if: runner.os != 'macOS'
         run: |
           python -m pip install --only-binary=:all: -r requirements-smart-context.txt
-          python -X utf8 -B -m unittest tests/test_smart_context_retrieval.py -v
+          python -X utf8 -B -m unittest discover -s tests -p "test_smart_context_retrieval.py" -v
+          python -X utf8 -B -m unittest discover -s tests -p "test_smart_context_plus.py" -v
+
+      - name: Fixed offline transport, Swarm and desktop contracts
+        if: runner.os == 'Windows'
+        run: python -I -B tests/contracts/runner.py
 
       - name: Check JS syntax
-        shell: pwsh
+        shell: bash
         run: |
-          $ErrorActionPreference = "Stop"
-          Get-ChildItem -LiteralPath app/ui,firefox_userscripts -Recurse -File -Filter '*.js' |
-            ForEach-Object {
-              node --check $_.FullName
-              if ($LASTEXITCODE -ne 0) { throw "Invalid JS: $($_.FullName)" }
-            }
-          node --check app/ncodex_inline.js
-          if ($LASTEXITCODE -ne 0) { throw "Invalid inline JS" }
+          for file in app/ui/*.js app/ncodex_inline.js firefox_userscripts/*.js; do node --check "$file" || exit; done
 
       - name: Check shell installer syntax
         if: runner.os != 'Windows'
-        run: bash -n install.sh uninstall.sh
+        run: bash -n install.sh && bash -n uninstall.sh
 
       - name: Dry-run Unix installer
         if: runner.os != 'Windows'
@@ -102,28 +113,29 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         if: runner.os == 'Windows'
-
-      - name: Install Inno Setup 6
+      - name: Install Inno Setup and build candidate installer (Windows)
         if: runner.os == 'Windows'
-        run: choco install innosetup --yes --no-progress
-
+        shell: pwsh
+        run: |
+          choco install innosetup --yes --no-progress
+          ./scripts/build_windows_installer.ps1
       - name: Clean-VM EXE install, bundled-Python E2E, and uninstall (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $versionMatch = [regex]::Match((Get-Content app/core/platform_config.py -Raw), '(?m)^VERSION\s*=\s*"(?<ver>\d+\.\d+\.\d+)"\s*$')
-          if (-not $versionMatch.Success) { throw "Cannot determine source version" }
-          $ver = $versionMatch.Groups['ver'].Value
-          ./scripts/build_windows_installer.ps1 -Version $ver
-          if ($LASTEXITCODE -ne 0) { throw "Build failed" }
-          $exe = (Resolve-Path "dist/Ncodex-Setup-$ver-x64.exe").Path
-          Write-Host "Commit: $(git rev-parse HEAD); SHA256: $((Get-FileHash -Algorithm SHA256 $exe).Hash)"
+          $artifact = @(Get-ChildItem -LiteralPath dist -File -Filter "Ncodex-Setup-*-x64.exe")
+          if ($artifact.Count -ne 1) { throw "Exactly one locally built candidate installer is required" }
+          $exe = $artifact[0].FullName
           $dir = Join-Path $env:RUNNER_TEMP "NcodexCleanVM"
           $p = Start-Process -FilePath $exe -ArgumentList "/DIR=`"$dir`"","/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/TASKS=`"`"" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Installer exited with $($p.ExitCode)" }
+          $versionMatch = [regex]::Match((Get-Content app/core/platform_config.py -Raw), '(?m)^VERSION\s*=\s*"(?<ver>\d+\.\d+\.\d+)"\s*$')
+          if (-not $versionMatch.Success) { throw "Cannot determine source version" }
+          $ver = $versionMatch.Groups['ver'].Value
+          Write-Host "Commit: $(git rev-parse HEAD); installer SHA256: $((Get-FileHash -Algorithm SHA256 $exe).Hash)"
           $installedVersion = & "$dir\app\bin\ncodex.cmd" --version
-          if ($LASTEXITCODE -ne 0 -or ($installedVersion -join "`n") -notmatch "(?:^|\s)$([regex]::Escape($ver))(?:\s|$)") {
+          if ($LASTEXITCODE -ne 0 -or ($installedVersion -join [Environment]::NewLine) -notmatch "(?:^|\s)$([regex]::Escape($ver))(?:\s|$)") {
             throw "Installed version differs from source version $ver"
           }
           & "$dir\app\bin\ncodex.cmd" --help | Select-Object -First 3
@@ -133,8 +145,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "E2E test failed on installed Windows runtime" }
           $u = Start-Process -FilePath "$dir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
           if ($u.ExitCode -ne 0) { throw "Uninstaller exited with $($u.ExitCode)" }
-          Start-Sleep -Seconds 2
-          if (Test-Path $dir) { throw "Clean uninstall failed: $dir still exists" }
+          # Allow the uninstaller's detached cleanup process to remove itself.
+          for ($i = 0; $i -lt 10 -and (Test-Path -LiteralPath $dir); $i++) { Start-Sleep -Seconds 1 }
+          if (Test-Path -LiteralPath $dir) {
+            Write-Host "Uninstall left files/directories in the isolated installation:"
+            Get-ChildItem -LiteralPath $dir -Force -Recurse | ForEach-Object {
+              Write-Host "$($_.FullName.Substring($dir.Length)) [$($_.Attributes)] length=$($_.Length)"
+            }
+            throw "Clean uninstall failed: $dir still exists"
+          }
 
   rust-check:
     name: Rust check (Windows)

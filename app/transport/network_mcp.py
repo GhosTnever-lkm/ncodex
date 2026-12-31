@@ -221,6 +221,174 @@ CTX = threading.local()          # какой чат сейчас вызывае
 _SID_OK = re.compile(r"[A-Za-z0-9._:\-]{1,128}")
 
 
+from core import transport_state as _resume
+from core import compact_results as _compact
+_RESUME_SYNC_LOCK=threading.RLock()
+_RESUME_STORE=None
+_RESUME_SCOPE=None
+_RESUME_SESSIONS={}
+_RESUME_FAILED=False
+_RESUME_ATTEMPTED=False
+_RESUME_LAST_PRUNE=0.0
+_AUTO_SWITCH_BLOCKED=False
+
+
+def _resume_restore_messages(data):
+    agent_history=[m for m in MESSAGES if m.get("from")!="user"]
+    MESSAGES.clear()
+    cutoff=time.time()-MSG_TTL
+    pending=[m for m in data.get("messages",[]) if isinstance(m,dict) and m.get("time",0)>=cutoff]
+    MESSAGES.extend((agent_history+pending)[-400:])
+    _COUNTERS["msg"]=max(_COUNTERS.get("msg",0),int(data.get("msg_counter",0)),
+                         max((int(m["id"]) for m in pending),default=0))
+    AWAITING_REPLY.clear()
+    for m in pending:
+        if m.get("status") in ("cancelled","expired","revoked"):
+            continue
+        for key in m.get("delivered_to") or []:
+            if key not in (m.get("acked_by") or []) and not key.startswith("legacy-"):
+                rec=AWAITING_REPLY.setdefault(key,{"time":time.time(),"entries":[]})
+                rec["entries"].append((m["id"],f"Activity message #{m['id']}"))
+
+
+def resume_sync():
+    """Load the current authorization's recovery state; fail closed on damage."""
+    global _RESUME_STORE,_RESUME_SCOPE,_RESUME_SESSIONS,_RESUME_FAILED,_RESUME_ATTEMPTED,_AUTO_SWITCH_BLOCKED,_RESUME_LAST_PRUNE
+    try:
+        scope=_resume.auth_scope(current_token())
+    except Exception:
+        scope=None
+    with _RESUME_SYNC_LOCK:
+        state_path=STATE_DIR/"transport-recovery"/"state.bin"
+        if (_RESUME_ATTEMPTED and scope==_RESUME_SCOPE and
+                (_RESUME_STORE is None or _RESUME_STORE.path==state_path)):
+            if not _RESUME_FAILED and time.monotonic()-_RESUME_LAST_PRUNE>60:
+                # Erase expired inbox bodies from durable state even if the user
+                # does not send another message. Receipts remain until their TTL.
+                with ACT_LOCK, _RECEIPT_LOCK:
+                    cutoff=time.time()-MSG_TTL
+                    saved=[dict(m) for m in MESSAGES if m.get("from")=="user" and m.get("time",0)>=cutoff]
+                    try:
+                        snapshot=_RESUME_STORE.snapshot(scope)
+                        if snapshot.get("messages")!=saved:
+                            _RESUME_STORE.commit(scope,messages=saved,msg_counter=_COUNTERS["msg"])
+                    except Exception:
+                        log("Private recovery expiry cleanup could not be saved.")
+                    _RESUME_LAST_PRUNE=time.monotonic()
+            return not _RESUME_FAILED
+        with ACT_LOCK, _RECEIPT_LOCK, _RESULT_LOCK:
+            # Never allow new auth credentials to inherit another scope's data.
+            SID_CHAT.clear()
+            WIRE_INITIALIZED.clear()
+            SESSIONS.clear()
+            MESSAGES.clear()
+            AWAITING_REPLY.clear()
+            _RECEIPTS.clear()
+            _RESULT_PAGES.clear()
+            _RESUME_SESSIONS={}
+            _RESUME_SCOPE=scope
+            _RESUME_FAILED=True
+            _AUTO_SWITCH_BLOCKED=True
+            _RESUME_ATTEMPTED=True
+            if not scope:
+                return False
+            try:
+                if _RESUME_STORE is None or _RESUME_STORE.path!=state_path:
+                    _RESUME_STORE=_resume.RecoveryStore(state_path)
+                data=_RESUME_STORE.open(scope)
+                cutoff=time.time()-_RECEIPT_TTL
+                receipts={}
+                uncertain=bool(data.get("transport_uncertain"))
+                for op,item in data["receipts"].items():
+                    # Expiring a receipt limits memory/storage, not the user's
+                    # uncertainty about a prior effect. Persist the failover
+                    # guard even when this operation's metadata is pruned.
+                    if item.get("state") in ("running","unknown") or (item.get("status") or {}).get("outcome_unknown"):
+                        uncertain=True
+                    if item.get("time",0)<cutoff:
+                        continue
+                    if item.get("state")=="running":
+                        item.update(state="unknown",status={"ok":False,"error_code":"operation_crash_unknown",
+                            "retryable":False,"outcome_unknown":True,"result_id":None})
+                    receipts[op]=item
+                sessions={k:v for k,v in data["sessions"].items()
+                          if isinstance(v,(float,int)) and time.time()-_resume.SESSION_TTL<=v<=time.time()+60}
+                data["messages"]=[m for m in data["messages"] if isinstance(m,dict) and m.get("time",0)>=time.time()-MSG_TTL]
+                _RESUME_STORE.commit(scope,receipts=receipts,sessions=sessions,messages=data["messages"],transport_uncertain=uncertain)
+                _RESUME_LAST_PRUNE=time.monotonic()
+                _RECEIPTS.update(receipts)
+                _RESUME_SESSIONS=sessions
+                _resume_restore_messages(data)
+                _RESUME_SCOPE=scope
+                _RESUME_FAILED=False
+                _AUTO_SWITCH_BLOCKED=uncertain
+                return True
+            except Exception as exc:
+                log(f"Recovery state unavailable ({type(exc).__name__}); receipts and persistent inbox disabled.")
+                return False
+
+
+def _resume_identity(sid):
+    if not sid or not _RESUME_SCOPE or _RESUME_FAILED:
+        return None
+    owner=_resume.owner_key(_RESUME_SCOPE,sid)
+    last=_RESUME_SESSIONS.get(owner)
+    if last is None or time.time()-last>_resume.SESSION_TTL:
+        return None
+    return owner
+
+
+def _resume_register_session(sid):
+    if not _RESUME_SCOPE or _RESUME_FAILED:
+        return False
+    owner=_resume.owner_key(_RESUME_SCOPE,sid)
+    now=time.time()
+    if owner in _RESUME_SESSIONS and now-_RESUME_SESSIONS[owner]<300:
+        return True
+    updated={k:v for k,v in _RESUME_SESSIONS.items() if now-v<_resume.SESSION_TTL}
+    if owner not in updated and len(updated)>=WIRE_REGISTRY_LIMIT:
+        return False
+    updated[owner]=now
+    _RESUME_STORE.commit(_RESUME_SCOPE,sessions=updated)
+    _RESUME_SESSIONS.clear()
+    _RESUME_SESSIONS.update(updated)
+    return True
+
+
+def _resume_close_session(sid):
+    if not _RESUME_SCOPE or _RESUME_FAILED:
+        return
+    owner=_resume.owner_key(_RESUME_SCOPE,sid)
+    updated=dict(_RESUME_SESSIONS)
+    updated.pop(owner,None)
+    _RESUME_STORE.commit(_RESUME_SCOPE,sessions=updated)
+    _RESUME_SESSIONS.clear()
+    _RESUME_SESSIONS.update(updated)
+
+
+def _resume_save_messages():
+    if not _RESUME_SCOPE or _RESUME_FAILED:
+        raise ToolError("Persistent Activity inbox unavailable; no reliable delivery was recorded.",error_code="inbox_storage_unavailable")
+    try:
+        cutoff=time.time()-MSG_TTL
+        saved=[dict(m) for m in MESSAGES if m.get("from")=="user" and m.get("time",0)>=cutoff]
+        _RESUME_STORE.commit(_RESUME_SCOPE,messages=saved,msg_counter=_COUNTERS["msg"])
+    except Exception:
+        # Restore the last durable message view. Do not silently acknowledge or
+        # revoke a message that the atomic local commit could not preserve.
+        _resume_restore_messages(_RESUME_STORE.snapshot(_RESUME_SCOPE))
+        raise ToolError("Activity inbox update could not be saved; retry after restoring private state storage.",error_code="inbox_storage_unavailable")
+
+
+def _resume_save_receipts(scope, *, uncertain=False):
+    if not scope or scope!=_RESUME_SCOPE or _RESUME_FAILED:
+        raise ToolError("Persistent receipt storage unavailable; do not replay a prior mutation.",error_code="receipt_storage_unavailable",outcome_unknown=True)
+    sections={"receipts":dict(_RECEIPTS)}
+    if uncertain:
+        sections["transport_uncertain"]=True
+    _RESUME_STORE.commit(scope,**sections)
+
+
 def session_key(sid: str | None, ip: str) -> str:
     return sid if sid else f"ip:{ip}"
 
@@ -237,17 +405,30 @@ SID_CHAT: "collections.OrderedDict[str, str]" = collections.OrderedDict()
 
 def _chat_for(sid: str | None, ip: str, cname: str, now: float) -> tuple[str, bool]:
     """Ключ чата для MCP-сессии (вызывать под ACT_LOCK). → (ключ, новая ли это сессия)."""
+    resolver=globals().get("_resume_identity")
+    if resolver:
+        owner=resolver(sid)
+        if owner:
+            fresh=sid not in SID_CHAT
+            SID_CHAT[sid]=owner
+            SID_CHAT.move_to_end(sid)
+            if sid not in WIRE_INITIALIZED:
+                WIRE_INITIALIZED[sid]=time.time()
+                while len(WIRE_INITIALIZED)>WIRE_REGISTRY_LIMIT:
+                    WIRE_INITIALIZED.popitem(last=False)
+            return owner,fresh
+        # No proof of issuance; never bind an arbitrary or closed SID to a
+        # previously persisted mailbox.
+        if not (globals().get("_RESUME_FAILED") and sid in WIRE_INITIALIZED):
+            sid=None
     if sid and sid in SID_CHAT:
         SID_CHAT.move_to_end(sid)
         return SID_CHAT[sid], False
-    key, best = None, 0.0
-    for k, s in SESSIONS.items():
-        if now - s["last"] <= CHAT_GAP and s["last"] >= best and (
-                not cname or not s.get("client") or s["client"] == cname):
-            key, best = k, s["last"]
-    if key is None:
-        _COUNTERS["chat"] = _COUNTERS.get("chat", 0) + 1
-        key = f"chat-{BUS.boot}-{_COUNTERS['chat']}"
+    # Display grouping must never share a mailbox. Reconnect with the same
+    # server-issued wire ID retains its identity within this process.
+    material = "sid:" + sid if sid else "peer:" + ip
+    digest = hashlib.sha256((BUS.boot + ":" + material).encode("utf-8")).hexdigest()[:32]
+    key = ("chat-" if sid else "legacy-") + digest
     if sid:
         SID_CHAT[sid] = key
         while len(SID_CHAT) > 2000:
@@ -279,6 +460,7 @@ def session_touch(sid: str | None, ip: str, client: dict | None = None, protocol
             WIRE_INITIALIZED.move_to_end(sid)
         if client:
             s["client"] = cname
+            s["visual_group"] = cname or "unknown"
             s["client_version"] = str(client.get("version") or "")[:40]
         if protocol:
             s["protocol"] = protocol
@@ -291,6 +473,9 @@ def session_touch(sid: str | None, ip: str, client: dict | None = None, protocol
 def session_close(sid: str) -> None:
     """DELETE от клиента: сама MCP-сессия закончилась, а чат живёт дальше (до паузы CHAT_GAP)."""
     with ACT_LOCK:
+        closer=globals().get("_resume_close_session")
+        if closer:
+            closer(sid)
         SID_CHAT.pop(sid, None)
         WIRE_INITIALIZED.pop(sid, None)
     _emit_activity_stats()
@@ -302,6 +487,12 @@ def session_initialized(sid: str) -> None:
     if not sid:
         return
     with ACT_LOCK:
+        register=globals().get("_resume_register_session")
+        if register:
+            try:
+                register(sid)
+            except Exception:
+                log("Durable session registration unavailable; session has no recovery support.")
         WIRE_INITIALIZED[sid] = time.time()
         WIRE_INITIALIZED.move_to_end(sid)
         while len(WIRE_INITIALIZED) > WIRE_REGISTRY_LIMIT:
@@ -399,13 +590,38 @@ def call_end(rec: dict, ok: bool, text: str, msgs: list[dict]) -> None:
 
 def post_message(sender: str, text: str, target: str | None = None, kind: str = "info",
                  attachments: list[dict] | None = None) -> dict:
+    sync=globals().get("resume_sync")
+    if sync and sender=="user" and not sync():
+        raise ToolError("Persistent Activity inbox unavailable.",error_code="inbox_storage_unavailable")
     with ACT_LOCK:
+        # Never silently evict an unacknowledged, unexpired human message.
+        if sender=="user" and target and globals().get("_RESUME_SCOPE") and target not in _RESUME_SESSIONS:
+            raise ToolError("Selected Activity session is not a current issued recipient.",error_code="session_required")
+        if sender=="user" and target and target.startswith("legacy-"):
+            raise ToolError("Addressed Activity messages require a distinct MCP session; this stateless group is ambiguous.",error_code="session_required")
+        cutoff=time.time()-MSG_TTL
+        def removable(m):
+            if m["from"] != "user" or m["time"]<cutoff or m["status"] in ("revoked","cancelled","expired"):
+                return True
+            target=m.get("target")
+            return bool(target and target in (m.get("acked_by") or []))
+        cap = MESSAGES.maxlen or 400
+        if sender=="user" and sum(not removable(m) for m in MESSAGES)>=max(1,cap-50):
+            raise ToolError("Activity inbox capacity reached; acknowledge or revoke earlier messages.",error_code="inbox_capacity",retryable=True)
+        if len(MESSAGES)>=cap:
+            old=next((m for m in MESSAGES if removable(m)),None)
+            if old is None:
+                raise ToolError("Activity queue full; older unacknowledged messages were preserved.",error_code="inbox_capacity",retryable=True)
+            MESSAGES.remove(old)
         _COUNTERS["msg"] += 1
         m = {"id": _COUNTERS["msg"], "from": sender, "text": text, "kind": kind, "time": time.time(),
-             "target": target or None, "sid": target or None, "delivered_to": [],
+             "target": target or None, "sid": target or None, "delivered_to": [], "acked_by": [],
              "attachments": list(attachments or []),
              "status": "queued" if sender == "user" else "shown", "delivered": None, "call": None, "rev": 1}
         MESSAGES.append(m)
+        saver=globals().get("_resume_save_messages")
+        if sender=="user" and saver:
+            saver()
         MSG_COND.notify_all()
         snap = dict(m)
     BUS.emit("message", snap)
@@ -452,6 +668,9 @@ def revoke_message(mid: int, boot: str) -> dict | None:
                 gate["entries"] = entries
             else:
                 AWAITING_REPLY.pop(key,None)
+        saver=globals().get("_resume_save_messages")
+        if saver:
+            saver()
         snap = dict(m)
         MSG_COND.notify_all()
     # Never acquire the Swarm lock while holding ACT_LOCK.
@@ -464,7 +683,7 @@ def cancel_message(mid: int) -> bool:
     return revoke_message(mid, BUS.boot) is not None
 
 
-def _pending_for(key: str | None) -> list[dict]:
+def _pending_for(key: str | None, include_unacked: bool = False) -> list[dict]:
     fresh = time.time() - MSG_TTL
     out = []
     for m in MESSAGES:
@@ -473,17 +692,15 @@ def _pending_for(key: str | None) -> list[dict]:
         if m["status"] in ("cancelled", "expired", "revoked"):
             continue
         tgt = m.get("target")
-        if tgt is not None:
-            # Адресное сообщение конкретному чату: строго изолировано, другие чаты его никогда не увидят
-            if tgt == key and m["status"] == "queued":
-                out.append(m)
-        else:
-            # Рассылка «Все»: получает КАЖДЫЙ активный чат ровно 1 раз (не «съедается» первым)
-            delivered_to = m.get("delivered_to") or []
-            if key and key not in delivered_to:
-                out.append(m)
-            elif not key and m["status"] == "queued":
-                out.append(m)
+        if tgt is not None and (tgt != key or not key or key.startswith("legacy-")):
+            continue
+        if key and key in (m.get("acked_by") or []):
+            continue
+        delivered_to = m.get("delivered_to") or []
+        if key and (include_unacked or key not in delivered_to):
+            out.append(m)
+        elif not key and m["status"] == "queued" and tgt is None:
+            out.append(m)
     return out
 
 
@@ -492,12 +709,12 @@ REPLY_GATE_TTL = 300  # 5 минут: авто-сброс, если сессия
 
 
 def _arm_reply_gate(key: str | None, msgs: list[dict]) -> None:
-    if not key or not msgs:
+    if not key or not msgs or key.startswith('legacy-'):
         return
     with ACT_LOCK:
         prev = AWAITING_REPLY.get(key)
-        entries = list(prev.get("entries",[])) if (prev and time.time() - prev["time"] < REPLY_GATE_TTL) else []
-        live = {m["id"] for m in MESSAGES if m["from"] == "user" and m["status"] not in ("revoked","cancelled","expired")}
+        entries = list(prev.get("entries",[])) if prev else []
+        live = {m["id"] for m in _pending_for(key, include_unacked=True)}
         entries = [e for e in entries if e[0] in live]
         for m in msgs:
             if m["id"] not in live or any(e[0] == m["id"] for e in entries):
@@ -506,16 +723,38 @@ def _arm_reply_gate(key: str | None, msgs: list[dict]) -> None:
                 # Keep only the stable identifier. Never re-quote user text in a gate.
                 entries.append((m["id"], f"Activity message #{m['id']}"))
         if entries:
-            AWAITING_REPLY[key] = {"time": time.time(), "entries": entries[-5:]}
+            AWAITING_REPLY[key] = {"time": time.time(), "entries": entries}
         else:
             AWAITING_REPLY.pop(key,None)
 
 
-def _clear_reply_gate(key: str | None) -> bool:
+def _clear_reply_gate(key: str | None, mids=None) -> bool:
+    """A reply acknowledges only messages already delivered to this recipient."""
     if not key:
         return False
+    selected = None if mids is None else set(mids)
+    changed = False
     with ACT_LOCK:
-        return AWAITING_REPLY.pop(key, None) is not None
+        for m in MESSAGES:
+            if m["from"] != "user" or m["status"] in ("revoked", "cancelled", "expired"):
+                continue
+            if key not in (m.get("delivered_to") or []) or (selected is not None and m["id"] not in selected):
+                continue
+            if key not in (m.get("acked_by") or []):
+                m["acked_by"] = [*(m.get("acked_by") or []), key]
+                changed = True
+        saver=globals().get("_resume_save_messages")
+        if changed and saver:
+            saver()
+        gate = AWAITING_REPLY.get(key)
+        if gate:
+            pending = {m["id"] for m in _pending_for(key, include_unacked=True)}
+            entries = [e for e in gate.get("entries", []) if e[0] in pending]
+            if entries:
+                gate["entries"] = entries
+            else:
+                AWAITING_REPLY.pop(key, None)
+    return changed
 
 
 def _pending_reply_gate(key: str | None) -> list[str]:
@@ -525,15 +764,16 @@ def _pending_reply_gate(key: str | None) -> list[str]:
         rec = AWAITING_REPLY.get(key)
         if not rec:
             return []
-        if time.time() - rec["time"] > REPLY_GATE_TTL:
+        live = {m["id"] for m in _pending_for(key, include_unacked=True)}
+        entries = [e for e in rec.get("entries", []) if e[0] in live]
+        if not entries:
             AWAITING_REPLY.pop(key, None)
-            return []
-        return [entry[1] for entry in rec.get("entries", [])]
+        return [entry[1] for entry in entries]
 
 
-def take_user_messages(key: str | None, call_id: int | None = None) -> list[dict]:
+def take_user_messages(key: str | None, call_id: int | None = None, include_unacked: bool = False) -> list[dict]:
     with ACT_LOCK:
-        out = _pending_for(key)
+        out = _pending_for(key, include_unacked=include_unacked)
         now_t = time.time()
         for m in out:
             dt = list(m.get("delivered_to") or [])
@@ -545,6 +785,9 @@ def take_user_messages(key: str | None, call_id: int | None = None) -> list[dict
             else:
                 m.update(status="delivered", delivered=now_t, sid=key, call=call_id, delivered_to=dt)
             m["rev"] = int(m.get("rev",0)) + 1
+        saver=globals().get("_resume_save_messages")
+        if out and saver:
+            saver()
         snaps = [dict(m) for m in out]
     for snap in snaps:
         BUS.emit("message", snap)
@@ -607,13 +850,18 @@ def tool_message_user(args: dict) -> str:
     if kind not in ("info", "success", "warning", "question"):
         kind = "info"
     sess_key = getattr(CTX, "session", None)
-    was_gated = _clear_reply_gate(sess_key)
+    mids = args.get("reply_to_ids")
+    if mids is not None and (not isinstance(mids, list) or any(type(mid) is not int for mid in mids)):
+        raise ToolError("reply_to_ids must contain integer Activity message IDs")
     post_message("agent", text[:4000], sess_key, kind)
+    was_gated = _clear_reply_gate(sess_key, mids)
     icon = {"success": "✅ ", "warning": "⚠️ ", "question": "❓ "}.get(kind, "")
     notify("ИИ-агент" + (" спрашивает" if kind == "question" else ""), icon + text[:300])
-    log(f"ИИ-агент → тебе: {text[:200]}")
+    log("Activity reply delivered")
     shown = "in the ncodex window" + (" and as a desktop notification" if CFG.get("notify", True) else "")
     if was_gated:
+        if _pending_reply_gate(sess_key):
+            return f"Reply delivered to the user {shown}. Other messages await replies; call check_user_messages."
         return (f"Reply delivered to the user {shown}. "
                 "All tools are unlocked — now automatically continue your task taking the user's message into account.")
     tip = (" To wait for the answer call check_user_messages(wait_sec=25); the user may also reply in chat."
@@ -626,13 +874,13 @@ def tool_check_user_messages(args: dict) -> str:
     key = getattr(CTX, "session", None)
     deadline = time.time() + wait
     with ACT_LOCK:
-        while not _pending_for(key) and not _pending_revocations(key):
+        while not _pending_for(key, include_unacked=True) and not _pending_revocations(key):
             left = deadline - time.time()
             if left <= 0:
                 break
             MSG_COND.wait(left)
     rec = getattr(CTX, "call", None)
-    msgs = take_user_messages(key, rec["id"] if rec else None)
+    msgs = take_user_messages(key, rec["id"] if rec else None, include_unacked=True)
     notices = take_revocation_notices(key)
     if not msgs:
         return notices or ("No new messages from the user" + (f" (waited {wait}s)." if wait else "."))
@@ -812,6 +1060,13 @@ def _win_overlay_on() -> bool:
 
 def tool_ncodex_help(args: dict) -> str:
     topic = str(args.get("topic") or "all").strip().lower()
+    if topic == "tool":
+        name=str(args.get("tool") or "")
+        active=[{k:v for k,v in t.items() if not k.startswith("_")} for t in tool_defs()]
+        schema=_compact.full_schema(active,name)
+        if schema is None:
+            raise ToolError("Tool is not active; check the selected profile.",error_code="tool_disabled")
+        return json.dumps(schema,ensure_ascii=False,separators=(",",":"))
     if topic == "patch":
         return PATCH_HELP
     if topic == "sculta":
@@ -854,7 +1109,9 @@ def tool_ncodex_help(args: dict) -> str:
         "- topic='win': Real Windows desktop UIA/OCR (win_look, win_act)\n"
         "- topic='screen': Hidden agent desktop & Chromium CDP (screen_open, screen_look, screen_act)\n"
         "- topic='smart_context': Compact evidence from an explicit source project\n"
-        "- topic='profiles': Tool profiles & context token savings\n\n"
+        "- topic='profiles': Tool profiles & estimated schema size savings.\n"
+        "- topic='tool', tool='<name>': Full active tool schema on demand.\n"
+        "Compact profiles preserve types and required parameters. Explicit read-result receipts recompute the authorized read and can save repeated response bytes, not computation. Omit previous receipt for full output.\n\n"
         "Tip: call workspace_info first for the live Capabilities Map of this PC."
     )
 
@@ -905,6 +1162,9 @@ TOOL_PROFILES: dict[str, dict] = {
     },
 }
 
+TOOL_PROFILES["compact_code"]={**TOOL_PROFILES["code"],"label":"Compact Code","desc":"Code tools with shorter descriptions; full schema via ncodex_help.","compact":True}
+TOOL_PROFILES["compact_swarm"]={**TOOL_PROFILES["swarm"],"label":"Compact Swarm","desc":"Swarm and code with shorter descriptions; full schema on demand.","compact":True}
+
 
 def tool_profiles_meta() -> list[dict]:
     """Сводка профилей для UI (число инструментов и примерный размер схемы в токенах)."""
@@ -916,11 +1176,10 @@ def tool_profiles_meta() -> list[dict]:
     out = []
     for key, meta in TOOL_PROFILES.items():
         allowed = meta["tools"]
-        subset = all_defs if allowed is None else [t for t in all_defs if t["name"] in allowed]
-        chars = sum(
-            len(json.dumps({k: v for k, v in t.items() if not k.startswith("_")}, ensure_ascii=False, separators=(",", ":")))
-            for t in subset
-        )
+        subset = all_defs if allowed is None else [t for t in all_defs if t["name"] in allowed or t["name"] in ("operation_status","result_page")]
+        public=[{k:v for k,v in t.items() if not k.startswith("_")} for t in subset]
+        selected=_compact.catalogue(public,{},compact_default=bool(meta.get("compact")))["tools"]
+        chars=sum(len(json.dumps(t,ensure_ascii=False,separators=(",",":"))) for t in selected)
         est_tok = max(1, chars // 4)
         saved_pct = 0 if total_chars <= 0 else max(0, int(round((1.0 - chars / total_chars) * 100)))
         out.append({
@@ -934,6 +1193,236 @@ def tool_profiles_meta() -> list[dict]:
     return out
 
 
+_RECEIPTS = collections.OrderedDict()
+_RECEIPT_LOCK = threading.RLock()
+_RECEIPT_TTL = 3600
+_RESULT_PAGES = collections.OrderedDict()
+_RESULT_LOCK = threading.RLock()
+_RESULT_TTL = 900
+_RESULT_TOTAL_LIMIT = 8 * 1024 * 1024
+
+
+def _issued_identity():
+    sid = getattr(CTX, "wire_sid", None)
+    with ACT_LOCK:
+        resolve=globals().get("_resume_identity")
+        if resolve and resolve(sid)!=getattr(CTX,"session",None):
+            return None
+        return getattr(CTX, "session", None) if sid in WIRE_INITIALIZED else None
+
+
+def tool_operation_status(args):
+    key = _issued_identity()
+    if not key:
+        raise ToolError("Operation receipts require the current server-issued MCP session. Reconnect with that session ID.", error_code="session_required")
+    action = str(args.get("action") or "status")
+    now = time.time()
+    with _RECEIPT_LOCK:
+        for op, item in list(_RECEIPTS.items()):
+            if item["state"] != "running" and now - item["time"] > _RECEIPT_TTL:
+                _RECEIPTS.pop(op, None)
+        if action == "reserve":
+            if len(_RECEIPTS) >= 1024:
+                raise ToolError("Operation receipt capacity exhausted; wait for existing receipts to expire.", error_code="receipt_capacity", retryable=True)
+            op = uuid.uuid4().hex
+            _RECEIPTS[op] = {"owner":key,"state":"not_started","time":now}
+            try:
+                _resume_save_receipts(_RESUME_SCOPE)
+            except Exception:
+                _RECEIPTS.pop(op,None)
+                raise ToolError("Receipt reservation was not saved; no operation started.",error_code="receipt_storage_unavailable")
+            return json.dumps({"operation_id":op,"state":"not_started","expires_sec":_RECEIPT_TTL}, separators=(",", ":"))
+        if action != "status":
+            raise ToolError("action must be reserve or status")
+        op = str(args.get("operation_id") or "")
+        item = _RECEIPTS.get(op)
+        if not item or item["owner"] != key:
+            raise ToolError("Receipt unavailable or expired; outcome unknown. Do not replay an earlier state-changing request.", error_code="receipt_unknown", outcome_unknown=True)
+        status = {"operation_id":op,"state":item["state"],**item.get("status",{})}
+        return ToolOutcome(json.dumps(status,separators=(",",":")), message=f"Operation state: {item['state']}.",
+                           execution_state=item["state"], operation_id=op,
+                           outcome_unknown=bool(status.get("outcome_unknown", item["state"] in ("running","unknown"))))
+
+
+_TRANSPORT_GATE = threading.Lock()
+_TRANSPORT_ACTIVE = 0
+_TRANSPORT_SWITCHING = False
+
+
+def transport_switch_begin(automatic=False):
+    global _TRANSPORT_SWITCHING
+    with _TRANSPORT_GATE:
+        if _TRANSPORT_SWITCHING or _TRANSPORT_ACTIVE:
+            return False
+        if automatic:
+            if _RESUME_FAILED or _AUTO_SWITCH_BLOCKED:
+                return False
+            with _RECEIPT_LOCK:
+                if any(item.get("state") in ("running","unknown") or
+                       (item.get("status") or {}).get("outcome_unknown")
+                       for item in _RECEIPTS.values()):
+                    return False
+        _TRANSPORT_SWITCHING = True
+        return True
+
+
+def transport_switch_end():
+    global _TRANSPORT_SWITCHING
+    with _TRANSPORT_GATE:
+        _TRANSPORT_SWITCHING = False
+
+
+def _dispatch_guarded(mcp, params, ctx):
+    global _TRANSPORT_ACTIVE,_AUTO_SWITCH_BLOCKED
+    with _TRANSPORT_GATE:
+        if _TRANSPORT_SWITCHING and not ctx.get("internal"):
+            return _tool_result("Transport switch in progress; request not started.",ok=False,
+                                error_code="transport_switching",retryable=True)
+        _TRANSPORT_ACTIVE += 1
+        args=params.get("arguments")
+        name=params.get("name")
+        tool=getattr(mcp,"by_name",{}).get(name,{})
+        ann=tool.get("annotations") or {}
+        receipt=isinstance(args,dict) and bool(args.get("ncodex_operation_id"))
+        # Without a durable receipt, a new endpoint cannot know whether the
+        # original response reached its caller. Conservatively stop future
+        # automatic route switches for this auth scope, even if this call
+        # reports success. The user can still explicitly choose a provider.
+        safe=bool(ann.get("readOnlyHint") and ann.get("idempotentHint")) or name in ("operation_status","result_page")
+        if not ctx.get("internal") and not safe and not receipt and not _AUTO_SWITCH_BLOCKED:
+            _AUTO_SWITCH_BLOCKED=True
+            try:
+                if _RESUME_SCOPE and not _RESUME_FAILED:
+                    _RESUME_STORE.commit(_RESUME_SCOPE,transport_uncertain=True)
+            except Exception:
+                log("Automatic failover blocked: unreceipted action; persistence unavailable.")
+    try:
+        return _dispatch_reserved(mcp,params,ctx)
+    finally:
+        with _TRANSPORT_GATE:
+            _TRANSPORT_ACTIVE -= 1
+
+
+def _dispatch_reserved(mcp, params, ctx):
+    global _AUTO_SWITCH_BLOCKED
+    args = params.get("arguments")
+    if not isinstance(args, dict) or "ncodex_operation_id" not in args:
+        return mcp.call_tool(params, ctx)
+    args = dict(args)
+    op = args.pop("ncodex_operation_id")
+    sid = ctx.get("sid")
+    key = ctx.get("key")
+    # A valid user-issued receipt is a prerequisite to starting work; unknown
+    # IDs (including those from a previous boot) are never treated as new work.
+    def refused(code, message, unknown=False):
+        return {"content":[{"type":"text","text":message}],"isError":True,
+                "structuredContent":{"ok":False,"error_code":code,"message":message,"retryable":False,
+                                     "outcome_unknown":unknown,"result_id":None,"operation_id":op if isinstance(op,str) else None}}
+    if not isinstance(op,str) or not re.fullmatch(r"[a-f0-9]{32}",op):
+        return refused("invalid_receipt","Invalid Ncodex operation receipt.")
+    with ACT_LOCK:
+        known_session = sid in WIRE_INITIALIZED and _resume_identity(sid)==key
+    if not known_session or not key or ctx.get("internal"):
+        return refused("session_required","Receipt execution requires the original issued MCP session.")
+    digest = hashlib.sha256(json.dumps([params.get("name"),args],sort_keys=True,separators=(",",":"),ensure_ascii=False).encode("utf-8")).hexdigest()
+    receipt_scope=_RESUME_SCOPE
+    with _RECEIPT_LOCK:
+        item = _RECEIPTS.get(op)
+        if (not item or item["owner"] != key or
+            (item["state"] != "running" and time.time()-item["time"] > _RECEIPT_TTL)):
+            return refused("receipt_unknown","Unknown or expired receipt; operation was not dispatched by this request. Prior outcome may be unknown.",True)
+        if item["state"] != "not_started":
+            if item.get("digest") != digest:
+                return refused("receipt_conflict","Receipt already used with different arguments.")
+            status = dict(item.get("status") or {})
+            status.update(operation_id=op,execution_state=item["state"])
+            status.setdefault("ok",False)
+            status.setdefault("error_code","operation_in_progress")
+            status.setdefault("message","Receipt already dispatched. No repeated execution.")
+            status.setdefault("retryable",False)
+            status.setdefault("outcome_unknown",item["state"] in ("running","unknown"))
+            status.setdefault("result_id",None)
+            return {"content":[{"type":"text","text":json.dumps(status,separators=(",",":"))}],
+                    "structuredContent":status,"isError":not status["ok"]}
+        item.update(state="running",digest=digest,time=time.time())
+        try:
+            # Atomic durable write BEFORE dispatch, including crash uncertainty.
+            _resume_save_receipts(receipt_scope)
+        except Exception:
+            item.update(state="not_started",time=time.time())
+            item.pop("digest",None)
+            return refused("receipt_storage_unavailable","Receipt start was not durably recorded; this request did not dispatch.")
+    status = {"ok":False,"error_code":"operation_failed_unknown","retryable":False,"outcome_unknown":True,"result_id":None}
+    try:
+        res = mcp.call_tool({**params,"arguments":args}, ctx)
+        status = dict(res.get("structuredContent") or {})
+        status.setdefault("ok",not res.get("isError"))
+        status.setdefault("error_code",None if status["ok"] else "tool_error")
+        status.setdefault("message","Operation completed; inspect its status.")
+        status.setdefault("retryable",False)
+        status.setdefault("outcome_unknown",False)
+        status.setdefault("result_id",None)
+        status["operation_id"] = op
+        res["structuredContent"] = status
+        return res
+    except Exception:
+        status = {"ok":False,"error_code":"operation_failed_unknown","message":"Operation response failed; effects unknown.",
+                  "retryable":False,"outcome_unknown":True,"result_id":None}
+        raise
+    finally:
+        with _RECEIPT_LOCK:
+            # Keep only bounded receipt metadata, not desktop images, secrets,
+            # arbitrary structured content or complete command output.
+            allowed=("ok","error_code","retryable","outcome_unknown","result_id","exit_code","timed_out","job_id","failed_count","skipped_count","stopped_at")
+            conf = {k:status[k] for k in allowed if k in status}
+            item.update(state="finished",time=time.time(),status=conf)
+            uncertain=bool(conf.get("outcome_unknown"))
+            if uncertain:
+                _AUTO_SWITCH_BLOCKED=True
+            try:
+                _resume_save_receipts(receipt_scope,uncertain=uncertain)
+            except Exception:
+                # Previously committed running receipt remains unknown after
+                # restart. In-memory completion cannot authorize re-execution.
+                log("Receipt completion persistence failed; its durable outcome is unknown.")
+
+
+def _store_result_page(text, owner=None):
+    owner = owner or _issued_identity()
+    if not owner or owner.startswith("legacy-"):
+        return None
+    # Bounded RAM, no raw outputs written to a secondary disk location.
+    clipped = len(text) > 262144
+    stored = text[:262144]
+    rid = uuid.uuid4().hex
+    with _RESULT_LOCK:
+        now=time.monotonic()
+        for k,v in list(_RESULT_PAGES.items()):
+            if now-v["time"] > _RESULT_TTL:
+                _RESULT_PAGES.pop(k,None)
+        _RESULT_PAGES[rid]={"owner":owner,"text":stored,"time":now,"clipped":clipped,"original_chars":len(text)}
+        while len(_RESULT_PAGES)>64 or sum(len(x["text"])*4 for x in _RESULT_PAGES.values()) > _RESULT_TOTAL_LIMIT:
+            _RESULT_PAGES.popitem(last=False)
+    return rid
+
+
+def tool_result_page(args):
+    owner = _issued_identity()
+    rid = str(args.get("result_id") or "")
+    offset = _int(args,"offset",0,0,262144)
+    limit = _int(args,"limit",4000,100,16000)
+    with _RESULT_LOCK:
+        item = _RESULT_PAGES.get(rid)
+        if not owner or not item or item["owner"] != owner or time.monotonic()-item["time"]>_RESULT_TTL:
+            raise ToolError("Result unavailable, expired or belongs to another session; do not rerun a mutation just to recover its output.", error_code="result_unavailable")
+        text = item["text"]
+        page = text[offset:offset+limit]
+        next_offset=min(len(text),offset+len(page))
+        return ToolOutcome(page, message="Saved result page.", result_id=rid,next_offset=next_offset,
+                           has_more=next_offset<len(text),stored_chars=len(text),original_chars=item["original_chars"],
+                           clipped=item["clipped"])
+
+
 def tool_defs(include_all: bool = False) -> list[dict]:
     read_only = bool(CFG.get("read_only")) and not include_all
     cmds = command_mode() != "off" or include_all
@@ -943,7 +1432,7 @@ def tool_defs(include_all: bool = False) -> list[dict]:
     defs: list[dict] = []
 
     def add(name, title, kind, ann, desc, schema, fn):
-        if allowed_set is not None and name not in allowed_set:
+        if allowed_set is not None and name not in allowed_set and name not in ("operation_status","result_page"):
             return
         if kind == "write" and read_only:
             return
@@ -951,6 +1440,8 @@ def tool_defs(include_all: bool = False) -> list[dict]:
             return
         if kind == "screen" and not screen:
             return
+        if kind in ("write","cmd","screen","coord") and not ann.get("readOnlyHint"):
+            schema["properties"]["ncodex_operation_id"] = _ps("Optional reserved operation receipt; see operation_status")
         defs.append({"name": name, "description": desc, "inputSchema": schema,
                      "annotations": dict(ann, title=title), "_fn": fn})
 
@@ -960,13 +1451,20 @@ def tool_defs(include_all: bool = False) -> list[dict]:
         _obj({}), tool_workspace_info)
     add("ncodex_help", "Справка", "read", ANN_RO,
         "On-demand syntax/reference for Ncodex subsystems.",
-        _obj({"topic": {"type": "string", "enum": ["all", "swarm", "sculta", "patch", "mcp_hub", "screen", "win", "profiles", "smart_context"]}}),
+        _obj({"topic": {"type": "string", "enum": ["all", "swarm", "sculta", "patch", "mcp_hub", "screen", "win", "profiles", "smart_context", "tool"]},"tool":_ps("Active tool name for topic=tool")}),
         tool_ncodex_help)
+    add("operation_status", "Operation receipt", "read", ANN_MSG,
+        "Reserve a one-use receipt before an important mutation; query status after timeout. Same MCP session only.",
+        _obj({"action":{"type":"string","enum":["reserve","status"]},"operation_id":_ps("Reserved receipt")}), tool_operation_status)
+    add("result_page", "Saved result page", "read", ANN_RO,
+        "Read an existing bounded result by ID; never repeat a mutation to recover output.",
+        _obj({"result_id":_ps(),"offset":_pi("0-based character offset"),"limit":_pi("100-16000")},("result_id",)), tool_result_page)
     add("swarm_read", "Рой: чтение и ожидание", "read", ANN_RO,
         "Read-only Swarm queries & polling (safe for all MCP clients). Pass since_ver for minimal delta replies.",
-        _obj({"action": {"type": "string", "enum": ["status", "wait", "inbox", "board_list", "decisions_list", "subagents", "heartbeat"]},
+        _obj({"action": {"type": "string", "enum": ["status", "wait", "inbox", "board_list", "decisions_list", "subagents", "heartbeat", "task", "results"]},
               "agent_id": _ps("From join"),
-              "since_ver": _pi("Last v for delta"),
+              "since_ver": _pi("Last v for delta"), "task_id": _ps(), "request_id": _ps(),
+              "cursor": _ps(), "limit": _pi(), "lease_id": _ps(),
               "timeout_sec": _pi("wait: 3-35s (def 28)"),
               "full": _pb()}),
         lambda a: SWARM.tool_swarm_read(
@@ -980,12 +1478,14 @@ def tool_defs(include_all: bool = False) -> list[dict]:
                          "enum": ["join", "resume", "rename", "assign", "board", "lock", "unlock", "say", "report",
                                   "decisions", "build_lock", "subagent", "dismiss", "leave", "shutdown",
                                   "status", "wait", "heartbeat", "inbox"]},
-              "agent_id": _ps("From join"),
+              "agent_id": _ps("From join"), "resume_token": _ps("Resume credential returned by join; keep private"),
               "role": _ps("leader|unassigned|subagent|Backend|UI|QA"),
               "specialty": {"type": "string", "enum": ["general", "scout", "qa", "reviewer", "3d", "ui", "backend", "refactor"]},
               "name": _ps("Short 1-3 word task name"), "focus": _ps(), "target": _ps("Agent name/id"),
               "op": _ps("board/decisions/build_lock/subagent sub-op"),
               "task_id": _ps("e.g. T1"), "request_id": _ps("e.g. SR1"), "task": _ps("Sub-agent task"),
+              "operation_id": _ps("Stable id for task claim/subagent request"), "lease_id": _ps(),
+              "revision": _ps(), "context_ref": _ps(), "scope": {"type": "array", "items": {"type": "string"}}, "expected_result": _ps(),
               "summary": _ps("Sub-agent return report"), "ok": _pb(),
               "allow_write_paths": {"type": "array", "items": {"type": "string"}},
               "result_files": {"type": "array", "items": {"type": "string"}},
@@ -1015,7 +1515,7 @@ def tool_defs(include_all: bool = False) -> list[dict]:
         tool_list_dir)
     add("read_file", "Прочитать файл", "read", ANN_RO,
         "Read numbered text lines (do not copy line numbers into edits).",
-        _obj({"path": _ps(), "offset": _pi("1-based"), "limit": _pi("def 800, max 5000"), "count_total": _pb("Count total lines (default true; false stops at requested page)")}, ("path",)),
+        _obj({"path": _ps(), "offset": _pi("1-based"), "limit": _pi("def 800, max 5000"), "count_total": _pb("Count total lines; defaults false with an explicit limit, true otherwise"), "include_revision": _pb("Include SHA256 revision for optimistic writes")}, ("path",)),
         tool_read_file)
     add("smart_context", "Контекст проекта", "read", ANN_RO,
         "Find compact code evidence (paths, lines, relevant symbols) in one explicit project. "
@@ -1023,7 +1523,11 @@ def tool_defs(include_all: bool = False) -> list[dict]:
         _obj({"root": _ps("Project directory inside the workspace (not home or disk root)"),
               "query": _ps("Use identifiers, filenames, or translate prose to keywords in the code’s language (1–1024 chars)"),
               "max_chars": {"type": "integer", "minimum": 512, "maximum": 16000, "default": 8000},
-              "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 6}}, ("root", "query")),
+              "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 6},
+              "mode": {"type": "string", "enum": ["auto","overview","definition","references","dependencies","tests","affected"], "default":"auto"},
+              "format": {"type": "string", "enum": ["text","json"], "default":"text"},
+              "cursor": {"type":"string","maxLength":256}, "max_ms":{"type":"integer","minimum":100,"maximum":6000,"default":6000},
+              "refresh": _pb("Force re-scan instead of recent snapshot")}, ("root", "query")),
         tool_smart_context)
     add("file_outline", "Карта кода", "read", ANN_RO,
         "Fast symbol/heading outline with line numbers. Use before read_file on large files.",
@@ -1040,17 +1544,17 @@ def tool_defs(include_all: bool = False) -> list[dict]:
         tool_search_text)
     add("write_file", "Пишет файл", "write", ANN_WR,
         "Create or overwrite file (backed up; prefer edit_file/apply_patch for edits).",
-        _obj({"path": _ps(), "content": _ps(), "create_dirs": _pb("def true")}, ("path", "content")),
+        _obj({"path": _ps(), "content": _ps(), "create_dirs": _pb("def true"), "expected_revision": _ps("SHA256 from read_file; missing for absent file")}, ("path", "content")),
         tool_write_file)
     add("edit_file", "Правка файла", "write", ANN_WR,
         "Atomic exact text replacements, returns diff.",
-        _obj({"path": _ps(),
+        _obj({"expected_revision": _ps("Expected SHA256 revision"), "path": _ps(),
               "edits": {"type": "array", "items": _obj({"old_text": _ps(), "new_text": _ps(), "replace_all": _pb()}, ("old_text", "new_text"))},
               "old_text": _ps(), "new_text": _ps(), "replace_all": _pb(), "dry_run": _pb()}, ("path",)),
         tool_edit_file)
     add("apply_patch", "Применить патч", "write", ANN_WR,
         "Atomic multi-file patch ('*** Begin Patch' or unified diff). Syntax: ncodex_help(topic='patch').",
-        _obj({"patch": _ps(), "base_dir": _ps(), "dry_run": _pb()}, ("patch",)),
+        _obj({"expected_revisions": {"type":"object","additionalProperties":{"type":"string"}}, "confirm": _pb("Confirm explicit deletion under confirm_delete policy"), "patch": _ps(), "base_dir": _ps(), "dry_run": _pb()}, ("patch",)),
         tool_apply_patch)
     add("move_path", "Переместить", "write", ANN_WR,
         "Move/rename file or folder inside roots.",
@@ -1088,7 +1592,8 @@ def tool_defs(include_all: bool = False) -> list[dict]:
         _obj({"calls": {"type": "array", "items": _obj({"tool": _ps(), "arguments": {"type": "object"}}, ("tool",))},
               "sequential": _pb("run calls strictly in order (def false)"),
               "stop_on_error": _pb("stop sequential chain on first error (def true when sequential=true)"),
-              "max_workers": _pi("1-8 (default 4, or 6 for a desktop-only parallel batch)")}, ("calls",)),
+              "max_workers": _pi("1-8 (default 4, or 6 for a desktop-only parallel batch)"),
+              "max_chars": _pi("Total response text budget, default 12000")}, ("calls",)),
         tool_batch_run)
     add("job_output", "Вывод фоновой задачи", "cmd", ANN_RO,
         "Read background job output (omit job_id to list all).",
@@ -1237,11 +1742,12 @@ def tool_defs(include_all: bool = False) -> list[dict]:
     # ── User Communication & Misc ──
     add("message_user", "Сообщение пользователю", "read", ANN_MSG,
         "Send short update or reply to user in ncodex window.",
-        _obj({"text": _ps(), "kind": {"type": "string", "enum": ["info", "success", "warning", "question"]}}, ("text",)),
+        _obj({"text": _ps(), "kind": {"type": "string", "enum": ["info", "success", "warning", "question"]},
+              "reply_to_ids":{"type":"array","items":{"type":"integer"}}}, ("text",)),
         tool_message_user)
     add("check_user_messages", "Проверить сообщения", "read", ANN_MSG,
         "Check/wait for user messages from ncodex window.",
-        _obj({"wait_sec": _pi("0-25")}),
+        _obj({"wait_sec": _pi("0-25; unacked messages are replayed")}),
         tool_check_user_messages)
     add("get_ai_email_account", "Почта для ИИ", "read", ANN_RO,
         "Return dedicated AI email credentials when enabled in Settings.",
@@ -1323,8 +1829,11 @@ def _batch_lock_keys(tool_name: str, tool_args: dict) -> list[str]:
 def _get_batch_locks(keys: list[str]) -> list[threading.Lock]:
     if not keys:
         return []
+    # Bounded stripe pool. Deduplicate and sort stripe IDs, not paths;
+    # different files can collide safely without recursive lock acquisition.
+    stripes=sorted({hash(str(key))%128 for key in keys})
     with _BATCH_LOCKS_GUARD:
-        return [_BATCH_PATH_LOCKS.setdefault(k, threading.Lock()) for k in keys]
+        return [_BATCH_PATH_LOCKS.setdefault(k, threading.Lock()) for k in stripes]
 
 
 def _spill_batch_output(idx: int, tool_name: str, text: str, keep_chars: int) -> str:
@@ -1411,14 +1920,24 @@ def tool_batch_run(args: dict):
                 chk_args = dict(targs, agent_id=parent_aid) if (parent_aid and "agent_id" not in targs) else targs
                 if tname in ("win_act", "win_look"):
                     chk_args = {k: v for k, v in chk_args.items() if k not in ("agent_id", "cursor_id")}
+                validator = getattr(SWARM, "validate_agent_binding", None)
+                aid = chk_args.get("agent_id")
+                rejoining = tname == "swarm" and chk_args.get("action") in ("join","resume")
+                if aid and validator and not rejoining:
+                    err = validator(parent_key, aid)
+                    if err:
+                        return {"index":idx,"tool":tname,"ok":False,"ms":int((time.time()-t0)*1000),"result":str(err)}
                 lock_err = SWARM.check_file_locks(parent_key, tname, chk_args)
                 if lock_err:
                     return {
                         "index": idx, "tool": tname, "ok": False,
                         "ms": int((time.time() - t0) * 1000), "result": lock_err,
                     }
+            marker = getattr(SWARM, "mark_agent_execution", None)
+            if parent_key and parent_aid and marker and tname in ("write_file", "edit_file", "apply_patch", "delete_path", "move_path", "make_dir", "run_command", "mcp_hub", "sculta"):
+                marker(parent_key, parent_aid)
             # internal=True: не срываем Reply Gate посередине батча (сообщения доставит сам batch_run в конце)
-            sub_ctx = {"key": parent_key, "ip": wire_peer, "sid": wire_sid, "internal": True}
+            sub_ctx = {"key": parent_key, "ip": wire_peer, "sid": wire_sid, "internal": True, "batch": True}
             if tname in ("win_act", "win_look") and parent_aid and not ({"agent_id", "cursor_id"} & targs.keys()):
                 targs = dict(targs, cursor_id=parent_aid)
             res = mcp.call_tool({"name": tname, "arguments": targs}, sub_ctx)
@@ -1439,6 +1958,7 @@ def tool_batch_run(args: dict):
                 "index": idx,
                 "tool": tname,
                 "ok": not is_err,
+                **({"status": res["structuredContent"]} if isinstance(res.get("structuredContent"), dict) else {}),
                 **({"desktop": res["structuredContent"]} if tname == "win_act" and "structuredContent" in res else {}),
                 "ms": int((time.time() - t0) * 1000),
                 "result": "\n".join(texts),
@@ -1474,11 +1994,11 @@ def tool_batch_run(args: dict):
             results = list(pool.map(_exec_one, normalized))
 
     # Ограничиваем суммарный размер JSON-ответа batch_run, чтобы не раздувать контекст ИИ
-    budget = min(max(24000, _out_limit()), 80000)
+    budget = _int(args, "max_chars", 12000, 2000, 80000)
     total_res_chars = sum(len(str(r.get("result") or "")) for r in results)
     truncated_any = False
     if total_res_chars > budget:
-        per_item_cap = max(1500, budget // max(1, len(results)))
+        per_item_cap = max(128, budget // max(1, len(results)))
         for r in results:
             txt = str(r.get("result") or "")
             if len(txt) > per_item_cap:
@@ -1487,7 +2007,14 @@ def tool_batch_run(args: dict):
                     note = "\n[... clipped by batch budget; repeat smart_context with a smaller limit ...]"
                     r["result"] = txt[:max(0, per_item_cap - len(note))] + note
                 else:
-                    r["result"] = _spill_batch_output(int(r.get("index", 0)), str(r.get("tool", "tool")), txt, per_item_cap)
+                    name = str(r.get("tool", ""))
+                    sid_is_issued = wire_sid in WIRE_INITIALIZED
+                    may_store = name in ("run_command","job_output","list_dir","file_outline","read_file","search_text","find_files","mcp_hub")
+                    rid = _store_result_page(txt, parent_key) if may_store and sid_is_issued and parent_key else None
+                    note = ("\n[Result page: " + rid + "]") if rid else "\n[Output clipped; no saved page for this request.]"
+                    r["result"] = txt[:max(0, per_item_cap-len(note))] + note
+                    if rid:
+                        r["result_id"] = rid
                 r["truncated"] = True
                 truncated_any = True
 
@@ -1510,8 +2037,15 @@ def tool_batch_run(args: dict):
             payload["skipped_count"] = skipped_count
     if truncated_any:
         payload["budget_chars"] = budget
-    out_json = json.dumps(payload, ensure_ascii=False, indent=2)
-    return (out_json, collected_images) if collected_images else out_json
+    out_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    failed_count = len(results) - ok_count
+    unknown = any(bool((r.get("status") or {}).get("outcome_unknown")) for r in results)
+    outcome = ToolOutcome(out_json, ok=failed_count == 0,
+                          error_code="batch_failed" if failed_count else None,
+                          message=f"{ok_count}/{len(results)} completed; {skipped_count} skipped.",
+                          retryable=False, outcome_unknown=unknown, failed_count=failed_count,
+                          skipped_count=skipped_count, stopped_at=stopped_at)
+    return (outcome, collected_images) if collected_images else outcome
 
 
 def build_instructions() -> str:
@@ -1523,7 +2057,7 @@ def build_instructions() -> str:
         "Start with workspace_info for the live Capabilities Map; call ncodex_help(topic) for full specs (swarm/patch/sculta/mcp_hub/win/screen)."
     ]
     if "smart_context" in active:
-        parts.append("Start cross-file work with smart_context(root, query); translate prose to code keywords; verify with read_file.")
+        parts.append("Known exact literal/path: use search_text/find_files then targeted read_file. Unfamiliar cross-file work: smart_context(root, query, max_chars=2400), exact next_read ranges (count_total=false), file_outline if needed. Patch only affected code; keep QA output compact.")
     if "swarm_read" in active or "swarm" in active:
         parts.append("Swarm: use swarm_read (read-only status/wait/inbox with since_ver delta) + swarm (join/resume/assign/board/lock/say/report).")
     if "batch_run" in active:
@@ -1606,9 +2140,23 @@ def _short_args(args: dict) -> str:
     return ""
 
 
+def _tool_result(text, *, ok=True, error_code=None, retryable=False, outcome_unknown=False, result_id=None):
+    return {"content":[{"type":"text","text":str(text)}],"isError":not ok,
+            "structuredContent":{"ok":bool(ok),"error_code":error_code,"message":str(text)[:300],
+                                 "retryable":retryable,"outcome_unknown":outcome_unknown,"result_id":result_id}}
+
+
+def _bound_error_text(text, limit=3000):
+    text = str(text)
+    if len(text) <= limit:
+        return text
+    return text[:limit-700] + "\n[... error details clipped ...]\n" + text[-650:]
+
+
 class McpServer:
     def __init__(self):
         self.desktop_cursors = DesktopCursors(self._release_desktop_cursor)
+        resume_sync()
         self.refresh()
 
     @staticmethod
@@ -1621,11 +2169,47 @@ class McpServer:
                 log(f"Desktop cursor cleanup failed: {type(exc).__name__}")
 
     def refresh(self) -> None:
-        """Перечитать набор инструментов (после смены read_only / commands в настройках)."""
-        tools = tool_defs()
-        self.all_names = {t["name"] for t in tool_defs(include_all=True)}
-        self.tools = tools
-        self.by_name = {t["name"]: t for t in tools}
+        """Atomically swap the catalogue and wake subscribed MCP GETs."""
+        tools=tool_defs()
+        all_names={t["name"] for t in tool_defs(include_all=True)}
+        revision=hashlib.sha256(json.dumps(
+            [str(CFG.get("tool_profile") or "all").strip().lower(),
+             [{k:v for k,v in t.items() if not k.startswith("_")} for t in tools]],sort_keys=True,
+            ensure_ascii=False,separators=(",",":")).encode("utf-8")).hexdigest()[:16]
+        if not hasattr(self,"_schema_seen"):
+            self._schema_seen=collections.OrderedDict()
+            self._schema_lock=threading.RLock()
+            self._schema_cond=threading.Condition(self._schema_lock)
+            self._schema_waiters=set()
+        with _RESULT_LOCK:
+            _RESULT_PAGES.clear()
+        with self._schema_cond:
+            old=getattr(self,"schema_revision",None)
+            self.schema_revision=revision
+            self.all_names=all_names
+            self.tools=tools
+            self.by_name={t["name"]:t for t in tools}
+            if old!=revision:
+                self._schema_cond.notify_all()
+
+    def wait_for_schema(self,sid,timeout=18.0):
+        # At most one subscriber per session; reserve relay slots for tools.
+        with self._schema_cond:
+            if sid in self._schema_waiters or len(self._schema_waiters)>=8:
+                return "busy"
+            self._schema_waiters.add(sid)
+            try:
+                if sid not in self._schema_seen:
+                    self._schema_seen[sid]=self.schema_revision
+                deadline=time.monotonic()+min(18,max(0,timeout))
+                while self._schema_seen.get(sid)==self.schema_revision:
+                    left=deadline-time.monotonic()
+                    if left<=0:
+                        return "idle"
+                    self._schema_cond.wait(left)
+                return "changed"
+            finally:
+                self._schema_waiters.discard(sid)
 
     def public_tools(self) -> list[dict]:
         return [{k: v for k, v in t.items() if not k.startswith("_")} for t in self.tools]
@@ -1651,7 +2235,11 @@ class McpServer:
             if not isinstance(method, str):
                 raise RpcError(-32600, "Invalid Request: method must be a string")
             if method != "initialize" and not ctx.get("internal"):
-                ctx["key"] = session_touch(ctx.get("sid"), ctx.get("ip", "?"))
+                sid=ctx.get("sid")
+                was_known=sid in WIRE_INITIALIZED
+                ctx["key"] = session_touch(sid, ctx.get("ip", "?"))
+                if sid and not was_known and sid in WIRE_INITIALIZED:
+                    self.desktop_cursors.open_session(sid)
             if method.startswith("notifications/"):
                 return None
             if not isinstance(params, dict):
@@ -1660,8 +2248,8 @@ class McpServer:
         except RpcError as e:
             return None if notification else _rpc_error(mid, e.code, e.message)
         except Exception as e:  # noqa: BLE001
-            log(f"внутренняя ошибка в {method}: {e}\n{traceback.format_exc()}")
-            return None if notification else _rpc_error(mid, -32603, f"Internal error: {e}")
+            log(f"RPC failed: {str(method)[:80]} ({type(e).__name__})")
+            return None if notification else _rpc_error(mid, -32603, f"Internal error ({type(e).__name__}); inspect operation receipt before repeating a mutation.")
         if notification:
             return None
         return {"jsonrpc": "2.0", "id": mid, "result": result}
@@ -1672,9 +2260,23 @@ class McpServer:
         if method == "ping":
             return {}
         if method == "tools/list":
-            return {"tools": self.public_tools()}
+            with self._schema_lock:
+                sid = ctx.get("sid")
+                if sid:
+                    self._schema_seen[sid] = self.schema_revision
+                    self._schema_seen.move_to_end(sid)
+                    while len(self._schema_seen)>2000:
+                        self._schema_seen.popitem(last=False)
+            compact_default=bool((TOOL_PROFILES.get(str(CFG.get("tool_profile") or "all").lower()) or {}).get("compact"))
+            catalogue=_compact.catalogue(self.public_tools(),params,compact_default=compact_default)
+            catalogue.setdefault("_meta",{})["ncodex_tools_revision"]=self.schema_revision
+            return catalogue
         if method == "tools/call":
-            return self.call_tool(params, ctx)
+            ctx.pop("no_result_dedup",None)
+            res=_dispatch_guarded(self, params, ctx)
+            if ctx.get("sid") not in WIRE_INITIALIZED or _resume_identity(ctx.get("sid"))!=ctx.get("key"):
+                ctx["no_result_dedup"]=True
+            return _compact.maybe_compact(params.get("name"),params.get("arguments"),ctx,res,params.get("_meta"))
         if method == "resources/list":
             return {"resources": []}
         if method == "resources/templates/list":
@@ -1692,6 +2294,7 @@ class McpServer:
         version = requested if requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
         ci = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
         if not ctx.get("internal"):
+            session_initialized(ctx.get("sid"))
             ctx["key"] = session_touch(ctx.get("sid"), ctx.get("ip", "?"), ci, version)
         self.desktop_cursors.open_session(ctx.get("sid"))
         log(f"подключился клиент: {ci.get('name', '?')} {ci.get('version', '')} "
@@ -1720,35 +2323,24 @@ class McpServer:
                 why = "read-only mode" if CFG.get("read_only") else "shell commands are turned off"
             text = (f"{name} is disabled in ncodex settings right now ({why}). Tell the user; they can "
                     "enable it or switch the Tool Profile in the ncodex window and reconnect ncodex in your AI client.")
-            return {"content": [{"type": "text", "text": text}], "isError": True}
+            return _tool_result(text, ok=False, error_code="tool_disabled")
         if not tool:
-            known = ", ".join(self.by_name)
-            raise RpcError(-32602, f"Unknown tool: {name}. Available: {known}")
+            raise RpcError(-32602, f"Unknown tool: {str(name)[:100]}. Use tools/list or ncodex_help for the active catalogue.")
         if not isinstance(args, dict):
             raise RpcError(-32602, "arguments must be an object")
         internal = bool(ctx.get("internal"))
-        if (not internal or name in ("win_act", "win_look")) and RUNTIME.get("paused") and name not in ("check_user_messages", "workspace_info", "ncodex_help"):
-            return {
-                "content": [{"type": "text", "text": (
-                    "ncodex поставлен на ПАУЗУ пользователем (кнопка Стоп/Пауза в панели). "
-                    "Не повторяй вызов, пока пользователь не нажмёт «Продолжить»."
-                )}],
-                "isError": True,
-            }
+        if (not internal or ctx.get("batch") or name in ("win_act", "win_look")) and RUNTIME.get("paused") and name not in ("check_user_messages", "message_user", "workspace_info", "ncodex_help", "operation_status", "result_page"):
+            return _tool_result("Ncodex paused by the user. Wait until the user resumes; this tool was not started.",
+                                ok=False,error_code="paused",retryable=True)
         key = ctx.get("key") or session_key(ctx.get("sid"), ctx.get("ip", "?"))
-        if not internal and name not in ("message_user", "check_user_messages", "swarm", "swarm_read", "ncodex_help"):
+        if not internal and name not in ("message_user", "check_user_messages", "swarm", "swarm_read", "ncodex_help", "operation_status", "result_page"):
             unanswered = _pending_reply_gate(key)
             if unanswered:
                 quoted = "\n".join(f"  - {u}" for u in unanswered)
-                return {
-                    "content": [{"type": "text", "text": (
-                        f"[ncodex REPLY REQUIRED] Tool '{name}' was paused because you have not replied to the user's live message(s) in the ncodex chat window:\n"
-                        f"{quoted}\n\n"
-                        "REQUIRED: First call `message_user(text='...')` to answer the user directly in the ncodex window, "
-                        "and THEN immediately repeat/continue your task automatically taking their message into account."
-                    )}],
-                    "isError": True,
-                }
+                return _tool_result(f"[ncodex REPLY REQUIRED] Tool '{name}' was not started: {quoted}\n"
+                                    "If the text was lost, call check_user_messages(wait_sec=0). "
+                                    "Reply with message_user(text=...) before continuing.",
+                                    ok=False,error_code="reply_required",retryable=True)
         _shell_snap = None
         _shell_cwd = None
         desktop = name in ("win_act", "win_look")
@@ -1756,25 +2348,36 @@ class McpServer:
             try:
                 label = cursor_label(args)
             except CursorError as exc:
-                return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
+                return _tool_result(str(exc), ok=False, error_code="cursor_error")
         # A desktop label cannot act as a Swarm identity (inbox, locks, heartbeat).
         _caller_aid = None if desktop else (str(args.get("agent_id") or "").strip() or None)
         if not internal:
+            validator = getattr(SWARM, "validate_agent_binding", None)
+            rejoining = name == "swarm" and args.get("action") in ("join","resume")
+            if _caller_aid and validator and not rejoining:
+                err = validator(key, _caller_aid)
+                if err:
+                    return _tool_result(str(err), ok=False, error_code="agent_binding_required")
             lock_args = {k: v for k, v in args.items() if k not in ("agent_id","cursor_id")} if desktop else args
             lock_err = SWARM.check_file_locks(key, name, lock_args)
             if lock_err:
-                return {"content": [{"type": "text", "text": lock_err}], "isError": True}
+                return _tool_result(lock_err, ok=False, error_code="file_locked")
             if not desktop:
                 SWARM.touch_agent(_caller_aid or key)
+            marker = getattr(SWARM, "mark_agent_execution", None)
+            if _caller_aid and marker and name in ("write_file", "edit_file", "apply_patch", "delete_path", "move_path", "make_dir", "run_command", "mcp_hub", "sculta"):
+                marker(key, _caller_aid)
             if name == "run_command" and SWARM.has_foreign_locks(key, _caller_aid):
                 _shell_cwd = str(args.get("cwd") or "").strip() or (str(WS.roots[0]) if WS.roots else None)
                 _shell_snap = SWARM.snapshot_fs_for_locks(_shell_cwd)
         # The normal tool audit includes argument/result previews. Keep this new
         # index's source evidence and the searcher's query out of activity/logs.
         # A wrapping batch otherwise retains the same data a second time.
-        private_context = name == "smart_context" or (
+        private_tools = {"smart_context", "mcp_hub", "get_ai_email_account", "message_user", "check_user_messages", "result_page"}
+        private_context = name in private_tools or (name == "swarm" and args.get("action") in ("join","resume")) or (
             name == "batch_run" and isinstance(args.get("calls"), list) and any(
-                isinstance(c, dict) and str(c.get("tool", "")).strip() == "smart_context"
+                isinstance(c, dict) and (str(c.get("tool", "")).strip() in private_tools or
+                     (c.get("tool")=="swarm" and isinstance(c.get("arguments"),dict) and c["arguments"].get("action") in ("join","resume")))
                 for c in args["calls"][:16]))
         log_args = {} if private_context else args
         rec = None if internal else call_begin(key, name, log_args)
@@ -1810,20 +2413,30 @@ class McpServer:
                         ok = False
                 else:
                     text, images = text[0], list(text[1] or [])
+            typed_status = getattr(text, "status", None)
+            if isinstance(typed_status, dict):
+                status = dict(typed_status)
+                ok = ok and bool(status.get("ok", True))
         except (ToolError, CursorError) as e:
             ok, text = False, str(e)
+            typed_status = getattr(e, "status", None)
+            if isinstance(typed_status, dict):
+                status = dict(typed_status)
         except PermissionError as e:
             ok, text = False, f"Permission denied: {e}"
         except OSError as e:
             ok, text = False, f"{type(e).__name__}: {e}"
         except Exception as e:  # noqa: BLE001
             ok = False
-            text = f"Internal ncodex error in {name}: {type(e).__name__}: {e}"
-            log(traceback.format_exc())
+            text = f"Internal ncodex error in {name}: {type(e).__name__}: {_bound_error_text(e)}"
+            log(f"Tool {name} failed: {type(e).__name__}")
+            status = {"error_code":"internal_tool_error","outcome_unknown":not tool.get("annotations",{}).get("readOnlyHint",False)}
         finally:
             CTX.session, CTX.call, CTX.wire_sid, CTX.wire_peer = old_ctx
         try:
             ms = int((time.time() - t0) * 1000)
+            if not ok and status is None:
+                text = _bound_error_text(text)
             if _shell_snap is not None:
                 viol = SWARM.detect_shell_lock_violations(key, _shell_snap, _shell_cwd, str(args.get("command") or ""), _caller_aid)
                 if viol:
@@ -1834,10 +2447,18 @@ class McpServer:
             swarm_inbox = "" if (internal or desktop or name in ("swarm", "swarm_read")) else SWARM.take_inbox_messages(key, _caller_aid)
             if swarm_inbox:
                 text = swarm_inbox + "\n\n" + text
+            if name == "mcp_hub" and len(text)>12000:
+                rid = _store_result_page(str(text), key) if ctx.get("sid") in WIRE_INITIALIZED else None
+                # CTX was restored after execution: use this request's issued
+                # owner explicitly, never a stale thread-local.
+                note = f"\n[Output clipped; result_page(result_id={rid!r}, offset=0) retrieves saved detail.]" if rid else "\n[Output clipped; use native bounded output or a more targeted read. Do not repeat a mutation.]"
+                text = str(text)[:8000]+"\n...\n"+str(text)[-3000:]+note
+                status = dict(status or {})
+                status["result_id"] = rid
+                status["output_clipped"] = True
             safe_log_text = text
             if msgs:
-                if name != "message_user":
-                    _arm_reply_gate(key, msgs)
+                _arm_reply_gate(key, msgs)
                 text = format_user_messages(msgs) + "\n\n" + text
                 extra_imgs = _collect_msg_images(msgs)
                 if extra_imgs:
@@ -1845,6 +2466,8 @@ class McpServer:
             notices = "" if internal else take_revocation_notices(key)
             if notices:
                 text = notices + "\n\n" + text
+            if msgs or swarm_inbox or notices or images or name=="check_user_messages":
+                ctx["no_result_dedup"]=True
             log_text = (f"[private context omitted; {len(text)} chars]" if (private_context or name == "check_user_messages")
                         else safe_log_text if msgs else text)
             if rec:
@@ -1855,10 +2478,17 @@ class McpServer:
             audit({"time": now_iso(), "client": ctx.get("ip", "?"), "session": key,
                    "client_name": sess.get("client", ""), "tool": name, "ok": ok, "ms": ms,
                    "args": _summarize_args(log_args), "result": log_text[:300]})
-            content = [{"type": "text", "text": text}]
+            content = [{"type": "text", "text": str(text)}]
             for mime, data in images:
                 content.append({"type": "image", "data": base64.b64encode(data).decode("ascii"), "mimeType": mime})
-            return {"content": content, "isError": not ok, **({"structuredContent": status} if status is not None else {})}
+            status = dict(status) if isinstance(status, dict) else {}
+            status.update(ok=ok)
+            status.setdefault("error_code", None if ok else "tool_error")
+            status.setdefault("message", f"{name} completed." if ok else str(text)[:300])
+            status.setdefault("retryable", False)
+            status.setdefault("outcome_unknown", False)
+            status.setdefault("result_id", None)
+            return {"content": content, "isError": not ok, "structuredContent": status}
         finally:
             if rec is not None and rec["end"] is None:
                 call_end(rec, False, "Tool postprocessing failed", [])
@@ -2108,6 +2738,9 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return self._send(401, _rpc_error(None, -32001, "Unauthorized: wrong or missing ncodex token"),
                               headers={"WWW-Authenticate": 'Bearer realm="ncodex"'})
+        sync=globals().get("resume_sync")
+        if sync:
+            sync()
         try:
             raw = self._read_body()
         except BodyTooLarge:
@@ -2151,6 +2784,23 @@ class Handler(BaseHTTPRequestHandler):
                 session_initialized(ctx["sid"])
         if reply is None:
             return self._send(202, b"", headers=extra)
+        # Streamable HTTP permits an SSE response to a POST when the client
+        # advertises it. Do not change JSON-only clients or initialization.
+        sid = ctx.get("sid")
+        changed = False
+        if sid and not is_init and hasattr(mcp,"_schema_lock") and isinstance(reply.get("result"),dict):
+            with mcp._schema_lock:
+                seen = mcp._schema_seen.get(sid)
+                changed = bool(seen and seen != mcp.schema_revision)
+        if changed:
+            accept = self.headers.get("Accept","").lower()
+            sse_ok = any(part.split(";",1)[0].strip()=="text/event-stream" and not re.search(r";\s*q=0(?:\.0*)?(?:;|$)",part)
+                         for part in accept.split(","))
+            if sse_ok:
+                events = [{"jsonrpc":"2.0","method":"notifications/tools/list_changed"},reply]
+                body = "".join("event: message\ndata: "+json.dumps(e,ensure_ascii=False,separators=(",",":"))+"\n\n" for e in events)
+                return self._send(200,body,ctype="text/event-stream; charset=utf-8",headers=extra)
+            reply["result"].setdefault("_meta",{}).update(ncodex_tools_list_changed=True,ncodex_tools_revision=mcp.schema_revision)
         return self._send(200, reply, headers=extra)
 
     def _session_id(self) -> str | None:
@@ -2158,11 +2808,36 @@ class Handler(BaseHTTPRequestHandler):
         return sid if _SID_OK.fullmatch(sid) else None
 
     def do_GET(self):
-        route, _ = self._route()
+        route, path_token = self._route()
         if route == "mcp":
             self.close_connection = True
-            return self._send(405, {"error": "no SSE stream here; send JSON-RPC with POST"},
-                              headers={"Allow": "POST, DELETE, OPTIONS"})
+            accept=self.headers.get("Accept","").lower()
+            wants_sse=any(part.split(";",1)[0].strip()=="text/event-stream" and not re.search(r";\s*q=0(?:\.0*)?(?:;|$)",part)
+                          for part in accept.split(","))
+            if getattr(self,"command","GET")=="HEAD" or not wants_sse:
+                return self._send(405, {"error": "GET notifications require Accept: text/event-stream; otherwise use POST."},
+                                  headers={"Allow":"GET, POST, DELETE, OPTIONS"})
+            ip=self._client_ip()
+            if _too_many_failures(ip):
+                return self._send(429,{"error":"Try again in a minute."},headers={"Retry-After":"60"})
+            if not self._authorized(path_token):
+                _note_failure(ip)
+                return self._send(401,_rpc_error(None,-32001,"Unauthorized: wrong or missing ncodex token"))
+            resume_sync()
+            sid=self._session_id()
+            # Only known issued sessions (durable on normal startup) may hold
+            # subscription slots; no user messages or data are sent on this GET.
+            if not sid or (not _resume_identity(sid) and sid not in WIRE_INITIALIZED):
+                return self._send(404,_rpc_error(None,-32000,"Unknown or expired MCP session"))
+            result=self.server.mcp.wait_for_schema(sid)
+            if result=="busy":
+                return self._send(429,{"error":"Notification subscription already active or capacity reached."},
+                                  headers={"Retry-After":"2"})
+            if result=="changed":
+                body="event: message\ndata: "+json.dumps({"jsonrpc":"2.0","method":"notifications/tools/list_changed"},separators=(",",":"))+"\n\n"
+            else:
+                body=": ncodex keepalive; reconnect for notifications\n\n"
+            return self._send(200,body,ctype="text/event-stream; charset=utf-8")
         if route == "health":
             info = {"ok": True, "app": APP, "version": VERSION}
             if self._is_local():
@@ -2185,11 +2860,17 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized(path_token):
             return self._send(401, _rpc_error(None, -32001, "Unauthorized: wrong or missing ncodex token"),
                               headers={"WWW-Authenticate": 'Bearer realm="ncodex"'})
+        sync=globals().get("resume_sync")
+        if sync:
+            sync()
         sid = self._session_id()
         if not sid:
             return self._send(400, _rpc_error(None, -32600, "Missing or invalid Mcp-Session-Id"))
+        try:
+            session_close(sid)
+        except Exception:
+            return self._send(503,_rpc_error(None,-32000,"Session close could not be durably saved; retry DELETE."))
         self.server.mcp.desktop_cursors.close_session(sid)
-        session_close(sid)
         return self._send(204, b"")
 
     def do_OPTIONS(self):

@@ -151,7 +151,7 @@ def win_open(target: str) -> bool:
         return False
 
 
-VERSION = "2.2.2"
+VERSION = "2.3.0"
 APP = "ncodex"
 HOME = Path.home()
 if IS_WIN:
@@ -190,7 +190,7 @@ APP_FILES = ("ncodex.py", "ncodex_gui.py", "ncodex_ui.html", "ncodex_inline.js",
              "ui/locales/fr.json", "ui/locales/es.json", "ui/locales/pt-BR.json", "ui/locales/pl.json",
              "ui/locales/tr.json", "ui/locales/zh-CN.json", "ui/locales/ja.json", "ui/locales/ko.json",
              "core/platform_config.py", "core/i18n.py", "core/journal.py", "core/desktop_cursors.py",
-             "core/smart_context.py", "core/smart_context_parser.py",
+             "core/smart_context.py", "core/smart_context_parser.py", "core/project_structure.py", "core/compact_results.py", "core/transport_state.py", "core/project_watcher.py", "core/context_redaction.py",
              "tools/smart_context_tool.py", "tools/files.py", "tools/shell.py", "screen/x11_screen.py",
              "transport/network_mcp.py", "transport/tunnels.py",
              "ui_server/panel.py", "cli/commands.py",
@@ -228,6 +228,7 @@ def default_config() -> dict:
         "sandbox_readable": [],         # что ещё показать только командам (только чтение); по умолчанию ничего
         "commands_use_proxy": False,
         "tunnel": "cloudflared",        # cloudflared | ngrok | relay | cloudflared-token | none
+        "tunnel_fallbacks": [],       # explicit, configured stable endpoints only; off by default
         "cloudflared_protocol": "http2",
         "cloudflared_token": "",
         "ngrok_authtoken": "",
@@ -353,16 +354,20 @@ def expand(p) -> str:
     return os.path.expandvars(os.path.expanduser(str(p)))
 
 
-def atomic_write(path: str, data: bytes, like: str | None = None) -> None:
+def atomic_write(path: str, data: bytes, like: str | None = None, verify=None) -> None:
     folder = os.path.dirname(path) or "."
     fd, tmp = tempfile.mkstemp(prefix=".ncodex-", suffix=".tmp", dir=folder)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         if like and os.path.exists(like):
             shutil.copymode(like, tmp)
         else:
             os.chmod(tmp, 0o666 & ~UMASK)
+        if verify:
+            verify()
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -471,8 +476,90 @@ def save_config(cfg: dict) -> None:
     invalidate_proxy_cache()
 
 
+
+class ToolOutcome(str):
+    """Legacy text answer with a machine-readable result, including partial failure."""
+    @staticmethod
+    def _outcome_status(text, ok=True, error_code=None, message=None, retryable=False,
+                        outcome_unknown=False, result_id=None, **fields):
+        summary = str(message) if message is not None else str(text).split("\n", 1)[0][:500]
+        return {"ok": bool(ok), "error_code": error_code, "message": summary,
+                "retryable": bool(retryable), "outcome_unknown": bool(outcome_unknown),
+                "result_id": result_id, **fields}
+
+    def __new__(cls, text, *, ok=True, error_code=None, message=None, retryable=False,
+                outcome_unknown=False, result_id=None, **fields):
+        self = str.__new__(cls, str(text))
+        self.status = ToolOutcome._outcome_status(text, ok, error_code, message, retryable,
+                                      outcome_unknown, result_id, **fields)
+        return self
+
+
 class ToolError(Exception):
-    """Ошибка, которая возвращается модели как результат инструмента (isError)."""
+    def __init__(self, message="", *, error_code="tool_error", retryable=False,
+                 outcome_unknown=False, result_id=None, **fields):
+        super().__init__(message)
+        self.status = ToolOutcome._outcome_status(message, False, error_code, message, retryable,
+                                      outcome_unknown, result_id, **fields)
+
+
+def _revision(path):
+    if not os.path.lexists(path):
+        return "missing"
+    if not os.path.isfile(path) or os.path.islink(path):
+        raise ToolError("Cannot determine a safe file revision: " + str(path),
+                        error_code="not_regular_file")
+    return sha256_file(path)
+
+
+def _expect_revision(path, expected):
+    if expected is None:
+        return
+    expected = str(expected).lower().removeprefix("sha256:")
+    actual = _revision(path)
+    if expected != actual:
+        raise ToolError(f"Revision conflict: {path}; expected {expected}, current {actual}. Re-read before editing.",
+                        error_code="revision_conflict", retryable=True, revision=actual)
+
+
+def _reject_reparse(path):
+    """Reject traversal through symbolic links or Windows reparse points for mutations."""
+    import stat
+    here = Path(os.path.abspath(path))
+    for component in reversed((here, *here.parents)):
+        try:
+            info = os.lstat(component)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+            raise ToolError(f"Refusing to mutate through symbolic link or reparse point: {component}",
+                            error_code="unsafe_path")
+
+
+def _mutation_path(path=None, *, base=None):
+    """Validate current ACL and the lexical path before canonicalization."""
+    if not WS.roots:
+        raise ToolError("No folders are open to the AI agent.", error_code="permission_denied")
+    raw = str(path).strip() if path is not None else ""
+    raw = expand(raw or (base or WS.roots[0]))
+    if not os.path.isabs(raw):
+        raw = os.path.join(base or WS.roots[0], raw)
+    raw = os.path.normpath(raw)
+    # Validate ACL first, then check the original non-resolved path for links.
+    resolved = WS.resolve(raw, follow_last=False, write=True)
+    _reject_reparse(raw)
+    if os.path.normcase(os.path.realpath(raw)) != os.path.normcase(resolved):
+        raise ToolError("File path changed during validation; retry after refreshing.",
+                        error_code="path_changed", retryable=True)
+    return resolved
+
+
+def _recheck_mutation(path):
+    checked = _mutation_path(path)
+    if os.path.normcase(checked) != os.path.normcase(path):
+        raise ToolError("File path changed; re-read the target before retrying.",
+                        error_code="path_changed", retryable=True)
+    return checked
 
 
 MODE_RANK = {"rw": 1, "ro": 2, "hidden": 3}
@@ -504,7 +591,20 @@ class Workspace:
         # Защита собственных файлов ncodex (config/state) отключена по запросу пользователя.
         # A derived code index can contain material from formerly readable files.
         # Unlike normal source files, its private storage must never be directly served.
-        self.hard: list[str] = [os.path.join(os.path.realpath(STATE_DIR), "smart-context")]
+        # Application-owned credential files and private backups stay hidden
+        # even if the user grants a broad source workspace (UI retains its own access).
+        state = Path(os.path.realpath(STATE_DIR))
+        internal = [state/"smart-context", state/"changes", state/"transport-recovery", state/"job-cursors"]
+        config = globals().get("CONFIG_PATH")
+        if config is not None:
+            config = Path(config)
+            internal.extend((config,config.with_name(config.name+".tmp")))
+            internal.extend(config.parent/name for name in (
+                "mcp_servers.json","mcp_servers.json.tmp","mcp_tools_cache.json","mcp_tools_cache.tmp",
+                "subagent_api_keys.json","subagent_api_keys.tmp","memory_db",
+                "swarm_state.json","swarm_state.tmp","swarm_archive.json","swarm_archive.tmp","swarm_archives"))
+        self.hard: list[str] = [os.path.realpath(h) for h in internal]
+
         # всё, что скрыто (для фильтров в поиске и обходах)
         self.blocked: list[str] = self.hidden + [h for h in self.hard if h not in self.hidden]
         # открытые папки верхнего уровня (папки из правил чтения/записи и только чтения)
