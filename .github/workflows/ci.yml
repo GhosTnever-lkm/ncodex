@@ -145,8 +145,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "E2E test failed on installed Windows runtime" }
           $u = Start-Process -FilePath "$dir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
           if ($u.ExitCode -ne 0) { throw "Uninstaller exited with $($u.ExitCode)" }
-          Start-Sleep -Seconds 2
-          if (Test-Path $dir) { throw "Clean uninstall failed: $dir still exists" }
+          # Allow the uninstaller's detached cleanup process to remove itself.
+          for ($i = 0; $i -lt 10 -and (Test-Path -LiteralPath $dir); $i++) { Start-Sleep -Seconds 1 }
+          if (Test-Path -LiteralPath $dir) {
+            Write-Host "Uninstall left files/directories in the isolated installation:"
+            Get-ChildItem -LiteralPath $dir -Force -Recurse | ForEach-Object {
+              Write-Host "$($_.FullName.Substring($dir.Length)) [$($_.Attributes)] length=$($_.Length)"
+            }
+            throw "Clean uninstall failed: $dir still exists"
+          }
 
   rust-check:
     name: Rust check (Windows)

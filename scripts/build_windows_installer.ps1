@@ -111,7 +111,7 @@ Copy-Item $DesktopExe "$StageDir\app\bin\ncodex-app.exe" -Force
 Copy-Item $OverlayExe "$StageDir\app\bin\ncodex-overlay.exe" -Force
 
 # Relative CLI shim (zero hardcoded paths!)
-$CmdShim = "@echo off`r`n`"%~dp0..\..\python\python.exe`" `"%~dp0..\ncodex.py`" %*`r`n"
+$CmdShim = "@echo off`r`n`"%~dp0..\..\python\python.exe`" -B `"%~dp0..\ncodex.py`" %*`r`n"
 [System.IO.File]::WriteAllText("$StageDir\app\bin\ncodex.cmd", $CmdShim, [System.Text.Encoding]::ASCII)
 
 # Root docs & license
