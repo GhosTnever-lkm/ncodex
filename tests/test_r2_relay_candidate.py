@@ -25,9 +25,9 @@ class Req:
  async def read(self):return await self.body() if self.body else b'{}'
 class Agent:
  def __init__(self,send=None):
-  self.ws=types.SimpleNamespace(closed=False);self.inflight=0;self.pending={};self.send_callback=send;self.sent=[]
+  self.ws=types.SimpleNamespace(closed=False);self.inflight=0;self.pending={};self.send_callback=send;self.sent=[];self.packets=[]
  async def send(self,d):
-  self.sent.append(d['id'])
+  self.sent.append(d['id']);self.packets.append(dict(d))
   if self.send_callback:return await self.send_callback(self,d)
   self.pending[d['id']].set_result({'s':200,'b':'','h':[]})
 def setup(agent,cap=64,timeout=.05):
@@ -60,7 +60,7 @@ class Relay(unittest.IsolatedAsyncioTestCase):
  async def test_response_timeout_unknown(self):
   async def no_response(agent,d):pass
   agent=Agent(no_response);ns=setup(agent,timeout=.03)
-  self.assertEqual(await ns['forward'](Req()),504);self.assertEqual(len(agent.sent),1);self.assertFalse(agent.pending);self.assertEqual(agent.inflight,0)
+  self.assertEqual(await ns['forward'](Req()),504);self.assertEqual([p['t'] for p in agent.packets],['req','cancel']);self.assertEqual(agent.packets[0]['id'],agent.packets[1]['id']);self.assertFalse(agent.pending);self.assertEqual(agent.inflight,0)
  async def test_reconnect_before_send(self):
   agent=Agent();ns=setup(agent);replacement=Agent()
   async def reconnect():ns['AGENT']['cur']=replacement;return b'{}'
@@ -92,7 +92,7 @@ class Epoch(unittest.TestCase):
     if self.body==b'old':old_started.set();assert release_old.wait(2)
     return LocalResponse(self.body)
    def close(self):pass
-  ns=dict(threading=threading,collections=collections,re=re,json=json,base64=base64,CFG={},http=types.SimpleNamespace(client=types.SimpleNamespace(HTTPConnection=LocalConnection)),RELAY_METHODS={'POST'},RELAY_HOP=set(),_rpc_error=lambda *a:{})
+  ns=dict(threading=threading,collections=collections,re=re,json=json,base64=base64,time=time,CFG={},http=types.SimpleNamespace(client=types.SimpleNamespace(HTTPConnection=LocalConnection)),RELAY_METHODS={'POST'},RELAY_HOP=set(),_rpc_error=lambda *a:{})
   extract(tunnel_src,{'_RelayEpoch'},ns=ns);extract(tunnel_src,{'handle'},cls='RelayTunnel',ns=ns)
   E=ns['_RelayEpoch'];handle=ns['handle'];t=types.SimpleNamespace(port=0,kick=lambda:None)
   def dispatch(data,epoch):return handle(t,data,epoch)

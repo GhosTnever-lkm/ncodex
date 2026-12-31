@@ -140,12 +140,23 @@ def announce(url: str, foreground: bool, prev_url: str = "", local_only: bool = 
             notify("ncodex на связи", mcp_url(url))
 
 
+def _safe_tunnel_diagnostic(value):
+    text=str(value)
+    for key in ("relay_secret","cloudflared_token","ngrok_authtoken","token"):
+        private=str(CFG.get(key) or "")
+        if private:
+            text=text.replace(private,"[redacted]")
+    text=re.sub(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+",r"\1[redacted]",text)
+    text=re.sub(r"(?i)\b((?:https?|socks5h?)://)[^/\s@]+@",r"\1[redacted]@",text)
+    return text[:1000]
+
+
 class Tunnel(threading.Thread):
     """Держит cloudflared / ngrok запущенным и вытаскивает из его вывода публичный адрес."""
 
-    def __init__(self, port: int, on_url):
+    def __init__(self, port: int, on_url, kind=None):
         super().__init__(daemon=True, name="tunnel")
-        self.kind = str(CFG.get("tunnel") or "cloudflared").lower()
+        self.kind = str(kind or CFG.get("tunnel") or "cloudflared").lower()
         self.port = port
         self.on_url = on_url
         self.proc: subprocess.Popen | None = None
@@ -174,11 +185,14 @@ class Tunnel(threading.Thread):
             try:
                 self.run_once()
             except Exception as e:  # noqa: BLE001
-                log(f"туннель: {e}")
-                self.tail.append(str(e))
+                log(f"туннель: {_safe_tunnel_diagnostic(e)}")
+                self.tail.append(_safe_tunnel_diagnostic(e))
             if self.stop_evt.is_set():
                 break
             set_status("tunnel down")
+            callback=getattr(self,"on_failure",None)
+            if callback:
+                callback()
             if time.time() - t0 > 120:
                 delay = 3
             retry_now = self.explain_failure()
@@ -248,9 +262,14 @@ class Tunnel(threading.Thread):
         raise RuntimeError(f"неизвестный тип туннеля: {self.kind!r} (cloudflared | ngrok | relay | cloudflared-token | none)")
 
     def log_error(self, line: str) -> None:
+        line=_safe_tunnel_diagnostic(line)
         key = re.sub(r"\d+", "#", re.sub(r"^\S+\s+", "", line))[:160]
         now = time.time()
-        if now - self.seen_errors.get(key, 0) > 60:
+        previous=self.seen_errors.get(key)
+        if previous is None or now-previous>60:
+            self.seen_errors.pop(key,None)
+            while len(self.seen_errors)>=256:
+                self.seen_errors.pop(next(iter(self.seen_errors)))
             self.seen_errors[key] = now
             log("туннель: " + line[-400:])
 
@@ -322,7 +341,7 @@ class Tunnel(threading.Thread):
             line = line.rstrip()
             if not line:
                 continue
-            self.tail.append(line)
+            self.tail.append(_safe_tunnel_diagnostic(line))
             if self.kind == "ngrok":
                 url = self.parse_ngrok(line)
                 if url:
@@ -689,23 +708,49 @@ class _RelayEpoch:
         self.active = True
         self.outq = collections.deque()
         self.futures = set()
+        self.by_id = {}
+        self.cancelled = set()
 
     def submit(self, pool, fn, data):
         with self.lock:
             if not self.active:
                 return None
+            data = dict(data)
+            budget = data.get('budget_ms')
+            if isinstance(budget,(int,float)) and not isinstance(budget,bool):
+                data['_local_deadline'] = time.monotonic() + max(0,min(300000,budget))/1000
             future = pool.submit(fn, data, self)
             self.futures.add(future)
+            self.by_id[str(data.get('id') or '')] = future
         future.add_done_callback(self._done)
         return future
 
     def _done(self, future):
         with self.lock:
             self.futures.discard(future)
+            for rid,f in list(self.by_id.items()):
+                if f is future:
+                    self.by_id.pop(rid,None)
+                    self.cancelled.discard(rid)
 
-    def begin_dispatch(self):
+    def cancel(self,rid):
         with self.lock:
-            return self.active
+            future = self.by_id.get(rid)
+            if future is None:
+                return
+            self.cancelled.add(rid)
+        future.cancel()
+
+    def begin_dispatch(self,data=None):
+        with self.lock:
+            if not self.active:
+                return False
+            if data is not None:
+                if str(data.get("id") or "") in self.cancelled:
+                    return False
+                if data.get("_local_deadline",float("inf")) <= time.monotonic():
+                    return False
+            return True
 
     def push(self, response):
         with self.lock:
@@ -784,11 +829,11 @@ class RelayTunnel(threading.Thread):
                             "работать может только один компьютер")
                     wait = 30 if again else 3
                 elif not self.stop_evt.is_set():
-                    log(f"свой сервер: {e}")
+                    log(f"свой сервер: {_safe_tunnel_diagnostic(e)}")
             except (OSError, ValueError) as e:
-                log(f"свой сервер: {e or type(e).__name__}")
+                log(f"свой сервер: {_safe_tunnel_diagnostic(e or type(e).__name__)}")
             except Exception as e:  # noqa: BLE001
-                log(f"свой сервер: ошибка {e!r}")
+                log(f"свой сервер: ошибка {_safe_tunnel_diagnostic(e)}")
             finally:
                 c, self.conn = self.conn, None
                 if c:
@@ -796,6 +841,9 @@ class RelayTunnel(threading.Thread):
             if self.stop_evt.is_set():
                 break
             set_status("tunnel down")
+            callback=getattr(self,"on_failure",None)
+            if callback:
+                callback()
             if time.time() - t0 > 120:
                 delay = 2
             w = wait or delay
@@ -825,7 +873,7 @@ class RelayTunnel(threading.Thread):
             log(f"по адресу {relay_base()} нет ncodex relay — проверь адрес (вида https://имя.onrender.com) "
                 "и что сервис в Render запущен")
             return 60
-        log(f"свой сервер: {e}")
+        log(f"свой сервер: {_safe_tunnel_diagnostic(e)}")
         return None
 
     def session(self) -> None:
@@ -912,12 +960,14 @@ class RelayTunnel(threading.Thread):
                 epoch.submit(self.pool, self.handle, d)
             except RuntimeError:
                 pass
+        elif d.get("t") == "cancel":
+            epoch.cancel(str(d.get("id") or ""))
         elif d.get("t") == "welcome" and d.get("relay") != self.relay_version:
             self.relay_version = d.get("relay")
             log(f"свой сервер на связи (ncodex relay {self.relay_version})")
 
     def handle(self, d: dict, epoch: _RelayEpoch) -> None:
-        if not epoch.begin_dispatch():
+        if not epoch.begin_dispatch(d):
             return
         rid = str(d.get("id") or "")
         try:
@@ -942,7 +992,7 @@ class RelayTunnel(threading.Thread):
             timeout = max(60, int(CFG.get("command_max_timeout") or 90) + 60)
             c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
             try:
-                if not epoch.begin_dispatch():
+                if not epoch.begin_dispatch(d):
                     return
                 c.request(method, path, body=body if (body or method in ("POST", "PUT", "PATCH")) else None,
                           headers=headers)
@@ -954,10 +1004,203 @@ class RelayTunnel(threading.Thread):
                 c.close()
         except Exception as e:  # noqa: BLE001
             status, rh = 502, [["Content-Type", "application/json"]]
-            data = json.dumps(_rpc_error(None, -32000, f"ncodex on the computer did not answer: {e}")).encode()
+            data = json.dumps(_rpc_error(None, -32000, f"ncodex local response failed ({type(e).__name__}); outcome unknown; do not automatically replay state-changing requests.")).encode()
         response = json.dumps({"t": "res", "id": rid, "s": status, "h": rh,
                                "b": base64.b64encode(data).decode()}).encode("utf-8")
         if epoch.push(response):
             self.kick()
 
 
+
+
+def _configured_fallback(kind,cfg):
+    """Pure validation of explicitly supplied stable endpoint configuration."""
+    try:
+        if kind=="relay":
+            return bool(relay_base(cfg) and relay_base(cfg).startswith("https://") and len(str(cfg.get("relay_secret") or ""))>=24)
+        if kind=="ngrok":
+            domain=str(cfg.get("ngrok_domain") or "").strip()
+            host=urllib.parse.urlsplit(domain if "://" in domain else "https://"+domain)
+            return bool(host.scheme=="https" and host.hostname and not host.username and not host.password and
+                        not host.query and not host.fragment and host.path in ("","/") and str(cfg.get("ngrok_authtoken") or "").strip())
+        if kind=="cloudflared-token":
+            url=urllib.parse.urlsplit(str(cfg.get("public_url") or ""))
+            return bool(url.scheme=="https" and url.hostname and not url.username and not url.password and
+                        not url.query and not url.fragment and url.path in ("","/") and str(cfg.get("cloudflared_token") or "").strip())
+    except (ValueError,TypeError):
+        return False
+    return False
+
+
+class FailoverPolicy:
+    def __init__(self,primary,cfg):
+        self.providers=[primary]
+        for provider in list(cfg.get("tunnel_fallbacks") or [])[:32]:
+            if provider not in self.providers and _configured_fallback(provider,cfg):
+                self.providers.append(provider)
+                if len(self.providers)>=4:
+                    break
+        self.index=0
+        self.failures=0
+
+    @property
+    def kind(self):
+        return self.providers[self.index]
+
+    def failed(self):
+        self.failures+=1
+
+    def online(self):
+        self.failures=0
+
+    def next_provider(self):
+        if self.failures>=2 and self.index+1<len(self.providers):
+            return self.providers[self.index+1]
+        return None
+
+    def advance(self):
+        nxt=self.next_provider()
+        if nxt:
+            self.index+=1
+            self.failures=0
+        return nxt
+
+
+def _endpoint_matches(kind,url,cfg):
+    try:
+        endpoint=urllib.parse.urlsplit(url)
+        if endpoint.scheme!="https" or not endpoint.hostname or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment:
+            return False
+        if kind=="relay":
+            expected=urllib.parse.urlsplit(relay_base(cfg))
+        elif kind=="cloudflared-token":
+            expected=urllib.parse.urlsplit(str(cfg.get("public_url") or ""))
+        elif kind=="ngrok":
+            domain=str(cfg.get("ngrok_domain") or "")
+            expected=urllib.parse.urlsplit(domain if "://" in domain else "https://"+domain)
+        else:
+            return False
+        return endpoint.hostname.casefold()==expected.hostname.casefold() and endpoint.port==expected.port and endpoint.path.rstrip("/")==expected.path.rstrip("/")
+    except (ValueError,AttributeError,TypeError):
+        return False
+
+
+class TunnelFailover(threading.Thread):
+    """Opt-in fallback watcher; one provider at a time, no replay of requests.
+
+    The user's AI client must update its URL if the endpoint changes. This
+    controller does not expose a newly generated quick tunnel as a fallback.
+    """
+    def __init__(self,port,on_url,primary,cfg):
+        super().__init__(daemon=True,name="tunnel-failover")
+        self.port=port
+        self.on_url=on_url
+        self.cfg=dict(cfg)
+        self.policy=FailoverPolicy(primary,self.cfg)
+        self.stop_evt=threading.Event()
+        self.wake=threading.Event()
+        self.lock=threading.RLock()
+        self.child=None
+        self.invalid_endpoint=False
+        self.warned=False
+
+    @property
+    def kind(self):
+        return self.policy.kind
+
+    def _failed(self):
+        with self.lock:
+            self.policy.failed()
+        self.wake.set()
+
+    def _online(self,provider,url):
+        with self.lock:
+            if self.stop_evt.is_set() or provider!=self.kind:
+                return
+            if self.policy.index and not _endpoint_matches(provider,url,self.cfg):
+                self.invalid_endpoint=True
+                self.policy.failed()
+                self.policy.failed()
+                self.wake.set()
+                return
+            self.policy.online()
+            self.warned=False
+        self.on_url(url)
+
+    def _start_provider(self):
+        provider=self.kind
+        STATE.update(tunnel=provider,status="connecting",transport_phase="connecting")
+        BUS.emit("status",status_info())
+        callback=lambda url:self._online(provider,url)
+        child=RelayTunnel(self.port,callback) if provider=="relay" else Tunnel(self.port,callback,kind=provider)
+        child.on_failure=self._failed
+        self.child=child
+        child.start()
+
+    def _stop_provider(self):
+        child=self.child
+        if child is None:
+            return True
+        child.stop()
+        child.join(timeout=12)
+        if child.is_alive():
+            return False
+        self.child=None
+        return True
+
+    def stop(self):
+        self.stop_evt.set()
+        self.wake.set()
+        # The supervisor owns child stop/join. Do not start parallel exposure.
+        if self.is_alive() and threading.current_thread() is not self:
+            self.join(timeout=15)
+        return not self.is_alive() and (self.child is None or not self.child.is_alive())
+
+    def run(self):
+        try:
+            self._start_provider()
+            while not self.stop_evt.is_set():
+                self.wake.wait(3)
+                self.wake.clear()
+                with self.lock:
+                    nxt=self.policy.next_provider()
+                    invalid=self.invalid_endpoint
+                if invalid:
+                    # Do not keep a provider whose reported address disagrees
+                    # with the explicitly configured stable endpoint.
+                    if not self._stop_provider():
+                        STATE["transport_phase"]="waiting_old_provider_stop"
+                        continue
+                    self.invalid_endpoint=False
+                    if not nxt:
+                        set_status("tunnel down")
+                        STATE["transport_phase"]="endpoint_mismatch"
+                        log("Configured fallback reported an unexpected endpoint; it was stopped.")
+                        break
+                if not nxt:
+                    continue
+                if not transport_switch_begin(automatic=True):
+                    STATE["transport_phase"]="failover_blocked_uncertain"
+                    if not self.warned:
+                        log("Automatic provider switch postponed: active or unconfirmed actions. Choose a provider manually after verifying the prior result.")
+                        self.warned=True
+                    continue
+                try:
+                    STATE["transport_phase"]="switching"
+                    if not self._stop_provider():
+                        STATE["transport_phase"]="waiting_old_provider_stop"
+                        continue
+                    if self.stop_evt.is_set():
+                        break
+                    with self.lock:
+                        self.policy.advance()
+                    log(f"Switching to explicitly configured fallback provider: {self.kind}")
+                    self._start_provider()
+                finally:
+                    transport_switch_end()
+        finally:
+            # Retain supervision while a child has not exited. Manual restart
+            # must never open a second provider merely due to a join timeout.
+            while not self._stop_provider():
+                STATE["transport_phase"]="waiting_old_provider_stop"
+                time.sleep(1)

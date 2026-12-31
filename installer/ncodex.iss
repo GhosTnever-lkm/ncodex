@@ -1,9 +1,9 @@
-; Ncodex v2.2.2 — Single-File Windows Installer (Inno Setup 6)
+; Ncodex v2.3.0 — Single-File Windows Installer (Inno Setup 6)
 ; Per-user install (no admin required), bundled portable Python 3.12,
 ; native Rust WebView2 shell + Skydive Overlay 2.0, 12 languages, clean uninstall.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.2.2"
+  #define MyAppVersion "2.3.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\build\stage-win"
@@ -185,20 +185,14 @@ begin
   Result := Pos(';' + UpperCase(Param) + ';', ';' + UpperCase(OrigPath) + ';') = 0;
 end;
 
-procedure StopRunningNcodex();
-var
-  ResultCode: Integer;
-begin
-  Exec('taskkill.exe', '/F /IM ncodex-app.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('taskkill.exe', '/F /IM ncodex-overlay.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-end;
-
+// Restart Manager (CloseApplications=yes) handles processes locking this
+// installation. Do not kill all Ncodex processes by image name: another
+// workspace/install may be active. Stop the target background daemon in its
+// own UI before a controlled upgrade.
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   CfgDir, CfgFile, LangCode, JsonText: string;
 begin
-  if CurStep = ssInstall then
-    StopRunningNcodex();
   if CurStep = ssPostInstall then
   begin
     CfgDir := ExpandConstant('{userappdata}\ncodex');
@@ -217,8 +211,6 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   CfgDir, StateDir: string;
 begin
-  if CurUninstallStep = usUninstall then
-    StopRunningNcodex();
   if (CurUninstallStep = usPostUninstall) and (not UninstallSilent()) then
   begin
     CfgDir := ExpandConstant('{userappdata}\ncodex');

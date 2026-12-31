@@ -15,6 +15,8 @@ Key guarantees:
 from __future__ import annotations
 
 import json
+import copy
+import hashlib
 import re
 import threading
 import time
@@ -954,7 +956,7 @@ class ApiSubagentManager:
         with self._lock:
             active = bool(self._cfg["enabled"]) and self._usable_keys_count_unlocked() > 0
             size = int(self._cfg["pool_size"]) if active else 0
-        registered = self._swarm.api_sync_agents(size, active)
+        registered = self._swarm.api_sync_agents(size, active, ready=False)
         with self._lock:
             for sid in list(self._workers.keys()):
                 if sid not in registered:
@@ -977,17 +979,21 @@ class ApiSubagentManager:
                     w["thread"] = t
                     self._workers[sid] = w
                     t.start()
+        # Mark the virtual agents dispatchable only after all workers exist.
+        self._swarm.api_sync_agents(size, active, ready=True)
 
-    def on_wake(self, sub_id: str, payload: dict) -> None:
+    def on_wake(self, sub_id: str, payload: dict) -> bool:
         with self._lock:
             w = self._workers.get(sub_id)
-            if not w:
-                return
-            w["stop"].clear()
-            w["task"] = dict(payload)
+            if not w or not w.get("alive"):
+                return False
+            w["stop"].set()
+            w["stop"] = threading.Event()
+            w["task"] = {**payload, "_stop_event": w["stop"]}
             w["request_id"] = str(payload.get("request_id") or "")
             w["busy"] = True
             w["wake"].set()
+            return True
 
     def on_stop(self, target_sid: str | None = None) -> None:
         with self._lock:
@@ -1007,7 +1013,7 @@ class ApiSubagentManager:
                 out.append(td)
         return out
 
-    def _exec_ro_tool(self, name: str, arguments: dict) -> str:
+    def _exec_ro_tool(self, name: str, arguments: dict, sid: str = "") -> str:
         if name not in READ_ONLY_TOOLS:
             return f"REFUSED: инструмент '{name}' запрещен для API-субагента (режим STRICT READ-ONLY)."
         rt = self._get_runtime() if self._get_runtime else {}
@@ -1015,7 +1021,9 @@ class ApiSubagentManager:
         if mcp is None:
             return "ERROR: MCP runtime не активен."
         try:
-            ctx = {"ip": "api-subagent", "internal": True}
+            ctx = {"ip": "api-subagent", "internal": True, "key": f"api-internal-{sid}"}
+            if name == "swarm_read" and sid:
+                arguments = {**arguments, "agent_id": sid}
             res = mcp.call_tool({"name": name, "arguments": arguments}, ctx)
             texts = [str(c.get("text") or "") for c in (res.get("content") or []) if c.get("type") == "text"]
             joined = "\n".join(texts).strip()
@@ -1041,13 +1049,73 @@ class ApiSubagentManager:
                     w["request_id"] = ""
             if not task:
                 continue
-            self._run_task(w, task)
+            try:
+                self._run_task({**w, "stop": task.get("_stop_event", w["stop"])}, task)
+            except Exception as exc:
+                # Result commit may fail temporarily; coordinator keeps the assigned request pending.
+                self._log(f"API result commit failed for {task.get('request_id')}: {type(exc).__name__}")
             with self._lock:
                 # Completion can synchronously dispatch the next request.
                 # Its pending task owns busy/request_id, even if ID is reused.
                 if w.get("task") is None:
                     w["busy"] = False
                     w["request_id"] = ""
+
+    @staticmethod
+    def _compact_history(history: list[dict], budget: int = 56000) -> list[dict]:
+        """Preserve immutable instructions, recent tool-call pairs, and verbatim evidence excerpts."""
+        if len(json.dumps(history, ensure_ascii=False).encode("utf-8")) <= budget:
+            return history
+        first = copy.deepcopy(history[0])
+        groups: list[list[dict]] = []
+        for item in history[1:]:
+            if item.get("role") == "assistant" or not groups:
+                groups.append([])
+            groups[-1].append(item)
+        recent = copy.deepcopy(groups[-2:])
+        # Evidence is extracted, not invented. Pin short exact citation excerpts from older outputs.
+        omitted = groups[:-2]
+        excerpts = []
+        seen = set()
+        for group in omitted:
+            for item in group:
+                if item.get("role") != "tool":
+                    continue
+                raw = str(item.get("result", ""))
+                digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+                if digest in seen:
+                    continue
+                seen.add(digest)
+                lines = raw.splitlines()
+                anchors = [line for line in lines if re.search(r'(?i)(?:\.[a-z0-9_]{1,10}[:(]\d+|\bline[s]?\s+\d+|\brevision\b|"path"|"lines")', line)]
+                snippet = " ".join(anchors[:4])[:480] if anchors else raw[:240]
+                excerpts.append(f"{item.get('name')} SHA256:{digest}: {snippet}")
+        marker = "\n\n[Context compacted locally: earlier tool output pairs omitted. Below are verbatim excerpts, not conclusions; verify with a narrow read if needed.]"
+        if excerpts:
+            marker += "\n" + "\n".join(excerpts)[:6000]
+        first["text"] = str(first.get("text","")) + marker
+        # Keep complete calls and replies. Bound oversized results while retaining their beginning/evidence.
+        for group in recent:
+            for item in group:
+                if item.get("role") == "tool":
+                    raw = str(item.get("result",""))
+                    if len(raw.encode("utf-8")) > 10000:
+                        item["result"] = raw.encode("utf-8")[:9500].decode("utf-8","ignore") + "\n[Result clipped for context budget; retrieve exact range if needed.]"
+        compact = [first] + [event for group in recent for event in group]
+        while len(json.dumps(compact, ensure_ascii=False).encode("utf-8")) > budget and len(recent)>1:
+            recent.pop(0)
+            compact = [first] + [event for group in recent for event in group]
+        if len(json.dumps(compact, ensure_ascii=False).encode("utf-8")) > budget:
+            # Many tool calls in the latest group: keep the pair structure, shrink each response evenly.
+            last = recent[-1] if recent else []
+            tools = [event for event in last if event.get("role")=="tool"]
+            for event in tools:
+                raw = str(event.get("result",""))
+                max_bytes = max(256, min(2000, (budget//2)//max(1,len(tools))))
+                if len(raw.encode("utf-8"))>max_bytes:
+                    event["result"] = raw.encode("utf-8")[:max_bytes].decode("utf-8","ignore") + "\n[clipped]"
+            compact = [first] + last
+        return compact
 
     def _run_task(self, w: dict, task: dict) -> None:
         sid = w["sid"]
@@ -1070,7 +1138,9 @@ class ApiSubagentManager:
             "- Cite exact file paths and line numbers when reporting code findings.\n"
             "- When you have enough facts, answer directly with a crisp final summary (no fluff)."
         )
-        history: list[dict] = [{"role": "user", "text": f"Task ({rid}):\n{task_text}"}]
+        inherited = {k: task.get(k) for k in ("parent_goal", "revision", "context_ref", "scope", "expected_result") if task.get(k)}
+        context_suffix = "\nShared project context: " + json.dumps(inherited, ensure_ascii=False) if inherited else ""
+        history: list[dict] = [{"role": "user", "text": f"Task ({rid}):\n{task_text}" + context_suffix}]
         last_label = ""
         final_summary = ""
         ok = False
@@ -1082,14 +1152,33 @@ class ApiSubagentManager:
                     raise InterruptedError("Задача отменена")
                 if self._swarm and hasattr(self._swarm, "api_subagent_heartbeat"):
                     self._swarm.api_subagent_heartbeat(sid, f"API шаг {step}/{max_steps}")
-                resp, used_lbl = self._call_with_failover(system_prompt, history, ro_defs, deadline, stop_ev)
+                if time.time() >= deadline:
+                    final_summary = "Deadline reached before a verified final answer."
+                    reason = "timeout"
+                    break
+                compact = self._compact_history(history)
+                if len(json.dumps(compact, ensure_ascii=False).encode("utf-8")) > 56000:
+                    final_summary = "Context budget reached; original task and evidence retained, no verified final answer."
+                    reason = "limit_reached"
+                    break
+                resp, used_lbl = self._call_with_failover(system_prompt, compact, ro_defs, deadline, stop_ev)
+                if stop_ev.is_set():
+                    raise InterruptedError("Task cancelled")
+                if time.time() >= deadline:
+                    final_summary = "Deadline reached before a verified final answer."
+                    reason = "timeout"
+                    break
                 last_label = used_lbl
                 txt = str(resp.get("text") or "").strip()
                 tcs = resp.get("tool_calls") or []
                 if not tcs:
                     final_summary = txt or "(API-субагент завершил работу без текста)"
-                    ok = True
-                    reason = "done"
+                    ok = bool(txt)
+                    reason = "done" if txt else "empty_result"
+                    break
+                if len(tcs) > 8:
+                    final_summary = "Model requested more than 8 tool calls in a step; no verified final answer."
+                    reason = "limit_reached"
                     break
                 history.append({"role": "assistant", "text": txt, "tool_calls": tcs})
                 for tc in tcs:
@@ -1099,7 +1188,7 @@ class ApiSubagentManager:
                     targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
                     if self._swarm and hasattr(self._swarm, "api_subagent_heartbeat"):
                         self._swarm.api_subagent_heartbeat(sid, f"{tname} ({step}/{max_steps})")
-                    res_text = self._exec_ro_tool(tname, targs)
+                    res_text = self._exec_ro_tool(tname, targs, sid)
                     history.append({
                         "role": "tool",
                         "call_id": str(tc.get("id") or "call"),
@@ -1107,8 +1196,8 @@ class ApiSubagentManager:
                         "result": res_text,
                     })
             else:
-                final_summary = f"Достигнут лимит шагов ({max_steps}). Последний ответ: {history[-1].get('text') or history[-1].get('result') or ''}"[:3500]
-                ok = True
+                final_summary = f"Step limit ({max_steps}) reached before a verified final answer. Retrieve relevant evidence with a targeted read if needed."
+                ok = False
                 reason = "max_steps"
         except InterruptedError as e:
             final_summary = f"Прервано: {e}"
@@ -1117,7 +1206,9 @@ class ApiSubagentManager:
         except Exception as e:
             final_summary = f"Ошибка API-субагента: {e}"
             ok = False
-            reason = "api_error"
+            lowered = str(e).lower()
+            reason = "timeout" if ("timeout" in lowered or "timed out" in lowered) else (
+                "rate_limit" if "429" in lowered or "rate limit" in lowered else "api_error")
             self._log(f"api_subagents[{sid}] {rid}: {e}")
 
         if last_label and ok:

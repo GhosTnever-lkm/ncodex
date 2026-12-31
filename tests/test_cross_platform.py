@@ -16,10 +16,12 @@ import ncodex  # noqa: E402
 
 class TestCrossPlatformRelease(unittest.TestCase):
     def test_version_unified_across_repo(self) -> None:
-        self.assertEqual(ncodex.VERSION, "2.2.2")
+        self.assertRegex(ncodex.VERSION, r"^\d+\.\d+\.\d+$")
         for cargo in (ROOT / "desktop" / "Cargo.toml", ROOT / "overlay" / "Cargo.toml"):
             txt = cargo.read_text(encoding="utf-8")
-            self.assertIn('version = "2.2.2"', txt, f"Version mismatch in {cargo}")
+            self.assertIn(f'version = "{ncodex.VERSION}"', txt, f"Version mismatch in {cargo}")
+        iss = (ROOT / "installer" / "ncodex.iss").read_text(encoding="utf-8-sig")
+        self.assertIn(f'#define MyAppVersion "{ncodex.VERSION}"', iss)
 
     def test_app_files_all_exist(self) -> None:
         missing = [rel for rel in ncodex.APP_FILES if not (APP_DIR / rel).is_file()]
@@ -48,8 +50,8 @@ class TestCrossPlatformRelease(unittest.TestCase):
             self.assertTrue(raw.startswith(b"#!/usr/bin/env bash\n"))
 
     def test_no_hardcoded_personal_paths_in_release_code(self) -> None:
-        rx_user = re.compile(r"ForumComp", re.I)
-        rx_abs = re.compile(r"D:\\\\?Ncodex", re.I)
+        rx_user = re.compile(r"[A-Z]:\\{1,2}Users\\{1,2}[A-Z0-9_-]+", re.I)
+        rx_abs = re.compile(r"[A-Z]:\\{1,2}Ncodex[-_]Upgrade", re.I)
         targets = [
             APP_DIR / "ncodex.py",
             APP_DIR / "ncodex_overlay.py",

@@ -1,5 +1,5 @@
 """Regression tests on extracted source methods; no actual networking."""
-import ast,collections,threading,types,time,unittest
+import ast,collections,hashlib,threading,types,time,unittest
 from pathlib import Path
 SOURCE=ast.parse((Path(__file__).resolve().parents[1]/"app/transport/network_mcp.py").read_text(encoding='utf-8'))
 def extract(wanted,methods=()):
@@ -16,7 +16,7 @@ class Transport(unittest.TestCase):
    CALLS=collections.deque(maxlen=400),ACTIVE_CALLS={},WIRE_INITIALIZED=collections.OrderedDict(),
    WIRE_REGISTRY_LIMIT=2000,WIRE_REGISTRY_EVICTED=False,ACTIVITY_STATS_REV=0,_COUNTERS={'call':0},
    ACT_LOCK=threading.RLock(),BUS=types.SimpleNamespace(boot='fake',emit=lambda *x:self.events.append(x)),
-   time=time,_short_args=lambda a:'',_ui_value=lambda x,n:x,clip=lambda x,*a:x,log=lambda *_:None)
+   time=time,hashlib=hashlib,_short_args=lambda a:'',_ui_value=lambda x,n:x,clip=lambda x,*a:x,log=lambda *_:None)
   exec(extract({'_chat_for','session_touch','session_close','session_initialized','activity_stats',
     '_emit_activity_stats','call_begin','call_end','_rpc_error','RpcError'},
     [('McpServer','handle'),('Handler','do_DELETE')]),self.ns)
@@ -24,10 +24,10 @@ class Transport(unittest.TestCase):
  def setup_group(self):
   keys=[self.f('session_touch','s'+str(i),'simulated',{'name':'same-client'},'2025-11-25') for i in range(6)]
   for i in range(6):self.f('session_initialized','s'+str(i))
-  self.assertEqual(len(set(keys)),1);return keys[0]
- def test_6_sessions_one_group(self):
+  self.assertEqual(len(set(keys)),6);return keys[0]
+ def test_6_sessions_distinct_mailboxes(self):
   self.setup_group();s=self.f('activity_stats')
-  self.assertEqual(s['tracked_initialized_sessions'],6);self.assertEqual(s['estimated_recent_groups'],1)
+  self.assertEqual(s['tracked_initialized_sessions'],6);self.assertEqual(s['estimated_recent_groups'],6)
   self.assertTrue(s['unknown_chatgpt_identity'])
  def test_concurrent_completion_retains_busy(self):
   g=self.setup_group();calls=[self.f('call_begin',g,'fake_noop_'+str(i),{}) for i in range(6)]
@@ -49,8 +49,9 @@ class Transport(unittest.TestCase):
  def test_invalid_sid_not_counted_and_close(self):
   self.setup_group();self.f('session_touch','unregistered','simulated',{},None);self.f('session_touch',None,'simulated',{},None)
   self.assertEqual(self.f('activity_stats')['tracked_initialized_sessions'],6)
+  groups=self.f('activity_stats')['estimated_recent_groups']
   for i in range(6):self.f('session_close','s'+str(i))
-  s=self.f('activity_stats');self.assertEqual(s['tracked_initialized_sessions'],0);self.assertEqual(s['estimated_recent_groups'],1)
+  s=self.f('activity_stats');self.assertEqual(s['tracked_initialized_sessions'],0);self.assertEqual(s['estimated_recent_groups'],groups)
   self.f('session_initialized','fresh');self.f('session_initialized','fresh')
   self.assertEqual(self.f('activity_stats')['tracked_initialized_sessions'],1)
  def test_stats_revision_strictly_increasing(self):

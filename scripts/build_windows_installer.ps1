@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-  Builds single-file Windows installer dist\Ncodex-Setup-2.2.2-x64.exe
+  Builds single-file Windows installer dist\Ncodex-Setup-<version>-x64.exe
   bundling embedded Python 3.12 + clean Ncodex app + Rust binaries.
 #>
 param(
-  [string]$Version = "2.2.2",
+  [string]$Version = "",
   [string]$PythonEmbedVersion = "3.12.9",
   [switch]$SkipRustBuild,
   [switch]$Offline,
@@ -14,6 +14,16 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$CoreFile = Join-Path $Root "app\core\platform_config.py"
+$CoreRaw = [IO.File]::ReadAllText($CoreFile)
+$CoreVersion = [regex]::Match($CoreRaw, '(?m)^VERSION\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"').Groups[1].Value
+if (-not $CoreVersion) { throw "Version not found in platform_config.py" }
+if (-not $Version) { $Version = $CoreVersion }
+if ($Version -ne $CoreVersion) { throw "Requested version $Version != Python version $CoreVersion" }
+foreach ($manifest in @("desktop\Cargo.toml", "overlay\Cargo.toml")) {
+  $v = [regex]::Match([IO.File]::ReadAllText((Join-Path $Root $manifest)), '(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"').Groups[1].Value
+  if ($v -ne $Version) { throw "Version mismatch in $manifest" }
+}
 $BuildDir = Join-Path $Root "build"
 $VendorDir = Join-Path $BuildDir "vendor"
 $StageDir = Join-Path $BuildDir "stage-win"
@@ -60,6 +70,7 @@ $PyZipName = "python-$PythonEmbedVersion-embed-amd64.zip"
 $PyZipPath = Join-Path $VendorDir $PyZipName
 $PyUrl = "https://www.python.org/ftp/python/$PythonEmbedVersion/$PyZipName"
 if (-not (Test-Path $PyZipPath)) {
+  if ($Offline) { throw "Offline build requires cached $PyZipName" }
   Write-Host "==> Downloading $PyUrl ..."
   Invoke-WebRequest -Uri $PyUrl -OutFile $PyZipPath -UseBasicParsing
 }
@@ -68,7 +79,14 @@ Write-Host "==> Python embed SHA256: $PyHash"
 
 # 4. Prepare clean staging directory (NEVER copies data/, plugins/, ui_key, logs, backups)
 Write-Host "==> Staging clean release payload in $StageDir ..."
-if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
+if (Test-Path -LiteralPath $StageDir) {
+  $expected = [IO.Path]::GetFullPath((Join-Path $Root "build\stage-win"))
+  $resolved = (Resolve-Path -LiteralPath $StageDir).Path
+  if ($resolved -ne $expected -or ((Get-Item -LiteralPath $resolved).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "Unexpected stage directory, refusing to remove"
+  }
+  Remove-Item -LiteralPath $resolved -Recurse -Force
+}
 New-Item -ItemType Directory -Force -Path "$StageDir\app\bin", "$StageDir\python" | Out-Null
 
 # Extract embedded Python
@@ -110,9 +128,23 @@ if (Test-Path $DocsSrc) {
 
 # 5. Smoke-test bundled embedded Python + staged ncodex.py
 Write-Host "==> Smoke-testing bundled embedded Python..."
-$HelpOut = & "$StageDir\python\python.exe" "$StageDir\app\ncodex.py" --help 2>&1
-if ($LASTEXITCODE -ne 0) {
-  throw "Bundled Python smoke test failed:`n$HelpOut"
+$SmokeDir = Join-Path $BuildDir ("smoke-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $SmokeDir -Force | Out-Null
+$OldConfig = $env:NCODEX_CONFIG
+$OldState = $env:NCODEX_STATE
+$OldByte = $env:PYTHONDONTWRITEBYTECODE
+try {
+  $env:NCODEX_CONFIG = Join-Path $SmokeDir "config.json"
+  $env:NCODEX_STATE = Join-Path $SmokeDir "state"
+  $env:PYTHONDONTWRITEBYTECODE = "1"
+  $HelpOut = & "$StageDir\python\python.exe" -B "$StageDir\app\ncodex.py" --help 2>&1
+  if ($LASTEXITCODE -ne 0) {
+    throw "Bundled Python smoke test failed:`n$HelpOut"
+  }
+} finally {
+  $env:NCODEX_CONFIG = $OldConfig
+  $env:NCODEX_STATE = $OldState
+  $env:PYTHONDONTWRITEBYTECODE = $OldByte
 }
 
 # 6. Verify zero secrets / data files in staging

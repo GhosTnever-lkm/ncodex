@@ -1,6 +1,8 @@
 """Text and search fixture regressions; fake corpus, own subprocesses only."""
 from pathlib import Path
 import ast,os,re,subprocess,sys,threading,time,types,unittest
+import hashlib,io,tempfile
+from unittest.mock import patch
 SRC=(Path(__file__).resolve().parents[1]/'app/tools/files.py').read_text(encoding='utf-8')
 def symbol(name):return ast.get_source_segment(SRC,next(n for n in ast.parse(SRC).body if isinstance(n,ast.FunctionDef) and n.name==name))
 class ToolError(Exception):pass
@@ -8,17 +10,29 @@ SNS=types.SimpleNamespace
 def ints(a,k,d,*bounds):return int(a.get(k,d))
 def bools(a,k,d=False):return bool(a.get(k,d))
 def read_fixture(args,n=100000,row='abc\n',budget=2000):
+ # Adapt only the obsolete read mock: real isolated binary file gives valid
+ # fileno/fstat/stat, real decoding and descriptor identity. Count each line
+ # actually yielded to the tool, rather than relying on buffered byte reads.
  seen=0
- class F:
-  def __enter__(self):return self
-  def __exit__(self,*a):pass
-  def read(self,k):return b'abc'
-  def __iter__(self):
+ real_wrapper=io.TextIOWrapper
+ class CountedText:
+  def __init__(self,*a,**kw): self.stream=real_wrapper(*a,**kw)
+  def __iter__(self): return self
+  def __next__(self):
    nonlocal seen
-   for _ in range(n):seen+=1;yield row
- ns=dict(WS=SNS(resolve=lambda p:p),os=SNS(path=SNS(isdir=lambda _:False,exists=lambda _:True,isfile=lambda _:True,getsize=lambda _:n*len(row))),
-   ToolError=ToolError,_int=ints,_bool=bools,open=lambda *a,**k:F(),human_size=str,_out_limit=lambda:budget)
- exec(symbol('tool_read_file'),ns);return ns['tool_read_file']({'path':'fixture',**args}),seen
+   result=next(self.stream);seen+=1;return result
+  def detach(self): return self.stream.detach()
+ class Outcome(str):
+  def __new__(cls,text,**kw):
+   obj=str.__new__(cls,text);obj.status=kw;return obj
+ with tempfile.TemporaryDirectory(prefix='ncodex-r2-read-fixture-') as tmp:
+  p=Path(tmp)/'fixture.txt';p.write_text(row*n,encoding='utf8',newline='\n')
+  ns=dict(WS=SNS(resolve=lambda _:str(p)),os=os,hashlib=hashlib,
+    ToolError=ToolError,ToolOutcome=Outcome,_int=ints,_bool=bools,human_size=str,_out_limit=lambda:budget)
+  exec(symbol('tool_read_file'),ns)
+  with patch.object(io,'TextIOWrapper',CountedText):
+   result=ns['tool_read_file']({'path':'fixture',**args})
+  return result,seen
 def fake_subprocess(child):
  def popen(argv,**kw):
   kw.pop('cwd',None)
@@ -40,7 +54,11 @@ class FilePerf(unittest.TestCase):
  def test_read_early_limit(self):
   r,n=read_fixture({'limit':1,'count_total':False});self.assertEqual(n,2);self.assertIn('of ?',r);self.assertIn('offset=2',r)
  def test_read_default_total(self):
-  r,n=read_fixture({'limit':1},10);self.assertEqual(n,10);self.assertIn('of 10',r)
+  # Planned compact default with explicit limit: preserve old total behavior
+  # when requested, and additionally assert the new early-stop default.
+  r,n=read_fixture({'limit':1,'count_total':True},10);self.assertEqual(n,10);self.assertIn('of 10',r)
+  r,n=read_fixture({'limit':1},10);self.assertEqual(n,2);self.assertIn('of ?',r)
+  r,n=read_fixture({},10);self.assertEqual(n,10);self.assertIn('of 10',r)
  def test_read_exact_eof(self):
   r,n=read_fixture({'limit':1,'count_total':False},1);self.assertEqual(n,1);self.assertIn('of 1',r);self.assertNotIn('more lines',r)
  def test_read_offset_beyond(self):

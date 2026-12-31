@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import ast
 import os
 import sys
 import tarfile
@@ -11,7 +12,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 APP_DIR = ROOT / "app"
 DIST_DIR = ROOT / "dist"
-VERSION = "2.2.2"
+_core = ast.parse((APP_DIR / "core" / "platform_config.py").read_bytes())
+VERSION = next(ast.literal_eval(n.value) for n in _core.body
+               if isinstance(n, ast.Assign) and any(
+                   isinstance(t, ast.Name) and t.id == "VERSION" for t in n.targets))
 
 ROOT_FILES = [
     "install.sh",

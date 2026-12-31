@@ -12,7 +12,7 @@ RUNTIME_LOCK = threading.RLock()
 TUNNEL_RESTART_LOCK = threading.Lock()
 UI_STOP = threading.Event()
 SECRET_KEYS = ("cloudflared_token", "ngrok_authtoken", "relay_secret", "ai_email_password")
-TUNNEL_KEYS = {"tunnel", "cloudflared_protocol", "cloudflared_token", "ngrok_authtoken", "ngrok_domain",
+TUNNEL_KEYS = {"tunnel", "tunnel_fallbacks", "cloudflared_protocol", "cloudflared_token", "ngrok_authtoken", "ngrok_domain",
                "public_url", "proxy", "relay_url", "relay_secret"}
 RESTART_KEYS = {"port", "ui_port"}
 MSG_TTL = 20 * 60          # недоставленное сообщение агенту «протухает» через 20 минут
@@ -246,12 +246,20 @@ def _v_str(k, v):
     return str(v or "").strip()[:2000]
 
 
+def _v_tunnel_fallbacks(k, v):
+    allowed = {"relay", "ngrok", "cloudflared-token"}
+    if not isinstance(v, list) or len(v) > 3 or any(not isinstance(x, str) or x not in allowed for x in v):
+        raise UIError("tunnel_fallbacks must be an explicit list of configured stable providers: relay, ngrok, cloudflared-token")
+    return list(dict.fromkeys(v))
+
+
 CONFIG_FIELDS = {
     "roots": _v_roots, "readonly_paths": _v_paths, "sandbox_readable": _v_strlist, "read_only": _v_bool, "confirm_delete": _v_bool, "track_commands": _v_bool, "track_dirs": _v_strlist, "commands": _v_enum("sandbox", "full", "off"),
     "command_timeout": _v_int(1, 3600), "command_max_timeout": _v_int(5, 3600),
     "max_output_chars": _v_int(2000, 2_000_000), "compact_cmd_output": _v_bool, "blocked_paths": _v_strlist,
     "sandbox_writable": _v_strlist, "commands_use_proxy": _v_bool,
     "tunnel": _v_enum("cloudflared", "ngrok", "relay", "cloudflared-token", "none"),
+    "tunnel_fallbacks": _v_tunnel_fallbacks,
     "relay_url": lambda k, v: _v_relay_url(k, v), "relay_secret": lambda k, v: _v_relay_secret(k, v),
     "cloudflared_protocol": _v_enum("http2", "quic", "auto"), "cloudflared_token": _v_str,
     "ngrok_authtoken": _v_str, "ngrok_domain": _v_str, "public_url": _v_url, "proxy": _v_proxy,
@@ -262,7 +270,7 @@ CONFIG_FIELDS = {
     "screen_images": _v_bool, "screen_browser": lambda k, v: _v_str(k, v) or "auto",
     "ai_email": _v_str, "ai_email_password": _v_str, "ai_email_enabled": _v_bool,
     "shell": _v_enum("auto", "powershell", "pwsh", "cmd", "bash"),
-    "tool_profile": _v_enum("all", "code", "swarm", "desktop", "cad"),
+    "tool_profile": _v_enum("all", "code", "swarm", "desktop", "cad", "compact_code", "compact_swarm"),
     "win_overlay": _v_bool,
     "win_control_mode": _v_enum("control", "guide"),
     "win_mouse_speed": _v_enum("turbo", "fast", "normal", "smooth", "instant"),
@@ -282,8 +290,10 @@ def ui_config(cfg: dict) -> dict:
 
 def reload_runtime(cfg: dict, old: dict) -> None:
     global CFG, WS
-    CFG = cfg
-    WS = Workspace(cfg)
+    with CHANGE_LOCK:
+        # Coordinate permission updates with the filesystem's commit checks.
+        CFG = cfg
+        WS = Workspace(cfg)
     _sync_win_overlay(cfg)
     access = ("commands", "roots", "readonly_paths", "blocked_paths", "sandbox_writable", "sandbox_readable",
               "read_only")
@@ -295,7 +305,15 @@ def reload_runtime(cfg: dict, old: dict) -> None:
         mcp.refresh()
 
 
+_CONFIG_UPDATE_LOCK = threading.RLock()
+
+
 def apply_config(changes: dict) -> dict:
+    with _CONFIG_UPDATE_LOCK:
+        return _apply_config(changes)
+
+
+def _apply_config(changes: dict) -> dict:
     if not isinstance(changes, dict):
         raise UIError("ожидался объект с настройками")
     clean, errors = {}, {}
@@ -334,15 +352,25 @@ def apply_config(changes: dict) -> dict:
     changed = sorted(k for k, v in clean.items() if cfg.get(k) != v)
     if not changed:
         return {"ok": True, "changed": [], "restart_needed": False, "tunnel_restarted": False}
-    save_config(merged)
-    reload_runtime(merged, CFG)
+    guarded = bool(set(changed) & TUNNEL_KEYS)
+    if guarded and not transport_switch_begin():
+        raise UIError("Wait for active requests to finish before changing the tunnel", 409)
+    handed_off = False
     restarted = False
-    tunnel_on = RUNTIME.get("use_tunnel") and "none" not in (str(cfg.get("tunnel") or "none"),
-                                                            str(merged.get("tunnel") or "none"))
-    if (set(changed) & TUNNEL_KEYS and RUNTIME.get("httpd")
-            and (tunnel_on or "public_url" in changed or "tunnel" in changed)):
-        threading.Thread(target=restart_tunnel, daemon=True, name="tunnel-restart").start()
-        restarted = True
+    try:
+        save_config(merged)
+        reload_runtime(merged, CFG)
+        tunnel_on = RUNTIME.get("use_tunnel") and "none" not in (
+            str(cfg.get("tunnel") or "none"), str(merged.get("tunnel") or "none"))
+        if (guarded and RUNTIME.get("httpd")
+                and (tunnel_on or "public_url" in changed or "tunnel" in changed)):
+            threading.Thread(target=restart_tunnel, kwargs={"guard_held": True},
+                             daemon=True, name="tunnel-restart").start()
+            handed_off = True
+            restarted = True
+    finally:
+        if guarded and not handed_off:
+            transport_switch_end()
     if set(changed) & RESTART_KEYS:
         RUNTIME["restart_pending"] = True
     log("настройки сохранены: " + ", ".join(changed))
@@ -383,15 +411,25 @@ def ui_relay_info() -> dict:
 
 
 def ui_relay_rotate() -> dict:
-    cfg = _load_cfg_or_error()
-    cfg["relay_secret"] = new_relay_secret()
-    save_config(cfg)
-    CFG["relay_secret"] = cfg["relay_secret"]
-    log("секрет своего сервера сменён — вставь новый в Render (Environment → RELAY_SECRET)")
-    BUS.emit("config", {"changed": ["relay_secret"]})
-    if STATE.get("tunnel") == "relay" and RUNTIME.get("httpd"):
-        threading.Thread(target=restart_tunnel, daemon=True, name="tunnel-restart").start()
-    return {"ok": True, "secret": cfg["relay_secret"]}
+    with _CONFIG_UPDATE_LOCK:
+        if not transport_switch_begin():
+            raise UIError("Wait for active requests to finish before rotating relay credentials", 409)
+        handed_off = False
+        try:
+            cfg = _load_cfg_or_error()
+            cfg["relay_secret"] = new_relay_secret()
+            save_config(cfg)
+            CFG["relay_secret"] = cfg["relay_secret"]
+            log("секрет своего сервера сменён — вставь новый в Render (Environment → RELAY_SECRET)")
+            BUS.emit("config", {"changed": ["relay_secret"]})
+            if STATE.get("tunnel") == "relay" and RUNTIME.get("httpd"):
+                threading.Thread(target=restart_tunnel, kwargs={"guard_held": True},
+                                 daemon=True, name="tunnel-restart").start()
+                handed_off = True
+            return {"ok": True, "secret": cfg["relay_secret"]}
+        finally:
+            if not handed_off:
+                transport_switch_end()
 
 
 def ui_relay_check(d: dict) -> dict:
@@ -426,8 +464,13 @@ def start_tunnel() -> None:
     STATE.update(tunnel=kind, public_url=None, status="starting")
     BUS.emit("status", status_info())
     if kind != "none":
-        cls = RelayTunnel if kind == "relay" else Tunnel
-        t = cls(port, lambda url: announce(url, RUNTIME["foreground"], RUNTIME["prev_url"]))
+        callback=lambda url: announce(url,RUNTIME["foreground"],RUNTIME["prev_url"])
+        policy=FailoverPolicy(kind,CFG)
+        if len(policy.providers)>1:
+            t=TunnelFailover(port,callback,kind,CFG)
+        else:
+            cls=RelayTunnel if kind=="relay" else Tunnel
+            t=cls(port,callback)
         with RUNTIME_LOCK:
             RUNTIME["tunnel"] = t
         t.start()
@@ -437,21 +480,36 @@ def start_tunnel() -> None:
                  local_only=not pub)
 
 
-def stop_tunnel() -> None:
+def stop_tunnel() -> bool:
     with RUNTIME_LOCK:
-        t, RUNTIME["tunnel"] = RUNTIME.get("tunnel"), None
+        t=RUNTIME.get("tunnel")
     if t:
-        t.stop()
+        stopped=t.stop()
+        if t.is_alive() and threading.current_thread() is not t:
+            t.join(timeout=12)
+        if t.is_alive() or stopped is False:
+            log("Tunnel did not stop; no second provider will be started.")
+            return False
+    with RUNTIME_LOCK:
+        if RUNTIME.get("tunnel") is t:
+            RUNTIME["tunnel"]=None
+    return True
 
 
-def restart_tunnel() -> None:
-    with TUNNEL_RESTART_LOCK:
-        if STATE.get("public_url"):
-            RUNTIME["prev_url"] = STATE["public_url"]
-        log("переподключаю туннель…")
-        stop_tunnel()
-        if not RUNTIME["stop"].is_set():
-            start_tunnel()
+def restart_tunnel(*, guard_held: bool = False) -> None:
+    if not guard_held and not transport_switch_begin():
+        log("Tunnel restart skipped: active MCP requests")
+        return
+    try:
+        with TUNNEL_RESTART_LOCK:
+            if STATE.get("public_url"):
+                RUNTIME["prev_url"] = STATE["public_url"]
+            log("переподключаю туннель…")
+            stopped=stop_tunnel()
+            if stopped and not RUNTIME["stop"].is_set():
+                start_tunnel()
+    finally:
+        transport_switch_end()
 
 
 def schedule_exit(action: str, delay: float = 0.7) -> None:
@@ -803,7 +861,9 @@ def _ui_message(d: dict) -> dict:
 def _ui_undo(d: dict) -> dict:
     cid = str(d.get("id") or "").strip() or None
     try:
-        return {"ok": True, "text": undo_change(cid, bool(d.get("force")))}
+        result = undo_change(cid, bool(d.get("force")))
+        status = getattr(result, "status", {})
+        return {"ok": status.get("ok", True), "text": str(result), "status": status}
     except ToolError as e:
         conflict = "force=true" in str(e)
         raise UIError(str(e), 409 if conflict else 400, conflict=conflict)
@@ -958,7 +1018,10 @@ def _ui_screen_window(d: dict) -> dict:
 def _ui_feed_clear(d: dict) -> dict:
     with ACT_LOCK:
         CALLS.clear()
-        keep = [m for m in MESSAGES if m["from"] == "user" and m["status"] == "queued"]
+        fresh = time.time() - MSG_TTL
+        keep = [m for m in MESSAGES if m["from"] == "user" and m.get("time", 0) >= fresh
+                and m["status"] not in ("cancelled", "expired", "revoked")
+                and (not m.get("target") or m["target"] not in (m.get("acked_by") or []))]
         MESSAGES.clear()
         MESSAGES.extend(keep)
     BUS.emit("feed", {"cleared": True})
@@ -968,7 +1031,14 @@ def _ui_feed_clear(d: dict) -> dict:
 def _ui_tunnel_restart(d: dict) -> dict:
     if not RUNTIME.get("httpd"):
         raise UIError("сервер не запущен")
-    threading.Thread(target=restart_tunnel, daemon=True, name="tunnel-restart").start()
+    if not transport_switch_begin():
+        raise UIError("Wait for active requests to finish before restarting the tunnel", 409)
+    try:
+        threading.Thread(target=restart_tunnel, kwargs={"guard_held": True},
+                         daemon=True, name="tunnel-restart").start()
+    except BaseException:
+        transport_switch_end()
+        raise
     return {"ok": True}
 
 
@@ -982,8 +1052,11 @@ def _ui_undo_all(d: dict) -> dict:
     try:
         if d.get("preview"):
             return {"ok": True, **undo_all_preview(d.get("since"))}
-        text = undo_all(d.get("since"), bool(d.get("force")))
-        return {"ok": True, "text": text, "skipped": text.count("\nSKIPPED ")}
+        result = undo_all(d.get("since"), bool(d.get("force")))
+        text = str(result)
+        status = getattr(result, "status", {})
+        return {"ok": status.get("ok", True), "text": text, "status": status,
+                "skipped": text.count("\nSKIPPED ")}
     except ToolError as e:
         raise UIError(str(e), 400)
 

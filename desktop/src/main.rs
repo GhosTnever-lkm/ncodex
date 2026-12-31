@@ -1,7 +1,6 @@
 #![windows_subsystem = "windows"]
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
@@ -25,24 +24,20 @@ use wry::WebViewBuilderExtWindows;
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE,
-    LPARAM, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
 use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
-    OpenEventW, OpenProcess, SetEvent, TerminateProcess, WaitForMultipleObjects, EVENT_MODIFY_STATE,
-    INFINITE, PROCESS_TERMINATE,
+    OpenEventW, SetEvent, WaitForMultipleObjects, EVENT_MODIFY_STATE,
+    INFINITE,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    BringWindowToTop, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
     IsZoomed, LoadImageW, SendMessageTimeoutW, SendMessageW, SetClassLongPtrW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, GCLP_HBRBACKGROUND, GWL_EXSTYLE, ICON_BIG,
     ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, SMTO_ABORTIFHUNG, SMTO_BLOCK,
@@ -85,12 +80,13 @@ impl Default for ThemeState {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum UserEvent {
     Show,
     Quit,
     SetTheme(ThemeState),
     TrimHidden(u64),
+    RestoreUrl(u64, String),
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -200,57 +196,6 @@ fn is_hwnd_responsive(hwnd: HWND, timeout_ms: u32) -> bool {
     }
 }
 
-fn terminate_process_tree(root_pid: u32) {
-    unsafe {
-        let my_pid = GetCurrentProcessId();
-        if root_pid <= 4 || root_pid == my_pid {
-            return;
-        }
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        let mut order = vec![root_pid];
-        if snap != INVALID_HANDLE_VALUE && !snap.is_null() {
-            let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
-            pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-            if Process32FirstW(snap, &mut pe) != 0 {
-                loop {
-                    children
-                        .entry(pe.th32ParentProcessID)
-                        .or_default()
-                        .push(pe.th32ProcessID);
-                    if Process32NextW(snap, &mut pe) == 0 {
-                        break;
-                    }
-                }
-            }
-            CloseHandle(snap);
-
-            let mut visited: HashSet<u32> = HashSet::new();
-            visited.insert(root_pid);
-            let mut i = 0;
-            while i < order.len() {
-                let pid = order[i];
-                i += 1;
-                if let Some(kids) = children.get(&pid) {
-                    for &kid in kids {
-                        if kid > 4 && kid != my_pid && visited.insert(kid) {
-                            order.push(kid);
-                        }
-                    }
-                }
-            }
-        }
-        // Terminate descendants first, then root_pid
-        for &pid in order.iter().rev() {
-            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if !h.is_null() {
-                let _ = TerminateProcess(h, 1);
-                CloseHandle(h);
-            }
-        }
-    }
-}
-
 fn signal_named_event(name: &str) -> bool {
     let w = to_wide(name);
     unsafe {
@@ -262,33 +207,6 @@ fn signal_named_event(name: &str) -> bool {
         CloseHandle(h);
         ok
     }
-}
-
-unsafe extern "system" fn enum_find_ncodex(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    if IsWindowVisible(hwnd) == 0 {
-        return 1;
-    }
-    let len = GetWindowTextLengthW(hwnd);
-    if len <= 0 || len > 512 {
-        return 1;
-    }
-    let mut buf = vec![0u16; (len + 1) as usize];
-    let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-    if got > 0 {
-        let title = String::from_utf16_lossy(&buf[..got as usize]).to_lowercase();
-        if title == "ncodex"
-            || title.starts_with("ncodex —")
-            || title.starts_with("ncodex -")
-            || title.starts_with("[пауза] ncodex")
-        {
-            let out_ptr = lparam as *mut HWND;
-            if !out_ptr.is_null() {
-                *out_ptr = hwnd;
-            }
-            return 0;
-        }
-    }
-    1
 }
 
 fn set_taskbar_hidden(hwnd: HWND, hidden: bool) {
@@ -344,22 +262,6 @@ fn focus_hwnd_mode(hwnd: HWND, prefer_maximized: bool) {
 
 fn focus_hwnd(hwnd: HWND) {
     focus_hwnd_mode(hwnd, unsafe { IsZoomed(hwnd) != 0 });
-}
-
-fn focus_existing_window(state_dir: &Path) -> bool {
-    if let Some(hwnd) = read_live_hwnd(state_dir) {
-        focus_hwnd(hwnd);
-        return true;
-    }
-    unsafe {
-        let mut found: HWND = std::ptr::null_mut();
-        EnumWindows(Some(enum_find_ncodex), (&mut found as *mut HWND) as LPARAM);
-        if !found.is_null() {
-            focus_hwnd(found);
-            return true;
-        }
-    }
-    false
 }
 
 /// Trim only the desktop shell. WebView page memory is released by about:blank;
@@ -531,6 +433,26 @@ fn tcp_alive(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
 }
 
+fn configured_ui_port(root: &Path) -> u16 {
+    let portable = root.join("data").join("config.json");
+    let cfg_path = if let Some(value) = env::var_os("NCODEX_CONFIG").filter(|v| !v.is_empty()) {
+        PathBuf::from(value)
+    } else if portable.is_file() {
+        portable
+    } else if let Some(roaming) = env::var_os("APPDATA") {
+        PathBuf::from(roaming).join("ncodex").join("config.json")
+    } else if let Some(home) = env::var_os("USERPROFILE") {
+        PathBuf::from(home).join("AppData").join("Roaming").join("ncodex").join("config.json")
+    } else {
+        portable
+    };
+    let config: ConfigJson = fs::read_to_string(cfg_path).ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    config.ui_port.filter(|p| *p > 0)
+        .unwrap_or_else(|| config.port.unwrap_or(8765).saturating_add(1))
+}
+
 fn read_ui_port_and_key(root: &Path, state_dir: &Path) -> Option<(u16, String)> {
     let key = fs::read_to_string(state_dir.join("ui_key"))
         .ok()?
@@ -548,17 +470,7 @@ fn read_ui_port_and_key(root: &Path, state_dir: &Path) -> Option<(u16, String)> 
             }
         }
     }
-    let cfg_path = root.join("data").join("config.json");
-    let mut ui_port = 8766u16;
-    if let Ok(raw) = fs::read_to_string(cfg_path) {
-        if let Ok(c) = serde_json::from_str::<ConfigJson>(&raw) {
-            let p = c.port.unwrap_or(8765);
-            ui_port = match c.ui_port {
-                Some(up) if up > 0 => up,
-                _ => p.saturating_add(1),
-            };
-        }
-    }
+    let ui_port = configured_ui_port(root);
     if tcp_alive(ui_port) {
         return Some((ui_port, key));
     }
@@ -655,15 +567,10 @@ fn resolve_target_url(root: &Path, state_dir: &Path, explicit_url: Option<String
         }
     }
 
-    let key = fs::read_to_string(state_dir.join("ui_key"))
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if !key.is_empty() {
-        format!("http://127.0.0.1:8766/?key={}", key)
-    } else {
-        "http://127.0.0.1:8766/".to_string()
-    }
+    let ui_port = configured_ui_port(root);
+    app_log(state_dir, &format!("UI not ready before startup deadline; configured port={}; reopen to retry", ui_port));
+    // Don't disclose a UI credential to an unavailable/unverified listener.
+    format!("http://127.0.0.1:{}/", ui_port)
 }
 
 fn prepare_fresh_webview_dir(state_dir: &Path) -> PathBuf {
@@ -719,106 +626,59 @@ fn main() {
     let state_dir = detect_state_dir(&root);
     let cli_url = parse_cli_url();
 
-    // Support "--quit" / "--close" so tray Exit cleanly terminates any resident ncodex-app process
+    // A quit request is sent to the existing shell, never to an inferred tree
+    // of process IDs. If unavailable, leave the existing processes alone.
     if env::args().any(|a| a == "--quit" || a == "--close") {
-        let target = read_hwnd_record(&state_dir);
         let signaled = signal_named_event(QUIT_EVENT_NAME);
         app_log(&state_dir, &format!("--quit sent signaled={}", signaled));
-        if let Some((old_pid, old_hwnd)) = target {
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_millis(2200) {
-                if unsafe { IsWindow(old_hwnd) == 0 } {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(150));
-            }
-            if unsafe { IsWindow(old_hwnd) != 0 } {
-                app_log(
-                    &state_dir,
-                    &format!("--quit target pid={} unresponsive -> terminating zombie tree", old_pid),
-                );
-                terminate_process_tree(old_pid);
-                remove_hwnd_file(&state_dir);
-            }
-        }
         return;
     }
 
-    // 1. Single-instance Win32 mutex: wake & show existing resident window, or recover from a hung zombie
+    // A second launch requests Show. A short timeout on a busy WebView is not
+    // evidence that its process or children are safe to terminate.
     let mutex_name = to_wide(MUTEX_NAME);
-    let mut mutex_handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
-    let already_running = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
+    let mutex_handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    let mutex_error = unsafe { GetLastError() };
+    if mutex_handle.is_null() {
+        app_log(&state_dir, &format!("single-instance mutex failed error={}", mutex_error));
+        return;
+    }
+    let already_running = mutex_error == ERROR_ALREADY_EXISTS;
     if already_running {
         if let Some(ref u) = cli_url {
             let _ = fs::write(wake_url_path(&state_dir), u);
         }
-        let existing = read_hwnd_record(&state_dir);
-        let mut zombie_pid: Option<u32> = None;
-
-        if let Some((old_pid, old_hwnd)) = existing {
-            if !is_hwnd_responsive(old_hwnd, 1200) {
-                zombie_pid = Some(old_pid);
-            } else {
-                let signaled = signal_named_event(SHOW_EVENT_NAME);
-                if !signaled {
-                    let _ = focus_existing_window(&state_dir);
-                }
-                let start = Instant::now();
-                let mut visible = unsafe { IsWindowVisible(old_hwnd) != 0 };
-                while !visible && start.elapsed() < Duration::from_millis(1500) {
-                    thread::sleep(Duration::from_millis(100));
-                    visible = unsafe { IsWindowVisible(old_hwnd) != 0 };
-                }
-                if !visible {
-                    zombie_pid = Some(old_pid);
-                }
+        let start = Instant::now();
+        let mut signaled = false;
+        // The first instance can be creating its event/window. Retry a
+        // bounded interval and never tear down the running instance.
+        while start.elapsed() < Duration::from_secs(5) {
+            if signal_named_event(SHOW_EVENT_NAME) {
+                signaled = true;
+                break;
             }
-        } else {
-            let signaled = signal_named_event(SHOW_EVENT_NAME);
-            if !signaled {
-                let _ = focus_existing_window(&state_dir);
-            }
+            thread::sleep(Duration::from_millis(100));
         }
-
-        if let Some(old_pid) = zombie_pid {
-            app_log(
-                &state_dir,
-                &format!(
-                    "existing instance pid={} unresponsive/unshown -> terminating zombie tree and taking over",
-                    old_pid
-                ),
-            );
-            if !mutex_handle.is_null() {
-                unsafe { CloseHandle(mutex_handle) };
-            }
-            terminate_process_tree(old_pid);
-            remove_hwnd_file(&state_dir);
-            let mut acquired = false;
-            for _ in 0..10 {
-                thread::sleep(Duration::from_millis(150));
-                mutex_handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
-                if unsafe { GetLastError() != ERROR_ALREADY_EXISTS } {
-                    acquired = true;
-                    break;
-                }
-                if !mutex_handle.is_null() {
-                    unsafe { CloseHandle(mutex_handle) };
+        if !signaled {
+            if let Some(hwnd) = read_live_hwnd(&state_dir) {
+                if is_hwnd_responsive(hwnd, 1000) {
+                    focus_hwnd(hwnd);
                 }
             }
-            if !acquired {
-                mutex_handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
-            }
-        } else {
-            if !mutex_handle.is_null() {
-                unsafe { CloseHandle(mutex_handle) };
-            }
-            return;
+            app_log(&state_dir, "existing shell is still starting or busy; left untouched");
         }
+        unsafe { CloseHandle(mutex_handle) };
+        return;
     }
 
     app_log(&state_dir, "starting ncodex-app (resident tray-hibernating mode)");
     let icon_path = root.join("app").join("ncodex.ico");
-    let target_url = resolve_target_url(&root, &state_dir, cli_url);
+    // Open the shell immediately even if the daemon is cold. Resolving the
+    // target on a worker keeps the mutex owner responsive during startup.
+    let target_url = cli_url.or_else(|| read_ui_port_and_key(&root, &state_dir)
+        .map(|(port, key)| format!("http://127.0.0.1:{}/?key={}", port, key)))
+        .unwrap_or_else(|| "about:blank".to_string());
+    let initial_pending = target_url == "about:blank";
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -955,7 +815,8 @@ fn main() {
             if !mutex_handle.is_null() {
                 unsafe { CloseHandle(mutex_handle) };
             }
-            open_external_url(&target_url);
+            let url = if initial_pending { resolve_target_url(&root, &state_dir, None) } else { target_url };
+            open_external_url(&url);
             return;
         }
     };
@@ -967,6 +828,15 @@ fn main() {
     let state_dir_loop = state_dir.clone();
     let root_loop = root.clone();
     let quitting = Arc::new(AtomicBool::new(false));
+    if initial_pending {
+        let root = root_loop.clone();
+        let state = state_dir_loop.clone();
+        let proxy = trim_proxy.clone();
+        thread::spawn(move || {
+            let url = resolve_target_url(&root, &state, None);
+            let _ = proxy.send_event(UserEvent::RestoreUrl(0, url));
+        });
+    }
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -1071,24 +941,33 @@ fn main() {
                 }
             }
             Event::UserEvent(UserEvent::Show) => {
-                hide_generation = hide_generation.wrapping_add(1);
                 let wake_u = fs::read_to_string(wake_url_path(&state_dir_loop))
                     .ok()
                     .map(|s| s.trim().to_string())
                     .filter(|s| s.starts_with("http://127.0.0.1:") || s.starts_with("http://localhost:"));
                 let _ = fs::remove_file(wake_url_path(&state_dir_loop));
+                if hidden_in_tray || wake_u.is_some() {
+                    hide_generation = hide_generation.wrapping_add(1);
+                }
 
                 let hwnd_now = window.hwnd() as HWND;
                 if hidden_in_tray {
-                    let url = resolve_target_url(&root_loop, &state_dir_loop, wake_u);
+                    let root = root_loop.clone();
+                    let state = state_dir_loop.clone();
+                    let proxy = trim_proxy.clone();
+                    let ticket = hide_generation;
+                    thread::spawn(move || {
+                        let url = resolve_target_url(&root, &state, wake_u);
+                        let _ = proxy.send_event(UserEvent::RestoreUrl(ticket, url));
+                    });
+                    hidden_in_tray = false;
+                } else if let Some(url) = wake_u {
+                    // Explicit tray reopen uses the current URL if supplied.
                     if let Some(ref wv) = webview_opt {
                         let _ = wv.load_url(&url);
                     }
-                    focus_hwnd_mode(hwnd_now, was_maximized);
-                    hidden_in_tray = false;
-                } else {
-                    focus_hwnd_mode(hwnd_now, was_maximized);
                 }
+                focus_hwnd_mode(hwnd_now, was_maximized);
                 if let Some(ref wv) = webview_opt {
                     sync_webview_bounds(&window, wv);
                 }
@@ -1096,6 +975,13 @@ fn main() {
                     &state_dir_loop,
                     &format!("UserEvent::Show -> restored (max={} iconic_now={})", was_maximized, unsafe { IsIconic(hwnd_now) != 0 }),
                 );
+            }
+            Event::UserEvent(UserEvent::RestoreUrl(ticket, url)) => {
+                if !hidden_in_tray && ticket == hide_generation && !quitting.load(Ordering::SeqCst) {
+                    if let Some(ref wv) = webview_opt {
+                        let _ = wv.load_url(&url);
+                    }
+                }
             }
             Event::UserEvent(UserEvent::SetTheme(ts)) => {
                 apply_window_theme(window.hwnd() as HWND, ts);

@@ -9,6 +9,11 @@ Provides:
 from __future__ import annotations
 
 import atexit
+import copy
+import hashlib
+import secrets
+import hmac
+import uuid
 import json
 import os
 import subprocess
@@ -279,6 +284,15 @@ class SwarmManager:
         self._wake_queues: dict[str, list[dict]] = {}
         self._subagent_queue: list[dict] = []
         self._leader_digest: list[dict] = []
+        self._subagent_results: dict[str, dict] = {}
+        self._request_ops: dict[str, dict | str] = {}
+        self._board_floor = self._state_ver
+        self._board_index: dict[str, dict] = {}
+        self._board_tombstones: dict[str, int] = {}
+        self._agent_index: dict[str, dict] = {}
+        self._agent_tombstones: dict[str, int] = {}
+        self._lock_index: dict[str, dict] = {}
+        self._lock_tombstones: dict[str, int] = {}
         self._leader_digest_since = 0.0
         self._counters = {"task": 0, "msg": 0, "ev": 0, "rep": 0, "agent": 0, "dec": 0, "subreq": 0}
         self._dirty = False
@@ -444,6 +458,9 @@ class SwarmManager:
                 v["time"] = now
         if self._build_lock and self._build_lock.get("owner") == agent_id:
             self._build_lock["time"] = now
+        for task in self._tasks:
+            if task.get("owner") == agent_id and task.get("status") == "in_progress" and task.get("lease_id"):
+                task["lease_expires"] = now + AGENT_DEAD_TTL_SEC
 
     def _task_done_set(self) -> set[str]:
         s = set(self._archived_done_ids)
@@ -495,7 +512,7 @@ class SwarmManager:
             return {"rc": -2, "tail": f"{type(e).__name__}: {e}", "time": time.time(), "ran_by": "ncodex"}
 
     def _task_files_conflict_locked(self, task: dict, agent_id: str) -> bool:
-        t_files = [_norm_path(p) for p in (task.get("files") or []) if str(p or "").strip()]
+        t_files = [_norm_path(p) for p in ((task.get("files") or []) + (task.get("scope") or [])) if str(p or "").strip()]
         if not t_files:
             return False
         for tp in t_files:
@@ -504,9 +521,11 @@ class SwarmManager:
                 if lk.get("owner") != agent_id and _paths_overlap(tp, t_dir, k_np, lk.get("kind") == "dir"):
                     return True
             for other in self._tasks:
-                if other is task or other.get("status") != "in_progress" or other.get("owner") == agent_id:
+                if other is task or (other.get("status") != "in_progress" and other.get("lease_state") != "outcome_unknown"):
                     continue
-                for op in (other.get("files") or []):
+                if other.get("owner") == agent_id and other.get("lease_state") != "outcome_unknown":
+                    continue
+                for op in ((other.get("files") or []) + (other.get("scope") or [])):
                     onp = _norm_path(op)
                     if onp and _paths_overlap(tp, t_dir, onp, os.path.isdir(onp)):
                         return True
@@ -515,10 +534,20 @@ class SwarmManager:
     def _is_subagent_locked(self, ag: dict | None) -> bool:
         return bool(ag and (ag.get("is_subagent") or _is_subagent_role(ag.get("role", ""))))
 
+    def _cancel_queued_locked(self, request: dict, reason: str, now: float) -> None:
+        rid = request.get("id")
+        if rid:
+            self._subagent_results.setdefault(rid, {
+                "request_id": rid, "requester_id": request.get("requester_id"),
+                "subagent_id": None, "ok": False, "status": "cancelled",
+                "reason": reason, "summary": "Queued request cancelled before assignment.",
+                "result_files": [], "time": now, "acked": False,
+            })
+
     def _try_dispatch_subagent_queue_locked(self, now: float) -> list[tuple[str, str]]:
         """Matches queued sub-agent requests (priority -> FIFO) to free docked sub-agents."""
         dispatched: list[tuple[str, str]] = []
-        if not self._subagent_queue:
+        if not self._subagent_queue or self._shutdown_requested:
             return dispatched
         # Clean dead/cancelled requester entries first
         alive_q: list[dict] = []
@@ -526,6 +555,8 @@ class SwarmManager:
             r_ag = self._agents.get(req.get("requester_id") or "")
             if r_ag and r_ag.get("state") not in ("offline", "dismissed"):
                 alive_q.append(req)
+            else:
+                self._cancel_queued_locked(req, "requester_offline", now)
         self._subagent_queue = alive_q
         self._subagent_queue.sort(key=lambda r: (
             _PRIORITY_ORDER.get(str(r.get("priority") or "normal").lower(), 2),
@@ -541,6 +572,7 @@ class SwarmManager:
                 and a.get("state") not in ("offline", "dismissed")
                 and a.get("subagent_state", "docked") == "docked"
                 and (not needs_write or not a.get("is_api"))
+                and (not a.get("is_api") or a.get("api_ready", False))
             ]
             if not free_subs:
                 remaining.append(req)
@@ -551,12 +583,14 @@ class SwarmManager:
                 float(a.get("last_return_ts") or 0.0),
             ))
             chosen = free_subs[0]
-            self._assign_subagent_locked(chosen, req, now)
-            dispatched.append((chosen["id"], req["id"]))
+            if self._assign_subagent_locked(chosen, req, now):
+                dispatched.append((chosen["id"], req["id"]))
+            else:
+                remaining.append(req)
         self._subagent_queue = remaining
         return dispatched
 
-    def _assign_subagent_locked(self, sub: dict, req: dict, now: float) -> None:
+    def _assign_subagent_locked(self, sub: dict, req: dict, now: float) -> bool:
         rid = str(req["id"])
         req_id = str(req["requester_id"])
         req_name = req.get("requester_name") or self._agent_label(req_id)
@@ -570,6 +604,7 @@ class SwarmManager:
         sub["subagent_deadline"] = now + timeout_sec
         sub["allow_write_paths"] = allow_raw
         sub["allow_write_norm"] = [_norm_path(p) for p in allow_raw]
+        sub["task_context"] = {k: req[k] for k in ("revision", "context_ref", "scope", "expected_result") if k in req}
         sub["focus"] = f"→ {req_name}: {sub['subagent_task'][:120]}"
         sub["state"] = "working"
         sub["idle_cycles"] = 0
@@ -592,6 +627,7 @@ class SwarmManager:
             "allow_write_paths": allow_raw,
             "mode": "read_write_scoped" if allow_raw else "read_only",
             "timeout_sec": int(timeout_sec),
+            **sub["task_context"],
             "note": (
                 f"You were dispatched from the right rail to help '{req_name}' ({req_id}). "
                 + f"Your current display name is '{sub.get('name')}'; if a clearer 1-3 word task name fits better, call swarm(action='rename', agent_id='{sub['id']}', name='...'). "
@@ -599,9 +635,9 @@ class SwarmManager:
                 + f" Burn your own context on reading/searching/testing and return a concise, fact-dense summary via swarm(action='subagent', op='return', agent_id='{sub['id']}', request_id='{rid}', summary='...', ok=true)."
             ),
         })
-        if sub.get("is_api") and callable(self._api_wake_cb):
+        if sub.get("is_api"):
             try:
-                self._api_wake_cb(sub["id"], {
+                arrived = callable(self._api_wake_cb) and self._api_wake_cb(sub["id"], {
                     "request_id": rid,
                     "requester_id": req_id,
                     "requester_name": req_name,
@@ -609,9 +645,19 @@ class SwarmManager:
                     "priority": req.get("priority") or "normal",
                     "task": sub["subagent_task"],
                     "timeout_sec": int(timeout_sec),
+                    "parent_goal": self._goal,
+                    **sub["task_context"],
                 })
             except Exception:
-                pass
+                arrived = False
+            if arrived is False or arrived is None:
+                sub.update(api_ready=False, subagent_state="docked", assigned_to=None, assigned_to_name="",
+                           active_request_id="", subagent_task="", task_context={}, subagent_deadline=0.0,
+                           allow_write_paths=[], allow_write_norm=[], state="standby")
+                q = self._wake_queues.get(sub["id"], [])
+                q[:] = [event for event in q if event.get("request_id") != rid]
+                return False
+        return True
 
     def _return_subagent_locked(
         self,
@@ -628,8 +674,27 @@ class SwarmManager:
             return []
         req_id = sub.get("active_request_id") or ""
         requester_id = sub.get("assigned_to") or ""
+        if req_id and req_id not in self._subagent_results:
+            self._subagent_results[req_id] = {
+                "request_id": req_id, "requester_id": requester_id,
+                "subagent_id": sub_id, "ok": bool(ok), "reason": reason,
+                "status": "done" if ok else ("limit_reached" if reason in ("max_steps", "limit_reached")
+                          else "cancelled" if reason in ("cancelled", "released", "ui_release", "api_disabled")
+                          else "failed"),
+                "summary": str(summary or "")[:MAX_SUBAGENT_SUMMARY_LEN],
+                "result_files": list(result_files or [])[:20], "time": now,
+                "acked": False,
+            }
+        if req_id:
+            self._save()
+            if not self._flush_save():
+                raise RuntimeError("Result not yet durable; retry or retrieve pending result after storage is restored.")
         freed_locks = self._release_agent_locks_locked(sub_id)
+        # A disconnected scoped worker may still have side effects. Do not give it another assignment.
+        if sub.get("allow_write_paths") and not ok and reason in ("timeout", "released", "ui_release", "subagent_offline"):
+            sub["state"] = "offline"
         sub["subagent_state"] = "docked"
+        sub["task_context"] = {}
         sub["assigned_to"] = None
         sub["assigned_to_name"] = ""
         sub["active_request_id"] = ""
@@ -661,10 +726,16 @@ class SwarmManager:
                     "result_files": list(result_files or [])[:20],
                     "freed_locks": len(freed_locks),
                 })
+        self._save()
+        self._flush_save()  # Durable result before notification is delivered.
         return self._try_dispatch_subagent_queue_locked(now)
 
     def _release_requesters_subagents_locked(self, requester_id: str, reason: str, now: float) -> list[str]:
         returned: list[str] = []
+        for req in self._subagent_queue:
+            if req.get("requester_id") == requester_id:
+                self._cancel_queued_locked(req, reason, now)
+        self._subagent_queue = [r for r in self._subagent_queue if r.get("requester_id") != requester_id]
         for sid, a in list(self._agents.items()):
             if self._is_subagent_locked(a) and a.get("assigned_to") == requester_id:
                 self._return_subagent_locked(
@@ -716,6 +787,7 @@ class SwarmManager:
         nxt["owner"] = agent_id
         nxt["owner_name"] = ag.get("name") or agent_id
         nxt["updated"] = now
+        self._set_lease_locked(nxt, agent_id, now)
         ag["focus"] = str(nxt.get("title") or "")[:MAX_FOCUS_LEN]
         ag["state"] = "working"
         ag["idle_cycles"] = 0
@@ -733,7 +805,12 @@ class SwarmManager:
         for task in self._tasks:
             if task.get("owner") == sid and task.get("status") == "in_progress":
                 task["last_owner_note"] = reason_note
+                if task.get("lease_state") == "confirmed":
+                    task.update(status="blocked", lease_state="outcome_unknown", updated=now)
+                    continue
                 task["status"] = "pending"
+                for key in ("lease_id", "lease_state", "lease_owner", "lease_expires", "claim_operation_id"):
+                    task.pop(key, None)
                 task["owner"] = None
                 task["owner_name"] = ""
                 task["updated"] = now
@@ -764,7 +841,7 @@ class SwarmManager:
         запрещает обходить чужие замки через общий owner_session."""
         owner = lk.get("owner")
         if agent_id:
-            return owner == agent_id
+            return owner == agent_id and self.validate_agent_binding(session_key, agent_id) is None
         if owner == session_key:
             return True
         if lk.get("owner_session") == session_key:
@@ -899,8 +976,121 @@ class SwarmManager:
             self._save()
         return changed
 
+    @staticmethod
+    def _digest(value) -> str:
+        raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _compact_task_locked(self, task: dict, done_ids=None) -> dict:
+        fields = ("id", "title", "status", "owner", "owner_name", "priority", "depends_on",
+                  "revision", "context_ref", "lease_state", "lease_id")
+        row = {k: task.get(k) for k in fields if k in task}
+        if done_ids is None:
+            done_ids = self._task_done_set()
+        row["blocked_by"] = [dep for dep in task.get("depends_on", []) if str(dep).upper() not in done_ids]
+        row["blocked"] = bool(row["blocked_by"])
+        return row
+
+    def _capture_delta_locked(self) -> None:
+        version = self._state_ver
+        done_ids = self._task_done_set()
+        tasks = {t["id"]: (self._digest({k:v for k,v in t.items() if k != "lease_expires"}), self._compact_task_locked(t, done_ids)) for t in self._tasks}
+        agents = {sid: {k: ag.get(k) for k in ("id", "name", "role", "focus", "state",
+                  "subagent_state", "assigned_to") if k in ag} for sid, ag in self._agents.items()}
+        def update(index, deleted, views):
+            for key in set(index) - set(views):
+                deleted[key] = version
+                del index[key]
+            for key, (stamp, row) in views.items():
+                old = index.get(key)
+                # Details may change without changing the visible title.
+                if old is None or old["stamp"] != stamp or old["row"] != row:
+                    index[key] = {"stamp": stamp, "row": copy.deepcopy(row), "v": version}
+                deleted.pop(key, None)
+            for key, v in list(deleted.items()):
+                if v <= self._board_floor:
+                    deleted.pop(key, None)
+        self._board_floor = max(self._board_floor, version - 256)
+        update(self._board_index, self._board_tombstones, tasks)
+        update(self._agent_index, self._agent_tombstones,
+               {k: (self._digest(v), v) for k, v in agents.items()})
+        lock_rows = {k: {key: lk.get(key) for key in ("path", "owner", "owner_name", "role", "reason", "kind")}
+                     for k, lk in self._locks.items()}
+        if self._build_lock:
+            lock_rows["@build"] = {key: self._build_lock.get(key) for key in ("owner", "label", "owner_name")}
+        update(self._lock_index, self._lock_tombstones,
+               {k: (self._digest(v), v) for k, v in lock_rows.items()})
+
+    def _task_page_locked(self, args: dict, since_ver: int, include_agents: bool = False) -> dict:
+        full = bool(args.get("full", False))
+        limit = max(1, min(100, int(args.get("limit") or (100 if full else 40))))
+        cursor = str(args.get("cursor") or "")
+        offset = 0
+        resync = bool(since_ver and (since_ver < self._board_floor or since_ver > self._state_ver))
+        if cursor:
+            try:
+                version, old_since, pos, detailed = (int(v) for v in cursor.split(":"))
+                if version != self._state_ver or pos < 0 or detailed != int(full):
+                    raise ValueError("stale cursor")
+                offset, since_ver = pos, old_since
+                resync = bool(since_ver and (since_ver < self._board_floor or since_ver > version))
+            except (TypeError, ValueError):
+                resync = True
+                offset = 0
+        if resync or full:
+            since_ver = 0
+        self._capture_delta_locked()
+        ids = sorted((tid for tid, item in self._board_index.items()
+                      if not since_ver or item["v"] > since_ver), key=_task_num)
+        removed = sorted((tid for tid, version in self._board_tombstones.items()
+                          if since_ver and version > since_ver), key=_task_num)
+        # A cursor covers both records and deleted IDs under the same revision.
+        combined = [(False, tid) for tid in ids] + [(True, tid) for tid in removed]
+        visible = combined[offset:offset+limit]
+        full_tasks = {t["id"]: t for t in self._tasks} if full else {}
+        out = {"ok": True, "delta": bool(since_ver), "tasks": [
+            {**full_tasks.get(tid, self._board_index[tid]["row"]),
+             "blocked": self._board_index[tid]["row"]["blocked"],
+             "blocked_by": self._board_index[tid]["row"]["blocked_by"],
+             "version": self._board_index[tid]["v"]} for is_deleted, tid in visible if not is_deleted],
+            "tombstones": [tid for is_deleted, tid in visible if is_deleted],
+        }
+        if resync:
+            out["resync_required"] = True
+        if offset + limit < len(combined):
+            out["next_cursor"] = f"{self._state_ver}:{since_ver}:{offset+limit}:{int(full)}"
+        if not visible and since_ver and not include_agents:
+            out["unchanged"] = True
+        if not since_ver:
+            out["collaboration"] = "One scout maps the workspace; assign distinct scopes with revision/context_ref/expected_result. Workers verify focused references; independent reviewer checks changes; leader integrates."
+        if include_agents:
+            out["agents"] = [{**rec["row"], "version": rec["v"]}
+                             for rec in self._agent_index.values()
+                             if not since_ver or rec["v"] > since_ver]
+            out["agent_tombstones"] = [sid for sid,v in self._agent_tombstones.items() if since_ver and v > since_ver]
+            out["locks"] = [{"id": key, **item["row"], "version": item["v"]}
+                            for key,item in self._lock_index.items() if not since_ver or item["v"] > since_ver]
+            out["lock_tombstones"] = [key for key,v in self._lock_tombstones.items() if since_ver and v > since_ver]
+        return out
+
+    def _task_context_locked(self, task: dict, args: dict) -> None:
+        for k in ("revision", "context_ref", "expected_result"):
+            if k in args:
+                task[k] = str(args[k] or "")[:2048]
+        if "scope" in args:
+            scope = args["scope"] or []
+            if isinstance(scope, str):
+                scope = [scope]
+            if isinstance(scope, list):
+                task["scope"] = [str(item)[:512] for item in scope[:30]]
+
+    def _set_lease_locked(self, task: dict, owner: str, now: float, operation_id: str = "") -> None:
+        task.update(lease_id=uuid.uuid4().hex, lease_state="offered", lease_owner=owner,
+                    lease_expires=now + AGENT_DEAD_TTL_SEC, claim_operation_id=operation_id)
+
     def _save(self) -> None:
         self._state_ver += 1
+        self._capture_delta_locked()
         self._dirty = True
         if not self._watchdog_started:
             self._write_state_locked(compact=True)
@@ -912,6 +1102,11 @@ class SwarmManager:
         ag = self._agents.get(caller_id)
         if not ag or ag.get("state") == "dismissed":
             return None
+        pending_result_ids = [rid for rid,item in self._subagent_results.items()
+                              if not item.get("acked") and (caller_id == self._leader_sid or item.get("requester_id") == caller_id)]
+        if pending_result_ids:
+            return {"tool": "swarm_read", "action": "results", "agent_id": caller_id,
+                    "request_id": pending_result_ids[0], "hint": "After reading, ACK the request_id."}
         if auto_next:
             return {
                 "tool": "swarm",
@@ -944,15 +1139,15 @@ class SwarmManager:
             payload["next"] = nxt
         return payload
 
-    def _flush_save(self) -> None:
+    def _flush_save(self) -> bool:
         with self._lock:
-            self._write_state_locked(compact=True)
+            return self._write_state_locked(compact=True)
 
-    def _write_state_locked(self, compact: bool = True) -> None:
+    def _write_state_locked(self, compact: bool = True) -> bool:
         p = self._state_path
         if not p:
             self._dirty = False
-            return
+            return True
         try:
             data = {
                 "enabled": self._enabled,
@@ -969,7 +1164,9 @@ class SwarmManager:
                 "decisions_version": self._decisions_version,
                 "locks": self._locks,
                 "build_lock": self._build_lock,
-                "subagent_queue": self._subagent_queue[-40:],
+                "subagent_queue": self._subagent_queue,
+                "subagent_results": self._subagent_results,
+                "request_ops": self._request_ops,
                 "messages": self._messages[-120:],
                 "reports": self._reports[-50:],
                 "counters": self._counters,
@@ -981,12 +1178,17 @@ class SwarmManager:
                 if compact
                 else json.dumps(data, ensure_ascii=False, indent=2)
             )
-            tmp.write_text(payload, encoding="utf-8")
+            with tmp.open("w", encoding="utf-8", newline="") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
             tmp.replace(p)
             self._dirty = False
             self._last_save_ts = time.time()
+            return True
         except Exception:
-            pass
+            self._dirty = True
+            return False
 
     def _load_archive_ids(self) -> None:
         ap = self._archive_path
@@ -1072,6 +1274,8 @@ class SwarmManager:
             self._locks = dict(data.get("locks") or {})
             self._build_lock = data.get("build_lock")
             self._subagent_queue = list(data.get("subagent_queue") or [])
+            self._subagent_results = dict(data.get("subagent_results") or {})
+            self._request_ops = dict(data.get("request_ops") or {})
             self._messages = list(data.get("messages") or [])[-120:]
             self._reports = list(data.get("reports") or [])[-50:]
             c = data.get("counters") or {}
@@ -1084,6 +1288,34 @@ class SwarmManager:
                 "dec": int(c.get("dec") or len(self._decisions)),
                 "subreq": int(c.get("subreq") or len(self._subagent_queue)),
             }
+            # Pre-restart cursors must resync. Rehydrate the durable board.
+            self._board_floor = self._state_ver
+            self._board_index.clear()
+            self._board_tombstones.clear()
+            self._agent_index.clear()
+            self._agent_tombstones.clear()
+            self._lock_index.clear()
+            self._lock_tombstones.clear()
+            self._capture_delta_locked()
+            # The previous process cannot still own API worker execution.
+            # Only record an interrupted outcome; never replay an unknown operation.
+            for sid, ag in list(self._agents.items()):
+                if ag.get("is_api"):
+                    ag["api_ready"] = False
+                rid = ag.get("active_request_id")
+                if ag.get("subagent_state") == "assigned" and (ag.get("is_api") or rid in self._subagent_results):
+                    if rid:
+                        self._subagent_results.setdefault(rid, {
+                            "request_id": rid, "requester_id": ag.get("assigned_to"),
+                            "subagent_id": sid, "ok": False, "status": "partial",
+                            "reason": "outcome_unknown", "summary": "API worker process restarted before completion.",
+                            "result_files": [], "time": time.time(), "acked": False,
+                        })
+                    ag.update(subagent_state="docked", assigned_to=None, assigned_to_name="", active_request_id="",
+                              subagent_task="", subagent_deadline=0.0, state="standby",
+                              allow_write_paths=[], allow_write_norm=[])
+                    self._release_agent_locks_locked(sid)
+                    self._dirty = True
             self._prune()
         except Exception:
             pass
@@ -1139,7 +1371,7 @@ class SwarmManager:
                 st = a.get("state") or ("working" if age < AGENT_DEAD_TTL_SEC else "offline")
                 ttl = AGENT_STANDBY_TTL_SEC if st == "standby" else AGENT_DEAD_TTL_SEC
                 agents_out.append({
-                    **a,
+                    **{k:v for k,v in a.items() if k != "resume_token_hash"},
                     "is_leader": sid == self._leader_sid,
                     "is_subagent": self._is_subagent_locked(a),
                     "specialty": a.get("specialty") or "general",
@@ -1266,6 +1498,23 @@ class SwarmManager:
                     if self._build_lock and self._build_lock.get("owner") == sid:
                         ag["last_seen"] = now
                     self._renew_agent_locks(sid, now)
+
+    def mark_agent_execution(self, session_key: str, agent_id: str | None = None) -> None:
+        """Conservatively record that a task may have side effects before effectful tool dispatch."""
+        with self._lock:
+            live = self._live_agents_for_session_locked(session_key)
+            owner = agent_id if agent_id in live else (live[0] if len(live) == 1 else None)
+            if not owner:
+                return
+            changed = False
+            for task in self._tasks:
+                if task.get("owner") == owner and task.get("status") == "in_progress" and task.get("lease_state") == "offered":
+                    task.update(lease_state="confirmed", lease_expires=time.time()+AGENT_DEAD_TTL_SEC)
+                    changed = True
+            if changed:
+                self._save()
+                if not self._flush_save():
+                    raise RuntimeError("Cannot record execution lease; no operation dispatched.")
 
     def _idle_workers_summary(self, now: float | None = None) -> list[dict]:
         """Возвращает живых не-лидеров без активной задачи in_progress."""
@@ -1516,6 +1765,8 @@ class SwarmManager:
                                 paths.append(cand)
             cwd_hint = str(sub_args.get("cwd") or "").strip() or None
             explicit_aid = str(args.get("agent_id") or "").strip() or None
+            if explicit_aid and self.validate_agent_binding(session_key, explicit_aid):
+                return "Agent identity conflict; use join or resume with your registered transport identity."
 
             # Enforce sub-agent read-only default / scoped allow_write_paths!
             caller_ag = self._agents.get(explicit_aid) if explicit_aid else None
@@ -1615,6 +1866,8 @@ class SwarmManager:
                 return ""
             target_id: str | None = None
             if agent_id and agent_id in self._agents:
+                if self.validate_agent_binding(session_key, agent_id):
+                    return ""
                 target_id = agent_id
             elif session_key in self._agents:
                 target_id = session_key
@@ -1647,22 +1900,47 @@ class SwarmManager:
                 f"Only the Swarm Commander can run action='{action_name}'. Current commander: {cur}."
             )
 
+    def validate_agent_binding(self, session_key: str, agent_id: str | None) -> str | None:
+        """Validate explicit selected agent against its registered transport principal."""
+        with self._lock:
+            if not agent_id:
+                return None
+            agent = self._agents.get(agent_id)
+            if not agent or agent.get("session") != session_key:
+                return "Swarm agent is not bound to this transport session; join or resume with its token."
+            return None
+
     def _resolve_caller_id(self, args: dict, session_key: str) -> str:
-        """Resolve unique agent_id so multiple chats sharing one MCP session key NEVER collide."""
         aid = str(args.get("agent_id") or "").strip()
+        action = str(args.get("action") or "status").strip().lower()
         if aid and aid in self._agents:
-            return aid
-        # Fallback: exact match by agent id == session_key
-        if session_key in self._agents:
-            return session_key
-        # Fallback: most recently active agent tied to this session_key
-        matches = [k for k, a in self._agents.items() if a.get("session") == session_key]
+            agent = self._agents[aid]
+            if agent.get("session") == session_key:
+                return aid
+            token = str(args.get("resume_token") or "")
+            digest = str(agent.get("resume_token_hash") or "")
+            if action in ("resume", "join") and token and digest and hmac.compare_digest(
+                hashlib.sha256(token.encode("utf-8")).hexdigest(), digest
+            ):
+                agent["session"] = session_key
+                for lk in self._locks.values():
+                    if lk.get("owner") == aid:
+                        lk["owner_session"] = session_key
+                self._save()
+                return aid
+            raise ValueError(self.validate_agent_binding(session_key, aid))
+        if aid and action not in ("join",):
+            raise ValueError("Unknown agent_id; join the swarm first.")
+        matches = [k for k, ag in self._agents.items() if ag.get("session") == session_key
+                   and ag.get("state") not in ("offline", "dismissed")]
         if len(matches) == 1:
             return matches[0]
-        if matches:
-            matches.sort(key=lambda k: float(self._agents[k].get("last_seen", 0)), reverse=True)
-            return matches[0]
-        return aid or session_key
+        if len(matches)>1:
+            op = str(args.get("op") or "list")
+            anonymous_read = action in ("join", "status", "task") or (action in ("board", "decisions") and op == "list") or (action=="subagent" and op=="status")
+            if not anonymous_read:
+                raise ValueError("Multiple agents share this session; pass your own explicit agent_id.")
+        return session_key
 
     def tool_swarm_read(self, args: dict, session_key: str, session_label: str = "") -> str:
         """Read-only Swarm entrypoint (ChatGPT/connectors-manager friendly) with since_ver delta & <=25s wait."""
@@ -1685,7 +1963,7 @@ class SwarmManager:
             sub["action"] = "subagent"
             sub["op"] = "status"
             return self.tool_swarm(sub, session_key, session_label)
-        if action in ("status", "inbox", "heartbeat"):
+        if action in ("task", "results", "status", "inbox", "heartbeat"):
             sub["action"] = action
             return self.tool_swarm(sub, session_key, session_label)
         raise ValueError("Unknown swarm_read action. Available: status, wait, inbox, board_list, decisions_list, subagents, heartbeat")
@@ -1699,6 +1977,35 @@ class SwarmManager:
             since_ver = int(args.get("since_ver") or 0)
         except (TypeError, ValueError):
             since_ver = 0
+
+        if action in ("task", "results"):
+            with self._lock:
+                if action == "task":
+                    tid = str(args.get("task_id") or "").upper()
+                    task = next((t for t in self._tasks if t["id"] == tid), None)
+                    return _jdump({"ok": bool(task), "task": task, "v": self._state_ver})
+                rid = str(args.get("request_id") or "")
+                records = [copy.deepcopy(r) for k, r in self._subagent_results.items()
+                           if not r.get("acked") and (not rid or k == rid)
+                           and (caller_id == self._leader_sid or caller_id == r.get("requester_id"))]
+                offset = 0
+                stale = False
+                if args.get("cursor"):
+                    try:
+                        ver, offset = (int(x) for x in str(args["cursor"]).split(":"))
+                        if ver != self._state_ver or offset < 0:
+                            raise ValueError("stale")
+                    except (TypeError, ValueError):
+                        stale,offset=True,0
+                limit = max(1, min(100, int(args.get("limit") or 20)))
+                records.sort(key=lambda r:(r.get("time",0), r.get("request_id","")))
+                out = {"ok": True, "results": records[offset:offset+limit], "v": self._state_ver,
+                       "pending_persistence": bool(self._dirty and self._state_path)}
+                if stale:
+                    out["resync_required"] = True
+                if len(records) > offset+limit:
+                    out["next_cursor"] = f"{self._state_ver}:{offset+limit}"
+                return _jdump(out)
 
         # ── Event-driven standby long-poll (releases lock while sleeping on Condition) ──
         if action == "wait":
@@ -1868,6 +2175,9 @@ class SwarmManager:
                 a = self._agents.get(session_key)
                 if not a:
                     return _jdump({"ok": False, "v": self._state_ver, "error": "not_joined"})
+                requested_lease = str(args.get("lease_id") or "")
+                if requested_lease and not any(t.get("lease_id")==requested_lease and t.get("owner")==session_key and t.get("status")=="in_progress" for t in self._tasks):
+                    return _jdump({"ok": False, "v": self._state_ver, "error_code":"lease_stale", "retryable":False})
                 a["last_seen"] = now
                 a["session_seen"] = now
                 self._renew_agent_locks(session_key, now)
@@ -1927,6 +2237,11 @@ class SwarmManager:
                     **self._goal_payload_locked(session_key, force_full=True),
                     "shutdown_requested": self._shutdown_requested,
                     "active_tasks": my_tasks,
+                    "subagent_assignment": ({k: copy.deepcopy(a.get(k)) for k in (
+                        "active_request_id", "assigned_to", "subagent_task", "allow_write_paths", "task_context", "subagent_deadline"
+                    )} if a.get("subagent_state") == "assigned" else None),
+                    "pending_result_ids": [rid for rid, item in self._subagent_results.items()
+                                           if not item.get("acked") and (session_key == self._leader_sid or item.get("requester_id") == session_key)],
                     "locks": my_locks,
                     "unread_messages": [
                         {"from": m["from_name"], "role": m.get("from_role"), "to": m["to"], "text": m["text"]}
@@ -1942,6 +2257,11 @@ class SwarmManager:
                         res_cp["idle_workers_reminder"] = idle_rem
                     res_cp["review_tasks"] = [t for t in self._tasks if t.get("status") == "review"]
                     res_cp["pending_count"] = sum(1 for t in self._tasks if t.get("status") == "pending")
+                if not a.get("resume_token_hash") and not a.get("is_api"):
+                    resume_token = secrets.token_urlsafe(24)
+                    a["resume_token_hash"] = hashlib.sha256(resume_token.encode("utf-8")).hexdigest()
+                    res_cp["resume_token"] = resume_token
+                    self._save()
                 self._attach_keep_alive_locked(res_cp, session_key)
                 _result_json = _jdump(res_cp)
 
@@ -2016,10 +2336,17 @@ class SwarmManager:
                     if who_id:
                         self.touch_agent(who_id)
                 full = bool(args.get("full", False))
-                if not full and since_ver > 0 and since_ver >= self._state_ver:
+                if not full and since_ver > 0 and since_ver == self._state_ver and not args.get("cursor"):
                     unc_st = {"ok": True, "unchanged": True, "you": who_id}
                     self._attach_keep_alive_locked(unc_st, who_id)
                     return _jdump(unc_st)
+                if not full and (since_ver > 0 or args.get("cursor")):
+                    out_status = self._task_page_locked(args, since_ver, include_agents=True)
+                    out_status.update(enabled=self._enabled, leader_sid=self._leader_sid,
+                                      shutdown_requested=self._shutdown_requested, decisions_version=self._decisions_version,
+                                      you=who_id, **self._goal_payload_locked(who_id))
+                    self._attach_keep_alive_locked(out_status, who_id)
+                    return _jdump(out_status)
                 snap = self.snapshot()
                 all_agents = snap["agents"]
                 live_agents = [a for a in all_agents if a["state"] not in ("offline", "dismissed") or a["id"] == snap["leader_sid"]]
@@ -2037,7 +2364,7 @@ class SwarmManager:
                     out_reps = snap["reports"][-5:]
                 else:
                     out_agents = live_agents
-                    out_tasks = open_tasks
+                    out_tasks = []
                     rel_msgs = []
                     for m in snap["messages"]:
                         if not who_id or m.get("from_id") == who_id or m.get("is_report"):
@@ -2094,7 +2421,8 @@ class SwarmManager:
                     "recent_messages": out_msgs,
                 }
                 if not full:
-                    out_status["hint"] = "Compact view. Pass since_ver=v for delta checks or full=true for complete history."
+                    out_status.update(self._task_page_locked(args, 0))
+                    out_status["hint"] = "Compact board. Use task(task_id=...) for details, since_ver=v for changes, or full=true."
                 if who_id and who_id == self._leader_sid:
                     idle_rem = self._idle_workers_reminder_text()
                     if idle_rem:
@@ -2120,6 +2448,9 @@ class SwarmManager:
 
                 # ALWAYS give a distinct agent_id unless caller explicitly rejoins their own existing agent_id!
                 if explicit_aid and explicit_aid in self._agents:
+                    previous = self._agents[explicit_aid]
+                    if previous.get("subagent_state") == "assigned":
+                        raise ValueError("Existing assigned sub-agent: use resume to recover its current task.")
                     my_id = explicit_aid
                     is_new = False
                 else:
@@ -2179,7 +2510,9 @@ class SwarmManager:
                     name = self._unique_name_locked(base_w, exclude_sid=my_id)
                     auto_named = True
 
+                resume_token = secrets.token_urlsafe(24)
                 ag_rec = {
+                    "resume_token_hash": hashlib.sha256(resume_token.encode("utf-8")).hexdigest(),
                     "id": my_id,
                     "session": session_key_orig,
                     "name": name,
@@ -2230,8 +2563,9 @@ class SwarmManager:
                 res = {
                     "ok": True,
                     "your_agent_id": my_id,
-                    "important": f"SAVE THIS ID and pass agent_id='{my_id}' in ALL future swarm() calls!",
-                    "joined_as": {**self._agents[my_id], "is_leader": my_id == self._leader_sid},
+                    "resume_token": resume_token,
+                    "important": f"SAVE THIS ID and private resume token. Pass agent_id='{my_id}' in future calls; use resume_token only to recover a changed session.",
+                    "joined_as": {**{k:v for k,v in self._agents[my_id].items() if k != "resume_token_hash"}, "is_leader": my_id == self._leader_sid},
                     **self._goal_payload_locked(my_id, force_full=True),
                     "commander": self._agent_label(self._leader_sid) if self._leader_sid else None,
                     "peers": [
@@ -2315,6 +2649,10 @@ class SwarmManager:
                     if not task_obj:
                         raise ValueError(f"Task '{task_id}' not found")
                     prev_owner = task_obj.get("owner")
+                    if task_obj.get("lease_state") == "outcome_unknown":
+                        raise ValueError("Resolve the unknown outcome using board reopen after inspection before assigning.")
+                    if self._task_files_conflict_locked(task_obj, target_sid):
+                        raise ValueError("Task overlaps an unfinished or unknown-outcome task; coordinate first.")
                     if (
                         task_obj.get("status") == "in_progress"
                         and prev_owner
@@ -2367,6 +2705,9 @@ class SwarmManager:
                     }
                     self._tasks.append(task_obj)
 
+                if task_obj:
+                    self._task_context_locked(task_obj, args)
+                    self._set_lease_locked(task_obj, target_sid, now)
                 me = self._agent_label(session_key, session_label)
                 summary_text = f"[ПРИКАЗ] Роль: {new_role}."
                 if task_obj:
@@ -2374,7 +2715,8 @@ class SwarmManager:
                 if files:
                     summary_text += f" Файлы: {', '.join(files)}."
                 if instructions:
-                    summary_text += f"\nИнструкции: {instructions}"
+                    summary_text += (f"\nInstructions: use swarm_read(action='task', task_id='{task_obj['id']}') for full details."
+                                     if task_obj else f"\nInstructions: {instructions}")
 
                 self._counters["msg"] += 1
                 self._append_message({
@@ -2393,9 +2735,9 @@ class SwarmManager:
                     "wake": "assigned",
                     "from": me,
                     "role": new_role,
-                    "task": task_obj,
+                    "task": self._compact_task_locked(task_obj) if task_obj else None,
                     "files": files,
-                    "instructions": instructions,
+                    "instructions": ("Fetch full task by ID and confirm its lease before work." if task_obj else instructions),
                     "note": (
                         f"Your current name is '{target_agent['name']}'; feel free to set a clearer 1-3 word task name via swarm(action='rename', agent_id='{target_sid}', name='...'). "
                         "Offload noisy/fast subtasks (search, big logs, tests, audits) to free sub-agents via swarm(action='subagent', op='request', ...) to keep your context clean. "
@@ -2539,34 +2881,20 @@ class SwarmManager:
                 op = str(args.get("op") or "list").strip().lower()
                 me = self._agent_label(session_key, session_label)
                 if op == "list":
-                    if since_ver > 0 and since_ver >= self._state_ver:
+                    if since_ver > 0 and since_ver == self._state_ver and not args.get("cursor") and not args.get("full"):
                         unc_b = {"ok": True, "unchanged": True}
                         self._attach_keep_alive_locked(unc_b, session_key if session_key in self._agents else None)
                         return _jdump(unc_b)
-                    done_ids = self._task_done_set()
-                    tasks_out = []
-                    for t in self._tasks:
-                        deps = t.get("depends_on") or []
-                        blk = [d for d in deps if str(d).upper() not in done_ids]
-                        tasks_out.append({**t, "blocked": bool(blk), "blocked_by": blk})
-                    tasks_out.sort(key=lambda t: (
-                        0 if t.get("status") in ("review", "in_progress") else (1 if t.get("status") == "pending" and not t["blocked"] else 2),
-                        _PRIORITY_ORDER.get(str(t.get("priority") or "normal").lower(), 2),
-                        _task_num(t.get("id", "")),
-                    ))
                     b_caller = session_key if session_key in self._agents else None
                     raw_sgv_b = args.get("since_goal_ver")
                     try:
                         sgv_b = int(raw_sgv_b) if raw_sgv_b is not None and raw_sgv_b != "" else None
                     except (TypeError, ValueError):
                         sgv_b = None
-                    b_out = {
-                        **self._goal_payload_locked(b_caller, force_full=bool(args.get("full", False)), since_goal_ver=sgv_b),
-                        "decisions_version": self._decisions_version,
-                        "archived_done_count": len(self._archived_done_ids),
-                        "tasks": tasks_out,
-                    }
-                    self._attach_keep_alive_locked(b_out, session_key if session_key in self._agents else None)
+                    b_out = self._task_page_locked(args, since_ver)
+                    b_out.update(self._goal_payload_locked(b_caller, force_full=bool(args.get("full", False)), since_goal_ver=sgv_b))
+                    b_out.update(decisions_version=self._decisions_version, archived_done_count=len(self._archived_done_ids))
+                    self._attach_keep_alive_locked(b_out, b_caller)
                     return _jdump(b_out)
                 if op == "add":
                     raw_title = str(args.get("title") or "").strip()
@@ -2601,6 +2929,7 @@ class SwarmManager:
                         "created": now,
                         "updated": now,
                     }
+                    self._task_context_locked(task, args)
                     self._tasks.append(task)
                     self._push_event("task_add", session_key, f"task:{tid}", f"+ {tid}: {title[:40]}")
                     self._save()
@@ -2614,15 +2943,28 @@ class SwarmManager:
                     if not task:
                         raise ValueError(f"Task '{tid}' not found")
                     auto_next = None
+                    if task.get("lease_state") == "outcome_unknown" and op not in ("reopen",):
+                        raise ValueError("Inspect and explicitly resolve the unknown outcome before modifying this task.")
                     if op == "claim":
                         if self._shutdown_requested:
                             raise ValueError("Swarm shutdown is active. Do not claim new tasks.")
                         if task["status"] == "in_progress" and task.get("owner") and task["owner"] != session_key:
                             raise ValueError(f"Task {tid} is already claimed by {task.get('owner_name')}")
+                        operation_id = str(args.get("operation_id") or "")[:160]
+                        if operation_id and task.get("claim_operation_id") == operation_id and task.get("owner") == session_key:
+                            resp = {"ok": True, "task": task, "replayed": True}
+                            self._attach_keep_alive_locked(resp, session_key)
+                            return _jdump(resp)
+                        if task.get("status") not in ("pending", "in_progress"):
+                            raise ValueError(f"Task {tid} is not pending; resolve its existing outcome first.")
+                        if self._task_files_conflict_locked(task, session_key):
+                            raise ValueError(f"Task {tid} overlaps files locked by another worker.")
                         missing = self._missing_deps(task)
                         if missing and not bool(args.get("force", False)):
                             raise ValueError(f"Task {tid} is blocked by unfinished dependencies: {', '.join(missing)}.")
                         task.update(status="in_progress", owner=session_key, owner_name=me, updated=now)
+                        if not task.get("lease_id") or task.get("lease_owner") != session_key:
+                            self._set_lease_locked(task, session_key, now, operation_id)
                         ag = self._agents.get(session_key)
                         if ag:
                             t_title = str(task.get("title") or "")
@@ -2653,6 +2995,10 @@ class SwarmManager:
                                 "agent_id": session_key,
                                 "note": f"Worker {me} ({session_key}) claimed free task {tid} and started working.",
                             })
+                    elif op == "confirm":
+                        if task.get("owner") != session_key or task.get("lease_id") != args.get("lease_id") or task.get("status") != "in_progress":
+                            raise ValueError("Invalid task lease or owner; fetch the current task.")
+                        task.update(lease_state="confirmed", lease_expires=now+AGENT_DEAD_TTL_SEC, updated=now)
                     elif op == "review":
                         note = str(args.get("details") or args.get("note") or "").strip()[:MAX_REVIEW_NOTE_LEN]
                         task.update(status="review", owner=task.get("owner") or session_key,
@@ -2754,7 +3100,13 @@ class SwarmManager:
                             task["result"] = note
                         task["updated"] = now
                     elif op == "reopen":
+                        if task.get("lease_state") == "outcome_unknown":
+                            self._require_leader(session_key, "board:resolve_unknown")
+                            if not bool(args.get("force")):
+                                raise ValueError("Unknown execution outcome: inspect first; force=true explicitly resolves the prior lease.")
                         task.update(status="pending", owner=None, owner_name="", updated=now)
+                        for key in ("lease_id", "lease_state", "lease_owner", "lease_expires", "claim_operation_id"):
+                            task.pop(key, None)
                     elif op == "delete":
                         self._tasks = [t for t in self._tasks if t["id"].upper() != tid]
                     else:
@@ -2916,7 +3268,9 @@ class SwarmManager:
                 q = self._wake_queues.get(session_key)
                 has_q = bool(q)
                 has_msg = self._has_unread_for_agent_locked(session_key)
-                if since_ver > 0 and since_ver >= self._state_ver and not has_q and not has_msg:
+                pending_results = [rid for rid, item in self._subagent_results.items()
+                                   if not item.get("acked") and (session_key == self._leader_sid or item.get("requester_id") == session_key)]
+                if since_ver > 0 and since_ver >= self._state_ver and not has_q and not has_msg and not pending_results:
                     unc_i = {"ok": True, "unchanged": True, "events": [], "messages": []}
                     self._attach_keep_alive_locked(unc_i, session_key)
                     _result_json = _jdump(unc_i)
@@ -2933,7 +3287,9 @@ class SwarmManager:
                             {"from": m["from_name"], "role": m.get("from_role"), "to": m["to"], "text": m["text"]}
                             for m in unread
                         ],
-                        "active_tasks": my_tasks,
+                        "active_tasks": [self._compact_task_locked(t) for t in my_tasks],
+                        "pending_result_ids": [rid for rid, item in self._subagent_results.items()
+                                               if not item.get("acked") and (session_key == self._leader_sid or item.get("requester_id") == session_key)],
                     }
                     if session_key == self._leader_sid:
                         idle_rem = self._idle_workers_reminder_text()
@@ -2988,6 +3344,25 @@ class SwarmManager:
                         if self._is_subagent_locked(a) and a.get("state") not in ("offline", "dismissed")
                     ]
                     _result_json = _jdump({"ok": True, "subagents": subs, "queue": list(self._subagent_queue), "v": self._state_ver})
+                elif op == "ack":
+                    rid = str(args.get("request_id") or "")
+                    rec = self._subagent_results.get(rid)
+                    if not rec or (session_key not in (rec.get("requester_id"), self._leader_sid)):
+                        raise ValueError("Result not found for requester")
+                    if not rec.get("acked"):
+                        previous = dict(rec)
+                        rec["acked"] = True
+                        rec["acked_time"] = now
+                        rec.pop("summary", None)
+                        rec.pop("result_files", None)
+                        self._save()
+                        if not self._flush_save():
+                            self._subagent_results[rid] = previous
+                            self._dirty = True
+                            raise RuntimeError("ACK was not durable; result retained, retry ACK.")
+                    for sid, q in self._wake_queues.items():
+                        q[:] = [event for event in q if not (event.get("wake") == "subagent_result" and event.get("request_id") == rid)]
+                    _result_json = _jdump({"ok": True, "acked": rid, "v": self._state_ver})
                 elif op == "request":
                     self.touch_agent(session_key)
                     req_ag = self._agents.get(session_key)
@@ -2995,6 +3370,19 @@ class SwarmManager:
                         raise ValueError("Join the swarm first before requesting a sub-agent (pass your agent_id).")
                     if self._is_subagent_locked(req_ag):
                         raise ValueError("Sub-agents cannot recursively request other sub-agents.")
+                    operation_id = str(args.get("operation_id") or "")[:160]
+                    op_key = session_key + "|" + operation_id
+                    fingerprint = self._digest({k:v for k,v in args.items() if k not in ("agent_id","resume_token")})
+                    if operation_id and op_key in self._request_ops:
+                        prior = self._request_ops[op_key]
+                        if isinstance(prior, dict) and prior.get("fingerprint") != fingerprint:
+                            raise ValueError("operation_id already used with different request arguments")
+                        rid_old = prior.get("request_id") if isinstance(prior,dict) else prior
+                        return _jdump({"ok": True, "request_id": rid_old, "replayed": True, "v": self._state_ver})
+                    if len(self._subagent_queue) >= 200:
+                        raise ValueError("Sub-agent queue full; wait for capacity or cancel explicitly.")
+                    if sum(not r.get("acked") for r in self._subagent_results.values()) >= 400:
+                        raise ValueError("Unacknowledged result storage full; retrieve and acknowledge completed reports before requesting more.")
                     task_txt = str(args.get("task") or args.get("details") or args.get("instructions") or args.get("title") or "").strip()[:MAX_SUBAGENT_TASK_LEN]
                     if not task_txt:
                         raise ValueError("subagent request requires 'task' description")
@@ -3019,10 +3407,17 @@ class SwarmManager:
                         "timeout_sec": timeout_sec,
                         "created": now,
                     }
+                    self._task_context_locked(req_obj, args)
+                    if operation_id:
+                        self._request_ops[op_key] = {"request_id": rid, "fingerprint": fingerprint}
                     self._subagent_queue.append(req_obj)
                     dispatched = self._try_dispatch_subagent_queue_locked(now)
                     hit = next((sid for sid, d_rid in dispatched if d_rid == rid), None)
                     self._save()
+                    persisted = self._flush_save()
+                    if not persisted:
+                        return _jdump({"ok":False, "request_id":rid, "outcome_unknown":True,
+                                       "error_code":"state_persistence_failed","retryable":False,"v":self._state_ver})
                     _emit_after = True
                     if hit:
                         s_ag = self._agents[hit]
@@ -3083,6 +3478,8 @@ class SwarmManager:
                         raise ValueError(f"Sub-agent '{target_raw}' not found")
                     if session_key != self._leader_sid and t_ag.get("assigned_to") != session_key:
                         raise ValueError("Only the requester or Commander can release this sub-agent.")
+                    if t_ag.get("is_api") and callable(self._api_stop_cb):
+                        self._api_stop_cb(target_sid)
                     self._return_subagent_locked(target_sid, "Освобождён заказчиком/Командиром", False, [], "released", now)
                     self._save()
                     _emit_after = True
@@ -3090,6 +3487,9 @@ class SwarmManager:
                 elif op == "cancel":
                     rid = str(args.get("request_id") or "").strip().upper()
                     before = len(self._subagent_queue)
+                    for req in self._subagent_queue:
+                        if req.get("id") == rid and (req.get("requester_id") == session_key or session_key == self._leader_sid):
+                            self._cancel_queued_locked(req, "cancelled", now)
                     self._subagent_queue = [
                         r for r in self._subagent_queue
                         if not (r.get("id") == rid and (r.get("requester_id") == session_key or session_key == self._leader_sid))
@@ -3097,6 +3497,8 @@ class SwarmManager:
                     removed = len(self._subagent_queue) < before
                     if removed:
                         self._save()
+                        if not self._flush_save():
+                            raise RuntimeError("Cancellation stored in memory; persistence failed. Do not retry execution.")
                         _emit_after = True
                     _result_json = _jdump({"ok": True, "cancelled": removed, "request_id": rid, "v": self._state_ver})
                 else:
@@ -3145,9 +3547,20 @@ class SwarmManager:
         self._shutdown_info = {"by": by, "reason": reason, "time": now}
         self._locks.clear()
         self._build_lock = None
+        for req in self._subagent_queue:
+            self._cancel_queued_locked(req, "shutdown", now)
         self._subagent_queue.clear()
         for sid, a in self._agents.items():
+            self._requeue_agent_tasks_locked(sid, "swarm stopped", now)
             if self._is_subagent_locked(a) and a.get("subagent_state") == "assigned":
+                rid = a.get("active_request_id")
+                if rid:
+                    self._subagent_results.setdefault(rid, {
+                        "request_id": rid, "requester_id": a.get("assigned_to"), "subagent_id": sid,
+                        "ok":False, "status":"partial", "reason":"shutdown",
+                        "summary":"Stopped; running work may be incomplete. No automatic replay.",
+                        "result_files": [], "time":now, "acked":False,
+                    })
                 a["subagent_state"] = "docked"
                 a["assigned_to"] = None
                 a["assigned_to_name"] = ""
@@ -3168,9 +3581,10 @@ class SwarmManager:
                 self._api_stop_cb(None)
             except Exception:
                 pass
-        self._write_state_locked(compact=True)
+        self._save()
+        persisted = self._flush_save()
         snap = self.snapshot()
-        return {"ok": True, "shutdown": True, "by": by, "reason": reason, "swarm": snap}
+        return {"ok": persisted, "persistence_failed": not persisted, "shutdown": True, "by": by, "reason": reason, "swarm": snap}
 
     # ── UI management endpoints ──
     def ui_toggle(self, enabled: bool | None = None, goal: str | None = None) -> dict:
@@ -3510,15 +3924,19 @@ class SwarmManager:
             self._api_wake_cb = wake_cb
             self._api_stop_cb = stop_cb
 
-    def api_sync_agents(self, pool_size: int, enabled: bool) -> list[str]:
+    def api_sync_agents(self, pool_size: int, enabled: bool, ready: bool = True) -> list[str]:
         now = time.time()
         registered: list[str] = []
         with self._lock:
             want_ids = [f"api-sub-{i}" for i in range(1, max(0, int(pool_size)) + 1)] if enabled else []
             want_set = set(want_ids)
+            for sid, a in self._agents.items():
+                if a.get("is_api") and (not ready or sid not in want_set):
+                    a["api_ready"] = False
             for sid in list(self._agents.keys()):
                 a = self._agents.get(sid)
                 if a and a.get("is_api") and sid not in want_set:
+                    a["state"] = "dismissed"
                     if a.get("subagent_state") == "assigned":
                         self._return_subagent_locked(sid, "API-субагент отключён в настройках", False, [], "api_disabled", now)
                     self._agents.pop(sid, None)
@@ -3528,6 +3946,7 @@ class SwarmManager:
                 if sid not in self._agents:
                     self._agents[sid] = {
                         "id": sid,
+                        "session": f"api-internal-{sid}",
                         "name": f"API-Помощник-{idx}",
                         "role": "Subagent",
                         "specialty": "general",
@@ -3552,13 +3971,15 @@ class SwarmManager:
                 else:
                     a = self._agents[sid]
                     a["is_api"] = True
+                    a["session"] = f"api-internal-{sid}"
                     a["is_subagent"] = True
                     a["last_seen"] = now
                     if a.get("state") in ("offline", "dismissed") and not self._shutdown_requested:
                         a["state"] = "standby"
                         a["subagent_state"] = "docked"
+                self._agents[sid]["api_ready"] = bool(ready)
                 registered.append(sid)
-            if registered and not self._shutdown_requested:
+            if ready and registered and not self._shutdown_requested:
                 self._try_dispatch_subagent_queue_locked(now)
             self._state_ver += 1
             self._save()
@@ -3653,8 +4074,18 @@ class SwarmManager:
             self._wake_queues.clear()
             self._leader_digest.clear()
             self._goal_seen_by.clear()
-            self._counters = {"task": 0, "msg": 0, "ev": 0, "rep": 0, "agent": 0, "dec": 0, "subreq": 0}
+            old_subreq = self._counters.get("subreq", 0)
+            old_agent = self._counters.get("agent", 0)
+            self._counters = {"task": 0, "msg": 0, "ev": 0, "rep": 0, "agent": old_agent, "dec": 0, "subreq": old_subreq}
             self._state_ver += 1
+            self._board_floor = self._state_ver
+            self._board_index.clear()
+            self._board_tombstones.clear()
+            self._agent_index.clear()
+            self._agent_tombstones.clear()
+            self._lock_index.clear()
+            self._lock_tombstones.clear()
+            self._capture_delta_locked()
             self._cond.notify_all()
             self._write_state_locked(compact=True)
             snap = self.snapshot()

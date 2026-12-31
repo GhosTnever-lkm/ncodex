@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Ncodex v2.2.2 cross-platform installer for Linux & macOS.
+# Ncodex v2.3.0 cross-platform installer for Linux & macOS.
 # Usage: ./install.sh [--yes] [--enable] [--lang <code>] [--with-screen] [--no-setup] [--dry-run]
 set -euo pipefail
 
-VERSION="2.2.2"
+VERSION="2.3.0"
 APP_NAME="ncodex"
 AUTO_YES=0
 ENABLE_SVC=0
