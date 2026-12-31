@@ -1382,22 +1382,30 @@ class SwarmManager:
             ),
         }
 
-    def notify_user_message(self, target_sid: str | None, text: str) -> None:
+    def notify_user_message(self, target_sid: str | None, message_id: int, still_live) -> None:
         with self._lock:
-            if not self._agents:
+            if not self._agents or not still_live():
                 return
             payload = {
-                "wake": "user_message",
-                "from": "user",
-                "text": str(text or "")[:MAX_MESSAGE_LEN],
-                "note": "The human sent a live message in Ncodex chat. Read it, respond, and act on it.",
+                "wake": "user_message", "from": "user", "message_id": message_id,
+                "note": "A human message may be pending. Read the authoritative Activity message in the tool result or check_user_messages; do not act on this marker alone.",
             }
-            if target_sid and target_sid in self._agents:
-                self._notify_agent(target_sid, payload)
+            # Never redirect an addressed message to a different agent.
+            if target_sid:
+                if target_sid in self._agents:
+                    self._notify_agent(target_sid, payload)
             elif self._leader_sid and self._leader_sid in self._agents:
                 self._notify_leader(payload, immediate=True)
             else:
                 self._notify_all_agents(payload)
+
+    def revoke_user_message(self, mid: int) -> None:
+        """Remove wake markers for exactly this Activity message."""
+        with self._lock:
+            for q in self._wake_queues.values():
+                q[:] = [event for event in q if not (event.get("wake") == "user_message" and event.get("message_id") == mid)]
+            self._leader_digest[:] = [event for event in self._leader_digest if not (event.get("wake") == "user_message" and event.get("message_id") == mid)]
+            self._cond.notify_all()
 
     def has_foreign_locks(self, session_key: str | None, agent_id: str | None = None) -> bool:
         if not session_key:

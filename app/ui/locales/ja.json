@@ -565,5 +565,19 @@
   "act.mcp_connections_observed": "観測された MCP 接続: {n}",
   "web3d.leg_mcp_groups": "MCP グループ",
   "web3d.groups_live": "アクティブな MCP グループ: {groups} · ノード: {nodes}",
-  "act.active_calls": "実行中の操作: {n}"
+  "act.active_calls": "実行中の操作: {n}",
+  "tool.smart_context": "プロジェクトのコンテキストを検索",
+  "settings.search_label": "設定を検索",
+  "settings.search_empty": "一致する設定がありません。",
+  "settings.quick_jump": "セクションへ移動",
+  "settings.search_clear": "検索をクリア",
+  "act.groups_select": "MCP アクティビティグループ",
+  "settings.api_subagents_title": "スウォーム API サブエージェント（読み取り専用）",
+  "act.revoke_title": "メッセージを撤回",
+  "act.revoke_action": "撤回",
+  "act.revoke_cancel": "キャンセル",
+  "act.revoke_confirm": "メッセージを削除して配信を取り消しますか？",
+  "act.revoke_confirm_delivered": "新しい受信者には届きませんが、AI が受け取ったコンテキストは消去できません。",
+  "act.revoke_queued": "配信前にメッセージを削除しました。",
+  "act.revoke_delivered": "メッセージを撤回しました。AI が受け取ったコンテキストは消去できません。"
 }

@@ -565,5 +565,19 @@
   "act.mcp_connections_observed": "Connexions MCP observées : {n}",
   "web3d.leg_mcp_groups": "Groupes MCP",
   "web3d.groups_live": "Groupes MCP actifs : {groups} · Nœuds : {nodes}",
-  "act.active_calls": "Opérations actives : {n}"
+  "act.active_calls": "Opérations actives : {n}",
+  "tool.smart_context": "Recherche de contexte du projet",
+  "settings.search_label": "Rechercher dans les paramètres",
+  "settings.search_empty": "Aucun paramètre correspondant.",
+  "settings.quick_jump": "Aller à la section",
+  "settings.search_clear": "Effacer la recherche",
+  "act.groups_select": "Groupes d’activité MCP",
+  "settings.api_subagents_title": "Sous-agents API de l’essaim (lecture seule)",
+  "act.revoke_title": "Retirer le message",
+  "act.revoke_action": "Retirer",
+  "act.revoke_cancel": "Annuler",
+  "act.revoke_confirm": "Supprimer ce message et annuler son envoi ?",
+  "act.revoke_confirm_delivered": "Les nouveaux destinataires ne le verront pas, mais le contexte déjà reçu par l’IA ne peut pas être effacé.",
+  "act.revoke_queued": "Message supprimé avant livraison.",
+  "act.revoke_delivered": "Message retiré. Le contexte déjà reçu par l’IA ne peut pas être effacé."
 }

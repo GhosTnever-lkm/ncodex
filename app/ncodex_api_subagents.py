@@ -33,6 +33,7 @@ READ_ONLY_TOOLS = frozenset({
     "find_files",
     "search_text",
     "file_outline",
+    "smart_context",
     "command_history",
     "system_manager",
     "network_manager",
@@ -1065,6 +1066,7 @@ class ApiSubagentManager:
             "and return a concise, fact-dense summary for the requester.\n"
             "Rules:\n"
             "- STRICT READ-ONLY: only call the provided read-only tools. Never try to modify files or run shell commands.\n"
+            "- For cross-file tasks use smart_context(root, query) if available; translate prose to code-language keywords and verify cited lines.\n"
             "- Cite exact file paths and line numbers when reporting code findings.\n"
             "- When you have enough facts, answer directly with a crisp final summary (no fluff)."
         )

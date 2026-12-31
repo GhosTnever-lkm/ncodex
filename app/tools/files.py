@@ -69,6 +69,8 @@ def _capabilities_map_lines() -> list[str]:
     extras = []
     if "batch_run" in active_tools:
         extras.append("batch_run (up to 16 parallel calls)")
+    if "smart_context" in active_tools:
+        extras.append("smart_context(root, query): compact cross-file evidence")
     if "file_outline" in active_tools:
         extras.append("file_outline (AST/symbol map before read_file)")
     if "apply_patch" in active_tools:
@@ -113,7 +115,7 @@ def _capabilities_map_lines() -> list[str]:
         lines.append("- Dedicated AI email: get_ai_email_account is ENABLED")
     # Ленивая справка
     if "ncodex_help" in active_tools:
-        lines.append("- Deep specs on demand: call ncodex_help(topic='all'|'swarm'|'sculta'|'patch'|'mcp_hub'|'screen'|'win'|'profiles')")
+        lines.append("- Deep specs on demand: call ncodex_help(topic='all'|'swarm'|'sculta'|'patch'|'mcp_hub'|'screen'|'win'|'profiles'|'smart_context')")
     return lines
 
 

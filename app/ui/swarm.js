@@ -2158,9 +2158,10 @@ const SWARM_UI = (() => {
     }
     onClk('#sw-export-md', () => { closeMore(); exportSwarmMarkdown(); });
     document.querySelectorAll('#sw-chat-filters .sw-cf-pill').forEach(btn => {
+      btn.setAttribute('aria-pressed',String(btn.classList.contains('active')));
       btn.addEventListener('click', () => {
         chatFilter = btn.dataset.cfilter || 'all';
-        document.querySelectorAll('#sw-chat-filters .sw-cf-pill').forEach(b => b.classList.toggle('active', b === btn));
+        document.querySelectorAll('#sw-chat-filters .sw-cf-pill').forEach(b => { b.classList.toggle('active', b === btn); b.setAttribute('aria-pressed',String(b === btn)); });
         renderPanel();
       });
     });

@@ -151,7 +151,7 @@ def win_open(target: str) -> bool:
         return False
 
 
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 APP = "ncodex"
 HOME = Path.home()
 if IS_WIN:
@@ -190,7 +190,8 @@ APP_FILES = ("ncodex.py", "ncodex_gui.py", "ncodex_ui.html", "ncodex_inline.js",
              "ui/locales/fr.json", "ui/locales/es.json", "ui/locales/pt-BR.json", "ui/locales/pl.json",
              "ui/locales/tr.json", "ui/locales/zh-CN.json", "ui/locales/ja.json", "ui/locales/ko.json",
              "core/platform_config.py", "core/i18n.py", "core/journal.py", "core/desktop_cursors.py",
-             "tools/files.py", "tools/shell.py", "screen/x11_screen.py",
+             "core/smart_context.py", "core/smart_context_parser.py",
+             "tools/smart_context_tool.py", "tools/files.py", "tools/shell.py", "screen/x11_screen.py",
              "transport/network_mcp.py", "transport/tunnels.py",
              "ui_server/panel.py", "cli/commands.py",
              "README.md", "README-Windows.md",
@@ -501,7 +502,9 @@ class Workspace:
             if bp not in self.hidden:
                 self.hidden.append(bp)
         # Защита собственных файлов ncodex (config/state) отключена по запросу пользователя.
-        self.hard: list[str] = []
+        # A derived code index can contain material from formerly readable files.
+        # Unlike normal source files, its private storage must never be directly served.
+        self.hard: list[str] = [os.path.join(os.path.realpath(STATE_DIR), "smart-context")]
         # всё, что скрыто (для фильтров в поиске и обходах)
         self.blocked: list[str] = self.hidden + [h for h in self.hard if h not in self.hidden]
         # открытые папки верхнего уровня (папки из правил чтения/записи и только чтения)

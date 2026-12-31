@@ -37,7 +37,7 @@ use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
     OpenEventW, OpenProcess, SetEvent, TerminateProcess, WaitForMultipleObjects, EVENT_MODIFY_STATE,
-    INFINITE, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    INFINITE, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -90,6 +90,7 @@ enum UserEvent {
     Show,
     Quit,
     SetTheme(ThemeState),
+    TrimHidden(u64),
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -361,50 +362,10 @@ fn focus_existing_window(state_dir: &Path) -> bool {
     false
 }
 
-/// Trim working set of ncodex-app.exe and its descendant WebView2 processes when hidden to tray.
-fn trim_process_tree_memory() {
-    unsafe {
-        let _ = K32EmptyWorkingSet(GetCurrentProcess());
-        let my_pid = GetCurrentProcessId();
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return;
-        }
-        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
-        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snap, &mut pe) != 0 {
-            loop {
-                children
-                    .entry(pe.th32ParentProcessID)
-                    .or_default()
-                    .push(pe.th32ProcessID);
-                if Process32NextW(snap, &mut pe) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snap);
-
-        // BFS from my_pid to collect all descendant WebView2 PIDs
-        let mut stack = vec![my_pid];
-        let mut visited: HashSet<u32> = HashSet::new();
-        visited.insert(my_pid);
-        while let Some(pid) = stack.pop() {
-            if let Some(kids) = children.get(&pid) {
-                for &kid in kids {
-                    if visited.insert(kid) {
-                        stack.push(kid);
-                        let h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, 0, kid);
-                        if !h.is_null() {
-                            let _ = K32EmptyWorkingSet(h);
-                            CloseHandle(h);
-                        }
-                    }
-                }
-            }
-        }
-    }
+/// Trim only the desktop shell. WebView page memory is released by about:blank;
+/// never infer browser process ownership from a stale system-wide PID snapshot.
+fn trim_hidden_shell_memory() {
+    unsafe { let _ = K32EmptyWorkingSet(GetCurrentProcess()); }
 }
 
 fn theme_file_path(state_dir: &Path) -> PathBuf {
@@ -862,6 +823,7 @@ fn main() {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let proxy_ipc = event_loop.create_proxy();
+    let trim_proxy = event_loop.create_proxy();
     let init_theme = load_theme_state(&state_dir);
 
     // Create Win32 auto-reset events for instant IPC Show / Quit from tray or second launch
@@ -1000,6 +962,7 @@ fn main() {
 
     let mut webview_opt = Some(webview);
     let mut hidden_in_tray = false;
+    let mut hide_generation = 0u64;
     let mut was_maximized = start_maximized;
     let state_dir_loop = state_dir.clone();
     let root_loop = root.clone();
@@ -1066,9 +1029,12 @@ fn main() {
                 if let Some(ref wv) = webview_opt {
                     let _ = wv.load_url("about:blank");
                 }
-                thread::spawn(|| {
+                hide_generation = hide_generation.wrapping_add(1);
+                let ticket = hide_generation;
+                let proxy = trim_proxy.clone();
+                thread::spawn(move || {
                     thread::sleep(Duration::from_millis(350));
-                    trim_process_tree_memory();
+                    let _ = proxy.send_event(UserEvent::TrimHidden(ticket));
                 });
                 app_log(
                     &state_dir_loop,
@@ -1098,7 +1064,14 @@ fn main() {
                     }
                 }
             }
+            Event::UserEvent(UserEvent::TrimHidden(ticket)) => {
+                if hidden_in_tray && ticket == hide_generation && !quitting.load(Ordering::SeqCst)
+                    && unsafe { IsWindowVisible(window.hwnd() as HWND) == 0 } {
+                    trim_hidden_shell_memory();
+                }
+            }
             Event::UserEvent(UserEvent::Show) => {
+                hide_generation = hide_generation.wrapping_add(1);
                 let wake_u = fs::read_to_string(wake_url_path(&state_dir_loop))
                     .ok()
                     .map(|s| s.trim().to_string())

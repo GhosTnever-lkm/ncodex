@@ -7,6 +7,7 @@ and provides UI management endpoints (list, toggle, restart, env/token update).
 from __future__ import annotations
 
 import base64
+import hashlib
 from collections import deque
 import json
 import os
@@ -19,6 +20,8 @@ from pathlib import Path
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _LOCK = threading.Lock()
 _CLIENTS: dict[str, "_StdioMcpClient"] = {}
+_CACHE_EPOCH = 0
+_SERVER_EPOCH = {}
 
 SECRET_ENV_SUBSTRINGS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "PASS", "AUTH")
 
@@ -111,11 +114,9 @@ def load_hub_config(config_dir: Path) -> dict:
         raw = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(raw, dict) and isinstance(raw.get("servers"), dict):
             return raw
-    except Exception:
-        pass
-    data = default_servers(Path(config_dir))
-    save_hub_config(config_dir, data)
-    return data
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'Cannot read existing MCP configuration: {type(exc).__name__}; original preserved') from exc
+    raise ValueError('Invalid existing MCP configuration; original preserved')
 
 
 def save_hub_config(config_dir: Path, data: dict) -> None:
@@ -142,6 +143,7 @@ class _StdioMcpClient:
         self._tools_cache: list[dict] | None = None
         self._started_at: float | None = None
         self._idle_timer: threading.Timer | None = None
+        self._idle_generation = 0
         self._stderr_buf: deque[str] = deque(maxlen=80)
         self._stderr_lock = threading.Lock()
 
@@ -172,6 +174,7 @@ class _StdioMcpClient:
         return self._proc is not None and self._proc.poll() is None
 
     def _cancel_idle_unlocked(self) -> None:
+        self._idle_generation += 1
         t = self._idle_timer
         self._idle_timer = None
         if t is not None:
@@ -181,18 +184,19 @@ class _StdioMcpClient:
         self._cancel_idle_unlocked()
         if not self.is_alive():
             return
-        t = threading.Timer(IDLE_TIMEOUT_SEC, self._on_idle_timeout)
+        generation = self._idle_generation
+        t = threading.Timer(IDLE_TIMEOUT_SEC, self._on_idle_timeout, args=(generation,))
         t.daemon = True
         t.start()
         self._idle_timer = t
 
-    def _on_idle_timeout(self) -> None:
-        if self._lock.acquire(blocking=False):
-            try:
-                self._idle_timer = None
-                self._close_unlocked()
-            finally:
-                self._lock.release()
+    def _on_idle_timeout(self, generation: int) -> None:
+        # A cancelled timer may already be waiting on the lock. Never close a newer session.
+        with self._lock:
+            if generation != self._idle_generation:
+                return
+            self._idle_timer = None
+            self._close_unlocked()
 
     def _close_unlocked(self) -> None:
         self._cancel_idle_unlocked()
@@ -294,6 +298,13 @@ class _StdioMcpClient:
             if node_exe.is_file() and cli_js.is_file():
                 argv = [str(node_exe), str(cli_js)] + args
         env = dict(os.environ)
+        # Opt-in per-server policy: default preserves existing plugin compatibility.
+        # A subprocess cwd is not a filesystem sandbox; tools still require permission checks.
+        inherit = self.spec.get('inherit_env')
+        if isinstance(inherit, list):
+            keys = {str(k).upper() for k in inherit}
+            keys.update({'PATH','SYSTEMROOT','WINDIR','COMSPEC','TEMP','TMP','USERPROFILE','HOME','PATHEXT'})
+            env = {k:v for k,v in env.items() if k.upper() in keys}
         for k, v in (self.spec.get("env") or {}).items():
             if v is not None and str(v) != "":
                 env[str(k)] = str(v)
@@ -340,9 +351,10 @@ class _StdioMcpClient:
             raise RuntimeError(f"Initialize error for '{self.server_id}': {resp['error']}")
         self._send_unlocked({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
-    def list_tools(self) -> list[dict]:
+    def list_tools(self, refresh=False) -> list[dict]:
         with self._lock:
-            if self._tools_cache is not None and self.is_alive():
+            if not refresh and self._tools_cache is not None and self.is_alive():
+                self._arm_idle_unlocked()
                 return self._tools_cache
             for attempt in range(2):
                 try:
@@ -436,22 +448,31 @@ def _default_cwd(roots: list[str] | None) -> str:
     return str(Path.home())
 
 
-def _get_client(config_dir: Path, server_id: str, roots: list[str] | None) -> _StdioMcpClient:
-    cfg = load_hub_config(config_dir)
-    servers = cfg.get("servers") or {}
-    spec = servers.get(server_id)
-    if not spec:
-        raise ValueError(f"MCP-сервер '{server_id}' не найден. Доступны: {', '.join(sorted(servers))}")
-    if not spec.get("enabled", False):
-        raise ValueError(
-            f"MCP-сервер '{server_id}' выключен. Включи его в настройках ncodex (карточка «Плагины MCP»)."
-        )
+def _scope_cwd(spec, roots):
+    cwd = _default_cwd(roots)
+    if spec.get('project_root'):
+        root = Path(str(spec['project_root'])).expanduser().resolve()
+        allowed = [Path(str(r)).expanduser().resolve() for r in roots or []]
+        if not root.is_dir() or not any(root == a or root.is_relative_to(a) for a in allowed):
+            raise ValueError('MCP project_root is outside allowed roots')
+        cwd = str(root)
+    return cwd
+
+
+def _get_client(config_dir: Path, server_id: str, roots: list[str] | None, *, spec=None) -> _StdioMcpClient:
+    if spec is None:
+        spec = _server_spec(config_dir, server_id)
+    if not spec.get("enabled"):
+        raise ValueError(f"MCP server '{server_id}' unavailable")
+    cwd = _scope_cwd(spec, roots)
+    runtime_stamp = _runtime_stamp(spec,cwd)
     with _LOCK:
         client = _CLIENTS.get(server_id)
-        if client is None or client.spec != spec:
+        if client is None or client.spec != spec or client.cwd != cwd or client._runtime_stamp != runtime_stamp:
             if client is not None:
                 client.close()
-            client = _StdioMcpClient(server_id, spec, _default_cwd(roots))
+            client = _StdioMcpClient(server_id, spec, cwd)
+            client._runtime_stamp = runtime_stamp
             _CLIENTS[server_id] = client
         return client
 
@@ -513,7 +534,18 @@ def ui_toggle(config_dir: Path, server_id: str, enabled: bool) -> dict:
 
 
 def ui_restart(config_dir: Path, server_id: str | None = None) -> dict:
+    global _CACHE_EPOCH
     closed = _close_client(server_id or None)
+    with _LOCK:
+        cache=_load_tools_cache(config_dir)
+        if server_id:
+            _SERVER_EPOCH[server_id]=_SERVER_EPOCH.get(server_id,0)+1
+            cache.pop(server_id,None)
+        else:
+            _CACHE_EPOCH+=1
+            _SERVER_EPOCH.clear()
+            cache={}
+        _save_tools_cache(config_dir,cache)
     return {"ok": True, "restarted": closed or ([server_id] if server_id else [])}
 
 
@@ -560,21 +592,127 @@ def _save_tools_cache(config_dir: Path, cache: dict) -> None:
         pass
 
 
-def _update_server_tools_cache(config_dir: Path, server_id: str, compact_tools: list[dict]) -> None:
+_SCHEMA_CACHE_TTL = 3600
+def _server_spec(config_dir, server_id):
+    spec = load_hub_config(config_dir).get("servers",{}).get(server_id)
+    if not isinstance(spec,dict) or not spec.get("enabled"):
+        raise ValueError(f"MCP server '{server_id}' unavailable")
+    return spec
+
+def _fingerprint(config_dir, server_id, spec=None, roots=None):
+    if spec is None: spec = _server_spec(config_dir,server_id)
+    stat = config_file(config_dir).stat()
+    cwd = _scope_cwd(spec,roots)
+    scope = sorted(os.path.normcase(str(Path(str(r)).expanduser().resolve())) for r in roots or [])
+    return hashlib.sha256(json.dumps([4,server_id,stat.st_size,stat.st_mtime_ns,os.path.normcase(cwd),scope,_runtime_stamp(spec,cwd),_CACHE_EPOCH,_SERVER_EPOCH.get(server_id,0)]).encode()).hexdigest()
+
+def _runtime_stamp(spec,cwd):
+    # Only code artifacts, never arbitrary CLI data files (e.g. changing
+    # database/log paths). Interpret the entrypoint position conservatively.
+    executable=_resolve_command(spec.get("command",""))
+    paths=[executable] if executable else []
+    stem=Path(executable or "").stem.casefold()
+    suffix=stem.removeprefix("python")
+    python=stem.startswith("python") and (suffix in {"","w"} or all(c in "0123456789." for c in suffix))
+    node=stem in {"node","nodejs"}
+    extensions=({".py",".pyw"} if python else {".js",".mjs",".cjs"} if node else set())
+    harmless=({"-u","-B","-E","-I","-s","-S","-O","-OO","-q","-v","-V"} if python else {"--no-warnings","--enable-source-maps"} if node else set())
+    if extensions:
+        for arg in spec.get("args",[]):
+            if not isinstance(arg,str):break
+            if arg in harmless or arg=="--":continue
+            if not arg.startswith("-") and Path(arg).suffix.casefold() in extensions:
+                paths.append(arg)
+            break
+    stamps=[]
+    for path in paths:
+        try:
+            p=(Path(cwd)/path).resolve()
+            f=p.stat()
+            stamps.append((os.path.normcase(str(p)),f.st_size,f.st_mtime_ns))
+        except (OSError,TypeError,ValueError):
+            stamps.append((str(path),None,None))
+    return stamps
+
+def _visible_tools(spec,tools):
+    allowed=spec.get("allowed_tools")
+    return [t for t in tools if t.get("name") in allowed] if isinstance(allowed,list) else tools
+
+def _cached_schemas(config_dir,server_id,cache=None,spec=None,roots=None):
+    spec=_server_spec(config_dir,server_id) if spec is None else spec
+    identity=_fingerprint(config_dir,server_id,spec,roots)
+    entry=(_load_tools_cache(config_dir) if cache is None else cache).get(server_id,{})
+    if not isinstance(entry,dict) or not isinstance(entry.get('updated'),(int,float)) or not isinstance(entry.get('schemas'),list):
+        return None
+    if entry.get('fingerprint')!=identity or time.time()-entry['updated']>_SCHEMA_CACHE_TTL:
+        return None
+    return _visible_tools(spec,entry['schemas'])
+
+def _still_current(config_dir,server_id,spec,roots,identity):
+    try:
+        return _server_spec(config_dir,server_id)==spec and _fingerprint(config_dir,server_id,spec,roots)==identity
+    except (ValueError,OSError):
+        return False
+
+def _update_server_tools_cache(config_dir,server_id,compact_tools,spec,roots,identity):
+    schemas=_visible_tools(spec,compact_tools)
+    entry={"updated":int(time.time()),"fingerprint":identity,"schemas":schemas,
+           "tools":[{"name":t.get("name") or "","description":(t.get("description") or "")[:240],
+                     "params":sorted(((t.get("inputSchema") or {}).get("properties") or {}).keys())[:12]} for t in schemas]}
     with _LOCK:
-        cache = _load_tools_cache(config_dir)
-        cache[server_id] = {
-            "updated": int(time.time()),
-            "tools": [
-                {
-                    "name": t.get("name") or "",
-                    "description": (t.get("description") or "")[:240],
-                    "params": sorted(list(((t.get("inputSchema") or {}).get("properties") or {}).keys()))[:12],
-                }
-                for t in compact_tools
-            ],
-        }
-        _save_tools_cache(config_dir, cache)
+        if not _still_current(config_dir,server_id,spec,roots,identity): return
+        cache=_load_tools_cache(config_dir)
+        prev=cache.get(server_id,{})
+        if not isinstance(prev,dict): prev={}
+        if prev.get("fingerprint")==entry["fingerprint"] and prev.get("schemas")==schemas and isinstance(prev.get('updated'),(int,float)) and time.time()-prev['updated']<60:
+            return
+        cache[server_id]=entry
+        _save_tools_cache(config_dir,cache)
+
+def _schemas(config_dir,server_id,roots,refresh=False):
+    spec=_server_spec(config_dir,server_id)
+    identity=_fingerprint(config_dir,server_id,spec,roots)
+    cached=None if refresh else _cached_schemas(config_dir,server_id,spec=spec,roots=roots)
+    if cached is not None:
+        if not _still_current(config_dir,server_id,spec,roots,identity): raise ValueError('MCP configuration changed; retry')
+        return cached
+    client=_get_client(config_dir,server_id,roots,spec=spec)
+    # Every disk cache miss needs a real RPC, not a refreshed timestamp for stale memory.
+    tools=_visible_tools(spec,client.list_tools(refresh=True))
+    if not _still_current(config_dir,server_id,spec,roots,identity): raise ValueError('MCP configuration changed; retry')
+    _update_server_tools_cache(config_dir,server_id,tools,spec,roots,identity)
+    return tools
+
+def _validate_args(schema,value,path="arguments"):
+    # Validate common JSON Schema constraints; server remains authoritative for advanced schemas.
+    if not isinstance(schema,dict): return
+    kind=schema.get("type")
+    types={"object":dict,"array":list,"string":str,"boolean":bool,"integer":int,"number":(int,float),"null":type(None)}
+    def match(k):
+        return k not in types or isinstance(value,types[k]) and not (k in {"integer","number"} and isinstance(value,bool))
+    if isinstance(kind,str) and not match(kind) or isinstance(kind,list) and not any(match(k) for k in kind):
+        raise ValueError(f"{path}: invalid type")
+    if "enum" in schema and value not in schema["enum"]: raise ValueError(f"{path}: not an allowed value")
+    if isinstance(value,dict):
+        props=schema.get("properties") or {}
+        for key in schema.get("required",[]):
+            if key not in value: raise ValueError(f"{path}.{key}: required")
+        for key,val in value.items():
+            if key in props: _validate_args(props[key],val,f"{path}.{key}")
+            elif schema.get("additionalProperties") is False and not schema.get("patternProperties"):
+                raise ValueError(f"{path}.{key}: unexpected property")
+    if isinstance(value,list) and isinstance(schema.get("items"),dict):
+        for i,v in enumerate(value): _validate_args(schema["items"],v,f"{path}[{i}]")
+
+def _budget_args(spec,tool,args):
+    # Opt-in native result budget only, never truncate returned errors/images.
+    setting=(spec.get("result_budgets") or {}).get(tool.get("name"))
+    if not isinstance(setting,dict): return args
+    param,cap=setting.get("parameter"),setting.get("max")
+    schema=(tool.get("inputSchema") or {}).get("properties",{}).get(param,{})
+    if param in {"max_chars","max_output_tokens","max_tokens"} and param not in args and type(cap) is int and cap>0 and schema.get("type") in {"integer","number"}:
+        return {**args,param:cap}
+    return args
 
 
 def search_cached_tools(
@@ -583,30 +721,27 @@ def search_cached_tools(
     roots: list[str] | None = None,
     refresh: bool = False,
     limit: int = 25,
+    server: str | None = None,
 ) -> dict:
     """Fast keyword search across cached tools of all enabled MCP servers without waking sleeping processes."""
     cfg = load_hub_config(config_dir)
     servers = cfg.get("servers") or {}
     enabled_ids = [sid for sid, spec in servers.items() if spec.get("enabled")]
+    if server:
+        enabled_ids=[sid for sid in enabled_ids if sid==server]
+    else:
+        profile=(cfg.get("discovery_profiles") or {}).get(cfg.get("discovery_profile"))
+        if isinstance(profile,list):
+            enabled_ids=[sid for sid in enabled_ids if sid in profile]
     cache = _load_tools_cache(config_dir)
 
     if refresh:
         for sid in enabled_ids:
-            if sid not in cache or not (cache.get(sid) or {}).get("tools"):
-                try:
-                    client = _get_client(config_dir, sid, roots)
-                    tools = client.list_tools()
-                    compact = [
-                        {
-                            "name": t.get("name"),
-                            "description": (t.get("description") or "")[:240],
-                            "inputSchema": t.get("inputSchema") or {},
-                        }
-                        for t in tools
-                    ]
-                    _update_server_tools_cache(config_dir, sid, compact)
-                except Exception:
-                    pass
+            try:
+                if server or _cached_schemas(config_dir,sid,cache,servers[sid],roots) is None:
+                    _schemas(config_dir,sid,roots,refresh=True)
+            except Exception:
+                pass
         cache = _load_tools_cache(config_dir)
 
     q = str(query or "").strip().lower()
@@ -616,13 +751,16 @@ def search_cached_tools(
     total_cached = 0
 
     for sid in enabled_ids:
-        entry = cache.get(sid)
-        if not isinstance(entry, dict) or not entry.get("tools"):
+        spec=servers[sid]
+        schemas=_cached_schemas(config_dir,sid,cache,spec,roots)
+        if schemas is None or not _still_current(config_dir,sid,spec,roots,_fingerprint(config_dir,sid,spec,roots)):
             uncached.append(sid)
             continue
         srv_desc = str((servers.get(sid) or {}).get("description") or "").lower()
         srv_name = str((servers.get(sid) or {}).get("name") or sid).lower()
-        for t in entry.get("tools") or []:
+        for tool in schemas:
+            t={"name":tool.get("name") or "", "description":tool.get("description") or "",
+               "params":sorted(((tool.get("inputSchema") or {}).get("properties") or {}).keys())[:12]}
             total_cached += 1
             tname = str(t.get("name") or "")
             tdesc = str(t.get("description") or "")
@@ -678,7 +816,7 @@ def hub_tool(args: dict, config_dir: Path, roots: list[str] | None = None):
         refresh = bool(args.get("refresh", False))
         limit = int(args.get("limit") or 25)
         return _jdump_hub(
-            search_cached_tools(config_dir, query, roots=roots, refresh=refresh, limit=limit)
+            search_cached_tools(config_dir, query, roots=roots, refresh=refresh, limit=limit, server=str(args.get('server') or '').strip() or None)
         )
 
     if action == "restart":
@@ -690,17 +828,8 @@ def hub_tool(args: dict, config_dir: Path, roots: list[str] | None = None):
         raise ValueError("Укажи параметр server (например: playwright, memory, github, context7, codebase_memory, markitdown, windows_mcp, blender, unity)")
 
     if action == "list_tools":
-        client = _get_client(config_dir, sid, roots)
-        tools = client.list_tools()
-        full_for_cache = [
-            {
-                "name": t.get("name"),
-                "description": (t.get("description") or "")[:240],
-                "inputSchema": t.get("inputSchema") or {},
-            }
-            for t in tools
-        ]
-        _update_server_tools_cache(config_dir, sid, full_for_cache)
+        full_for_cache = _schemas(config_dir,sid,roots,refresh=bool(args.get("refresh",False)))
+        tools = full_for_cache
         compact_mode = bool(args.get("compact", True))
         if compact_mode:
             slim = [
@@ -725,17 +854,7 @@ def hub_tool(args: dict, config_dir: Path, roots: list[str] | None = None):
         tool_name = str(args.get("tool") or "").strip()
         if not tool_name:
             raise ValueError("Для action='get_tool_schema' укажи параметр tool (имя инструмента из list_tools/search_tools)")
-        client = _get_client(config_dir, sid, roots)
-        tools = client.list_tools()
-        full_for_cache = [
-            {
-                "name": t.get("name"),
-                "description": (t.get("description") or "")[:240],
-                "inputSchema": t.get("inputSchema") or {},
-            }
-            for t in tools
-        ]
-        _update_server_tools_cache(config_dir, sid, full_for_cache)
+        tools = _schemas(config_dir,sid,roots,refresh=bool(args.get("refresh",False)))
         match = next((t for t in tools if (t.get("name") or "") == tool_name), None)
         if match is None:
             tl = tool_name.lower()
@@ -759,7 +878,20 @@ def hub_tool(args: dict, config_dir: Path, roots: list[str] | None = None):
             tool_args = {}
         if not isinstance(tool_args, dict):
             raise ValueError("Параметр arguments должен быть JSON-объектом")
-        client = _get_client(config_dir, sid, roots)
+        spec=_server_spec(config_dir,sid)
+        allowed=spec.get('allowed_tools')
+        if isinstance(allowed,list) and tool_name not in allowed:
+            raise ValueError(f"MCP tool '{tool_name}' not allowed")
+        identity=_fingerprint(config_dir,sid,spec,roots)
+        client = _get_client(config_dir,sid,roots,spec=spec)
+        cache_miss=_cached_schemas(config_dir,sid,spec=spec,roots=roots) is None
+        tools=_visible_tools(spec,client.list_tools(refresh=cache_miss))
+        tool=next((t for t in tools if t.get("name")==tool_name),None)
+        if tool is None: raise ValueError(f"MCP tool '{tool_name}' not declared or not allowed")
+        if cache_miss: _update_server_tools_cache(config_dir,sid,tools,spec,roots,identity)
+        tool_args=_budget_args(spec,tool,tool_args)
+        _validate_args(tool.get("inputSchema"),tool_args)
+        if not _still_current(config_dir,sid,spec,roots,identity): raise ValueError('MCP configuration changed; retry')
         text, images, is_err = client.call_tool(tool_name, tool_args)
         if is_err:
             return (text, images, True)

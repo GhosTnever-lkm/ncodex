@@ -565,5 +565,19 @@
   "act.mcp_connections_observed": "观察到的 MCP 连接：{n}",
   "web3d.leg_mcp_groups": "MCP 分组",
   "web3d.groups_live": "活跃 MCP 分组：{groups} · 节点：{nodes}",
-  "act.active_calls": "活跃操作：{n}"
+  "act.active_calls": "活跃操作：{n}",
+  "tool.smart_context": "搜索项目上下文",
+  "settings.search_label": "搜索设置",
+  "settings.search_empty": "没有匹配的设置。",
+  "settings.quick_jump": "跳转到分区",
+  "settings.search_clear": "清除搜索",
+  "act.groups_select": "MCP 活动组",
+  "settings.api_subagents_title": "集群 API 子代理（只读）",
+  "act.revoke_title": "撤回消息",
+  "act.revoke_action": "撤回",
+  "act.revoke_cancel": "取消",
+  "act.revoke_confirm": "删除消息并取消发送？",
+  "act.revoke_confirm_delivered": "新接收者不会看到该消息，但无法删除 AI 已收到的上下文。",
+  "act.revoke_queued": "消息已在送达前删除。",
+  "act.revoke_delivered": "消息已撤回。无法删除 AI 已收到的上下文。"
 }

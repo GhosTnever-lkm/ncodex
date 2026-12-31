@@ -695,6 +695,7 @@ def _expire_messages() -> None:
         for m in MESSAGES:
             if m["from"] == "user" and m["status"] == "queued" and now - m["time"] > MSG_TTL:
                 m["status"] = "expired"
+                m["rev"] = int(m.get("rev",0)) + 1
                 snaps.append(dict(m))
     for s in snaps:
         BUS.emit("message", s)
@@ -743,6 +744,16 @@ def _safe_chat_filename(raw_name: str) -> str:
     return f"{ts}_{rnd}_{stem[:60]}{ext}"
 
 
+def _ui_revoke_message(d: dict) -> dict:
+    mid = d.get("id")
+    if type(mid) is not int or mid <= 0 or d.get("boot") != BUS.boot:
+        raise UIError("Invalid or stale message reference", 409)
+    m = revoke_message(mid, d["boot"])
+    if m is None:
+        raise UIError("User message not found", 404)
+    return {"ok": True, "message": m}
+
+
 def _ui_message(d: dict) -> dict:
     text = str(d.get("text") or "").strip()
     raw_atts = d.get("attachments") or []
@@ -779,10 +790,12 @@ def _ui_message(d: dict) -> dict:
     if target is not None and (not isinstance(target, str) or len(target) > 200):
         raise UIError("неверный адресат")
     m = post_message("user", text, target, attachments=atts)
-    swarm_txt = text or ("[Вложения: " + ", ".join(a["name"] for a in atts[:5]) + "]")
-    if text and atts:
-        swarm_txt = text + "\n[Вложения: " + ", ".join(f"{a['name']} -> {a['path']}" for a in atts[:5]) + "]"
-    SWARM.notify_user_message(target, swarm_txt)
+    # Only a wake marker is duplicated: authoritative text stays in MESSAGES.
+    # Checking under the Swarm lock handles revoke-before-notify without inversion.
+    def still_live():
+        with ACT_LOCK:
+            return any(x["id"] == m["id"] and x["status"] not in ("revoked","cancelled","expired") for x in MESSAGES)
+    SWARM.notify_user_message(target, m["id"], still_live)
     log(f"сообщение для ИИ-агента ждёт (вложений: {len(atts)})")
     return {"ok": True, "message": dict(m)}
 
@@ -1101,6 +1114,7 @@ def _ui_win_overlay_abort(_d: dict) -> dict:
 UI_POST = {
     "/api/message": _ui_message,
     "/api/message/cancel": lambda d: {"ok": cancel_message(int(d.get("id") or 0))},
+    "/api/message/revoke": _ui_revoke_message,
     "/api/config": lambda d: apply_config(d.get("changes") if isinstance(d.get("changes"), dict) else d),
     "/api/pause": _ui_pause,
     "/api/sculta/open_dir": _ui_sculta_open_dir,

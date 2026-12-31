@@ -17,6 +17,18 @@ const SETTINGS_TABS_IDS = [
   ['system', 'settings.tab_system'],
 ];
 const getSettingsTabs = () => SETTINGS_TABS_IDS.map(([id, k]) => [id, _t(k)]);
+function settingsMatches(text, query) {
+  const tokens = String(query || '').normalize('NFKC').toLocaleLowerCase().trim().split(/\s+/u).filter(Boolean);
+  const hay = String(text || '').normalize('NFKC').toLocaleLowerCase();
+  return tokens.every(token => hay.includes(token));
+}
+function settingsCardId(tab, id) { return 'set-' + tab + '-' + id; }
+const SETTINGS_DIRECTORY = {
+  connect: [['language', 'lang.title'], ['connection', 'settings.conn_title'], ['profiles', 'settings.profile_title'], ['tunnel', 'settings.tunnel_title']],
+  access: [['folders', 'settings.files_title'], ['commands', 'settings.cmd_title']],
+  plugins: [['subagents', 'settings.api_subagents_title'], ['mcp-hub', 'settings.plugins_title']],
+  system: [['overlay', 'settings.overlay_title'], ['screen', 'screen.title'], ['email', 'settings.email_title'], ['window', 'settings.win_title'], ['advanced', 'settings.adv_title'], ['maintenance', 'settings.svc_title']],
+};
 function changedKeys() {
   const out = {};
   if (!S.form || !S.base) return out;
@@ -59,6 +71,15 @@ function radio(key, opts) {
 const errOf = key => S.errors[key] ? h('div', {class: 'err-text', text: S.errors[key]}) : null;
 function row(label, hint, ...ctl) {
   const keys = ctl.filter(c => c && c.dataset && c.dataset.key).map(c => c.dataset.key);
+  // Name controls from their visible row label; do not read input values or secrets.
+  for (const root of ctl) {
+    if (!root || !root.querySelectorAll) continue;
+    const controls = [...(root.matches('input,select,textarea') ? [root] : []), ...root.querySelectorAll('input,select,textarea')];
+    for (const input of controls) {
+      if (!input.hasAttribute('aria-label') && !input.hasAttribute('aria-labelledby') && input.type !== 'radio')
+        input.setAttribute('aria-label', _tr(label));
+    }
+  }
   return h('div', {class: 'set-row'}, h('div', {class: 'lab'}, h('div', {text: _tr(label)}), hint ? h('div', {class: 'hint', text: _tr(hint)}) : null,
     keys.map(errOf)), h('div', {class: 'ctl'}, ctl));
 }
@@ -111,6 +132,7 @@ function renderSettings() {
         class: 'set-tab-btn' + (S.settingsTab === id ? ' active' : ''),
         type: 'button',
         dataset: {stab: id},
+        'aria-pressed': String(S.settingsTab === id),
         text: lbl,
         onclick: () => {
           S.settingsTab = id;
@@ -125,12 +147,77 @@ function renderSettings() {
   else if (S.settingsTab === 'plugins') cards = [cardApiSubagents(st), cardMcpHub(st)];
   else cards = [cardWinOverlay(st), cardScreen(st), cardAiEmail(st), cardWindow(st), cardAdvanced(st), cardService(st)];
 
+  const directory = SETTINGS_DIRECTORY[S.settingsTab];
+  cards.forEach((card, idx) => {
+    card.id = settingsCardId(S.settingsTab, directory[idx][0]);
+    card.dataset.key = directory[idx][0];
+    card.tabIndex = -1;
+  });
+  const search = h('input', {
+    id: 'settings-card-search', type: 'search', value: S.settingsQuery || '',
+    placeholder: _t('settings.search_label'), 'aria-label': _t('settings.search_label'), autocomplete: 'off'
+  });
+  const clear = h('button', {class: 'btn xs ghost', type: 'button', text: _t('settings.search_clear'),
+    onclick: () => { search.value = ''; updateSearch(); search.focus(); }});
+  const jumps = h('div', {class: 'settings-jump', 'aria-label': _t('settings.quick_jump')});
+  const empty = h('div', {class: 'note hidden', text: _t('settings.search_empty'), role: 'status'});
+  function jumpTo(tab, id) {
+    S.settingsQuery = '';
+    if (S.settingsTab !== tab) {
+      S.settingsTab = tab;
+      localStorage.setItem('ncodex-set-tab', tab);
+      renderSettings();
+    } else {
+      search.value = '';
+      updateSearch();
+    }
+    const target = document.getElementById(settingsCardId(tab, id));
+    if (target) {
+      target.scrollIntoView({block:'start',behavior:'auto'});
+      target.focus({preventScroll:true});
+    }
+  }
+  function updateSearch() {
+    S.settingsQuery = search.value;
+    const q = S.settingsQuery.trim();
+    let matches = 0;
+    const buttons = [];
+    // Search visible card titles/labels only, never control values, credentials or output.
+    cards.forEach((card, idx) => {
+      const [id, key] = directory[idx];
+      const labels = [...card.querySelectorAll('h3,.set-row > .lab > div:first-child,.set-col > .lab > div:first-child,summary')].map(el => el.textContent).join(' ');
+      const on = settingsMatches(_t(key) + ' ' + labels, q);
+      card.classList.toggle('hidden', !on);
+      if (on) {
+        matches++;
+        buttons.push(h('button', {class:'btn xs ghost-b', type:'button', text:_t(key), onclick:()=>jumpTo(S.settingsTab,id)}));
+      }
+    });
+    // Lightweight cross-tab directory, no instantiation of hidden cards or background API calls.
+    if (q) for (const [tab, entries] of Object.entries(SETTINGS_DIRECTORY)) {
+      if (tab === S.settingsTab) continue;
+      const tabLabel = tabs.find(([id]) => id === tab)[1];
+      for (const [id,key] of entries) {
+        if (!settingsMatches(tabLabel + ' ' + _t(key), q)) continue;
+        matches++;
+        buttons.push(h('button',{class:'btn xs ghost-b',type:'button',text:tabLabel+' · '+_t(key),onclick:()=>jumpTo(tab,id)}));
+      }
+    }
+    jumps.replaceChildren(...buttons);
+    empty.classList.toggle('hidden', matches > 0);
+    clear.disabled = !q;
+  }
+  search.addEventListener('input', updateSearch);
+  search.addEventListener('keydown', ev => {
+    if (ev.key === 'Escape') { ev.preventDefault(); search.value = ''; updateSearch(); }
+  });
   box.replaceChildren(
     subNav,
-    h('div', {class: 'pad'}, ...cards),
+    h('div', {class: 'pad'}, h('div',{class:'settings-find'},search,clear), jumps, empty, ...cards),
     h('div', {id: 'savebar', class: isDirty() ? '' : 'hidden'}, h('span', {class: 'small', text: _t('common.unsaved')}),
       h('div', {class: 'btns'}, h('button', {class: 'btn sm', text: _t('common.cancel'), onclick: () => { S.form = null; S.errors = {}; renderSettings(); }}),
         h('button', {class: 'btn sm primary', text: _t('common.save'), onclick: saveSettings}))));
+  updateSearch();
   $('#tab-settings').scrollTop = top;
 }
 function cardToolProfile(st) {
@@ -314,7 +401,7 @@ function cardApiSubagents(st) {
   });
 
   return h('div', {class: 'card'},
-    h('h3', {text: 'API-субагенты Роя (Read-Only)'}),
+    h('h3', {text: _t('settings.api_subagents_title')}),
     h('div', {class: 'desc', text: 'Пул ключей от любых провайдеров с быстрой автозаменой при 429/лимитах/сбоях сети. Субагенты всегда видны в правом столбике Роя, спят без запросов в простое и работают строго в режиме Read-Only. Обычные браузерные субагенты остаются без изменений.'}),
     row('Включить API-субагентов', 'Активных ключей: ' + (data.usable_keys || 0) + ' · в пуле: ' + (data.workers || []).length + ' (занято: ' + busyCount + ')', h('label', {class: 'switch'}, enSw, h('span'))),
     row('Пул / лимит шагов / таймаут (сек)', 'Размер пула в столбике (1-6), шагов на задачу (3-40), таймаут запроса (15-180 с).', poolInp, stepsInp, toInp, saveCfgBtn),
